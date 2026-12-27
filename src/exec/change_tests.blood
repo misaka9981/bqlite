@@ -59,7 +59,7 @@ test "INSERT fills the columns that it does not name" {
         assert why_not(mut db, "INSERT INTO t(id) VALUES (2)")?.starts_with("UNIQUE constraint failed: t.id")
         assert why_not(mut db, "UPDATE t SET id = 1 WHERE id = 2")?.starts_with("UNIQUE constraint failed: t.id")
         assert why_not(mut db, "INSERT INTO t(id) VALUES ('x')")?.starts_with("datatype mismatch")
-        for sql in ["INSERT INTO t VALUES (1)", "INSERT INTO t(nothing) VALUES (1)", "UPDATE t SET nothing = 1", "INSERT OR IGNORE INTO t VALUES (9, 9, 9)"] { assert why_not(mut db, sql)? != "" }
+        for sql in ["INSERT INTO t VALUES (1)", "INSERT INTO t(nothing) VALUES (1)", "UPDATE t SET nothing = 1"] { assert why_not(mut db, sql)? != "" }
         assert run(mut db, "SELECT id FROM t")?.len() == 4
     }
 }
@@ -91,7 +91,7 @@ test "a table with rules that bqlite does not check is not created" {
     provide { std.sys.MemFs } {
         let db = new_database()?
         defer db.close()
-        for columns in ["a UNIQUE", "a NOT NULL", "a CHECK (a > 1)", "a REFERENCES t(a)", "a TEXT PRIMARY KEY", "a, UNIQUE (a)", "a INTEGER PRIMARY KEY AUTOINCREMENT"] {
+        for columns in ["a UNIQUE", "a REFERENCES t(a)", "a TEXT PRIMARY KEY", "a, UNIQUE (a)", "a INTEGER PRIMARY KEY AUTOINCREMENT"] {
             assert why_not(mut db, "CREATE TABLE t($columns)")? != ""
         }
         assert why_not(mut db, "CREATE TABLE t(a VARCHAR(8), b)")? == ""

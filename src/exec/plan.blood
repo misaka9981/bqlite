@@ -10,8 +10,8 @@ pub struct Plan {
     queries: Vec<Subquery>,
 }
 
-pub fn plan_select(move catalog: Catalog, select: Select) -> Plan fails { Refused } {
-    let p = Planner.new(move catalog)
+pub fn plan_select(move catalog: Catalog, select: Select, now: std.time.DateTime) -> Plan fails { Refused } {
+    let p = Planner.new(move catalog, now)
     let query = p.query(select)?
     p.finish(query.plan)
 }
@@ -40,9 +40,11 @@ pub struct Planner {
     /// The scope of the outermost query first, and the current one last.
     pub scopes: Vec<Scope>,
     pub queries: Vec<Subquery>,
+    /// What CURRENT_TIMESTAMP means. It is the same for all rows of a statement.
+    pub now: std.time.DateTime,
 }
 
-pub fn Planner.new(move catalog: Catalog) -> Planner { Planner { catalog, scopes: [], queries: [] } }
+pub fn Planner.new(move catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now } }
 
 pub fn Planner.finish(move p: Planner, move top: Operator) -> Plan { Plan { top, queries: p.queries } }
 

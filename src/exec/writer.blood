@@ -1,0 +1,183 @@
+namespace bqlite
+
+// The one place that changes rows. `change_row` inserts, updates, or deletes a single row, and does everything that
+// belongs to it: checks, foreign keys, and actions. It sees the old and the new row, so what else must follow each change
+// (such as the entries of an index) has its place here too.
+
+/// The tables that a statement can change or must look into, and the rules between them.
+pub struct Writer {
+    /// The table of the statement comes first, and then the tables that foreign keys lead to.
+    tables: Vec<OpenTable>,
+    /// The newest key first.
+    keys: Vec<ForeignKey>,
+    /// The keys that this statement broke and did not repair yet, and how often. `Pager.unmet` is the same for the
+    /// whole transaction.
+    unmet: Map<str, i64>,
+}
+
+struct OpenTable { table: Table, rules: Rules }
+
+// --- Finding the tables ---
+
+/// Opens a table for changes. Refuses it if bqlite cannot keep one of its rules.
+/// A table to drop needs only the keys that other tables have to it.
+fn Planner.writer(mut p: Planner, name: str, to_drop: bool) -> Writer fails { Refused } {
+    let table = p.catalog.open(name)?
+    table.check_writable()?
+    try { p.open_related(table, to_drop)? } catch { Refused { reason } => fail only_for_reading(table.schema.name, reason) }
+}
+
+fn Planner.open_related(mut p: Planner, table: Table, to_drop: bool) -> Writer fails { Refused } {
+    let w = Writer { tables: [OpenTable { rules: p.rules(table.schema)?, table: table.clone() }], keys: [], unmet: Map.new() }
+    let rules = p.catalog.foreign_keys(table.schema.name)?
+    // An action changes a child. This can start an action for the children of the child, and so on.
+    let changing: u64 = 0
+    while changing < w.tables.len() {
+        for rule in rules {
+            if !rule.acts() || w.find(rule.references.table.text) != .Some(changing) || w.find(rule.child).is_some() { continue }
+            let child = p.catalog.open(rule.child)?
+            if child.schema.read_only is .Some(reason) { fail Refused { reason: "it would have to change ${rule.child} too, and $reason" } }
+            w.tables.push(OpenTable { rules: p.rules(child.schema)?, table: child })
+        }
+        changing += 1
+    }
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let rule = rules[i]
+        let is_child = w.find(rule.child) is .Some(at) && at < changing
+        let is_parent = w.find(rule.references.table.text) is .Some(at) && at < changing
+        if !is_child && !is_parent { continue }
+        let .Some(child) = w.open_for_reading(p.catalog, rule.child)? else { continue }
+        let column = rule.column_in(w.tables[child].table.schema)?
+        let name = "${rule.child}.${rule.columns[0]}"
+        let parent = w.open_for_reading(p.catalog, rule.references.table.text)?
+        if parent is .Some(at) { rule.check_parent(w.tables[at].table.schema)? }
+        if parent.is_none() && !to_drop { fail Refused { reason: "$name refers to the table ${rule.references.table.text}, which does not exist" } }
+        w.keys.push(ForeignKey {
+            name, parent_name: rule.references.table.text.clone(), child, column, parent,
+            on_delete: rule.references.on_delete, on_update: rule.references.on_update, deferred: rule.references.deferred,
+        })
+    }
+    w
+}
+
+fn Writer.find(w: Writer, name: str) -> Option<u64> {
+    for i in 0..w.tables.len() { if std.text.eq_ignore_ascii_case(w.tables[i].table.schema.name, name) { return .Some(i) } }
+    .None
+}
+
+fn Writer.open_for_reading(mut w: Writer, catalog: Catalog, name: str) -> Option<u64> fails { Refused } {
+    if w.find(name) is .Some(i) { return .Some(i) }
+    let .Some(table) = catalog.find(name)? else { return .None }
+    w.tables.push(OpenTable { table, rules: Rules { defaults: [], checks: [] } })
+    .Some(w.tables.len() - 1)
+}
+
+// --- Changing a row ---
+
+/// Changes one row of table `at`. Without `old` this inserts, without `new` it deletes, and with both it updates.
+/// Returns false if it skipped the row, because a rule says IGNORE.
+///
+/// `set` has the columns that an UPDATE names. `chosen` is the word after OR in the statement. `depth` counts the actions of foreign keys that led here.
+fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<Row>, move new: Option<Row>, set: Option<Vec<u64>>, chosen: Option<OnConflict>, depth: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    let same_rowid = old is .Some(a) && new is .Some(b) && a.rowid == b.rowid
+    let added: Option<Row> = .None
+    if move new is .Some(row) {
+        if !w.tables[at].rules.admit(w.tables[at].table.schema, mut row, set, chosen, mut pager)? { return false }
+        if !same_rowid && w.tables[at].table.find_row(mut pager, row.rowid)? is .Some(taken) {
+            match chosen ?? w.tables[at].table.schema.on_taken_rowid {
+                .Ignore => return false,
+                .Replace => {
+                    let _ = w.change_row(mut pager, at, .Some(taken), .None, .None, .Some(.Abort), depth)?
+                    // The actions of this delete can have changed the row that moves here, or deleted it.
+                    if old is .Some(moving) {
+                        old = w.tables[at].table.find_row(mut pager, moving.rowid)?
+                        if old.is_none() { return true }
+                    }
+                }
+                action => fail Broken { reason: w.tables[at].table.schema.rowid_is_taken(row.rowid), action },
+            }
+        }
+        // A CHECK sees only values of the right type, so before one the types were checked already. Without one they come
+        // after the rowid, as in SQLite.
+        w.tables[at].table.schema.check_types(row.values)?
+        added = .Some(row)
+    }
+
+    // A row can refer to itself. So its parents are looked up while the row is there, and its children while it is not.
+    if old is .Some(row) {
+        w.count_missing_parents(mut pager, at, row, added, -1)?
+        let _ = w.tables[at].table.delete(mut pager, row.rowid)?
+        if !same_rowid { w.count_children(mut pager, at, row.rowid, 1)? }
+    }
+    if added is .Some(row) {
+        if !same_rowid { w.count_children(mut pager, at, row.rowid, -1)? }
+        if !w.tables[at].table.insert(mut pager, row.clone())? { fail Broken { reason: w.tables[at].table.schema.rowid_is_taken(row.rowid), action: .Abort } }
+        w.count_missing_parents(mut pager, at, row, old, 1)?
+    }
+    if old is .Some(row) && !same_rowid { w.act_on_children(mut pager, at, row.rowid, if added is .Some(now) { .Some(now.rowid) } else { .None }, depth)? }
+    true
+}
+
+fn Schema.rowid_is_taken(schema: Schema, rowid: i64) -> str {
+    let name = if schema.rowid_column is .Some(i) { schema.columns[i].name.clone() } else { "rowid" }
+    "UNIQUE constraint failed: ${schema.name}.$name. There is a row $rowid already."
+}
+
+/// Refuses the statement if it leaves a broken reference. Those of deferred keys can wait until `Pager.commit`.
+fn Writer.finish(w: Writer) fails { Refused } { for rule in w.unmet.keys() { fail Refused { reason: rule.clone() } } }
+
+/// Deletes all rows of a table before it is dropped, if a foreign key could notice.
+fn Writer.empty_table(mut w: Writer, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    if !(w.keys.view_of().any { key => key.parent == .Some(0) || !pager.unmet.is_empty() }) { return }
+    let rows = w.tables[0].table.rows(mut pager, std.i64.MIN, std.i64.MAX)?
+    let rowids: Vec<i64> = []
+    while rows.next(mut pager, w.tables[0].table.schema)? is .Some(row) { rowids.push(row.rowid) }
+    for rowid in rowids {
+        let row = w.tables[0].table.find_row(mut pager, rowid)?
+        // An action can have deleted the row.
+        if row.is_some() { let _ = w.change_row(mut pager, 0, row, .None, .None, .None, 0)? }
+    }
+}
+
+// --- EXPLAIN ---
+
+/// What happens to a row. `Update` has the columns that it sets.
+enum RowEvent { Insert, Update(Vec<u64>), Delete }
+
+/// One line for each rule that a change of a row of table `at` checks, in the order of `change_row`.
+fn Writer.push_rules(w: Writer, mut lines: Vec<str>, at: u64, event: RowEvent, chosen: Option<OnConflict>, indent: str) {
+    let schema = w.tables[at].table.schema
+    let rowid = schema.columns.len()
+    let set: Option<Vec<u64>> = if event is .Update(columns) { .Some(columns.clone()) } else { .None }
+    let (deletes, updates) = (event is .Delete, event is .Update(_))
+    let moves = !deletes && is_set(set, rowid)
+    // Tables can refer to each other in a circle. Then the same lines would come again and again.
+    if indent.len() > 4 * w.tables.len() { return }
+    if !deletes {
+        for i in 0..schema.columns.len() {
+            let column = schema.columns[i]
+            if column.not_null is .Some(declared) && schema.rowid_column != .Some(i) && is_set(set, i) {
+                let action = chosen ?? declared
+                lines.push("${indent}NOT NULL ${schema.name}.${column.name}, else ${if action != .Replace { "$action" } else if column.default.is_some() { "use the default" } else { "ABORT" }}")
+            }
+        }
+        if (schema.columns.view_of().any { column => column.only.is_some() }) { lines.push("${indent}${schema.name} is STRICT: each value has the type of its column, else ABORT") }
+        for check in w.tables[at].rules.checks { if check.applies(set) { lines.push("${indent}CHECK ${check.name}, else ${if chosen is .Some(action) && action != .Replace { action } else { OnConflict.Abort }}") } }
+        if moves { lines.push("${indent}the rowid is free, else ${chosen ?? schema.on_taken_rowid}") }
+        for key in w.keys {
+            if key.child == at && is_set(set, w.key_target(key)) { lines.push("${indent}${key.name} refers to a row of ${key.parent_name}, else ${if key.deferred { "no COMMIT" } else { "ABORT at the end" }}") }
+        }
+    }
+    let replaces = moves && (chosen ?? schema.on_taken_rowid) == .Replace
+    for key in w.keys {
+        if key.parent != .Some(at) { continue }
+        for (happens, word, action) in [(deletes || replaces, "DELETE", key.on_delete), (updates && moves, "UPDATE", key.on_update)] {
+            if !happens { continue }
+            lines.push("${indent}rows of ${key.name} that refer to the old rowid: ON $word $action${if !action.acts() && key.deferred { ", checked at COMMIT" } else { "" }}")
+            if !action.acts() { continue }
+            w.push_rules(mut lines, key.child, if action == .Cascade && word == "DELETE" { .Delete } else { .Update([w.key_target(key)]) }, .Some(.Abort), "$indent    ")
+        }
+    }
+}

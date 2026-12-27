@@ -25,6 +25,10 @@ pub linear struct Pager {
     header_before: Header,
     before: Map<u32, Option<std.bytes.Bytes>>,
     free_list_checked: bool,
+    /// The rules that this transaction breaks now and must repair before its commit, and how often it breaks each one.
+    /// See `Writer.count`.
+    pub unmet: Map<str, i64>,
+    unmet_before: Map<str, i64>,
 }
 
 /// Opens a file that exists. If it cannot be written, it is opened for reading.
@@ -58,6 +62,8 @@ fn open_as(path: str, how: std.sys.OpenHow) -> Pager needs { std.sys.Fs } fails 
         header_before: header,
         before: Map.new(),
         free_list_checked: false,
+        unmet: Map.new(),
+        unmet_before: Map.new(),
     }
 }
 
@@ -124,6 +130,7 @@ pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.Io
     }
     p.header_before = p.header
     p.before = Map.new()
+    p.unmet_before = p.unmet.clone()
 }
 
 /// Forgets what the current operation wrote. Earlier operations of the transaction stay.
@@ -132,6 +139,7 @@ pub fn Pager.undo(mut p: Pager) {
         if p.before.remove(number) is .Some(.Some(page)) { p.changed.insert(number, page) } else { let _ = p.changed.remove(number) }
     }
     p.header = p.header_before
+    p.unmet = p.unmet_before.clone()
 }
 
 /// Changes a page, or adds the page `next_page`. This changes only memory, so it cannot fail.
@@ -150,13 +158,17 @@ pub fn next_page(page_count: u32, page_size: u32) -> u32 {
 pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
     p.changed = Map.new()
     p.before = Map.new()
+    p.unmet = Map.new()
+    // OR ROLLBACK ends the transaction inside a statement. An `undo` after it must not bring anything back.
+    p.unmet_before = Map.new()
     unlock(p.file)
     p.lock = .None
 }
 
 /// Makes all changes of the transaction durable, or none of them.
-/// If another program still reads the file, this is refused, and the transaction stays open.
+/// If another program still reads the file, or if a rule is still broken, this is refused, and the transaction stays open.
 pub fn Pager.commit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for rule in p.unmet.keys() { fail Refused { reason: rule.clone() } }
     if !p.changed.is_empty() { lock_exclusive(p.file)? }
     defer p.rollback()
     if p.changed.is_empty() { return }

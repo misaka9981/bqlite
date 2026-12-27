@@ -4,9 +4,9 @@ namespace bqlite
 priv fn run(mut db: Pager, sql: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(statement) = parse(sql)? else { return [] }
     let printed = std.bytes.Bytes.new()
-    match plan_statement(mut db, statement)? {
+    match plan_statement(mut db, statement, whole_second(std.time.Timestamp { ns: 1000000000000000001 }))? {
         .Print(plan) => { while plan.next(mut db)? is .Some(row) { push_line(mut printed, row, "NULL") } }
-        .Change(change) => run_change(mut db, move change)?,
+        .Change(change) => if run_change(mut db, move change)? is .Some(reason) { fail Refused { reason } },
         .Explain(text) => printed.push_str(text),
     }
     let text = std.bytes.to_str(printed.into_vec()) ?? ""

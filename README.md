@@ -4,6 +4,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 
 - **File format:** SQLite's. The real `sqlite3` reads bqlite's files, and the tests use it as the judge.
 - **Power loss:** a change is done completely or not at all, and a finished change survives. Tests cut the power on a simulated disk to check this.
+- **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
 ## Try it
@@ -39,6 +40,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
 | `tests/compare_sql.py` | Random statements on random tables print the same and leave the same rows |
+| `tests/compare_constraints.py` | Both accept and refuse the same random changes to tables with rules, name the same rule, and keep the same rows |
 | `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |

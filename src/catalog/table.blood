@@ -107,12 +107,35 @@ pub fn Catalog.open(catalog: Catalog, name: str) -> Table fails { Refused } {
     table
 }
 
+/// Whether something of this name is in the way of a new table. A trigger may share its name with a table.
+pub fn Catalog.has(catalog: Catalog, name: str) -> bool {
+    catalog.list.view_of().any { listed => listed.kind != "trigger" && std.text.eq_ignore_ascii_case(listed.name, name) }
+}
+
+/// The foreign keys of all tables, the oldest first. `wanted` is a table that will change, so every key from or to it must be known.
+pub fn Catalog.foreign_keys(catalog: Catalog, wanted: str) -> Vec<KeyRule> fails { Refused } {
+    let rules: Vec<KeyRule> = []
+    for listed in catalog.list {
+        let sql = std.text.ascii_lower_str(listed.sql)
+        if listed.kind != "table" || !sql.contains("references") { continue }
+        let statement = try { parse(listed.sql)? } catch {
+            Refused { reason } => {
+                if !sql.contains(std.text.ascii_lower_str(wanted)) { continue }
+                fail Refused { reason: "bqlite cannot read the foreign keys of ${listed.name}: $reason" }
+            },
+        }
+        if statement is .Some(.CreateTable(create)) { for rule in create.foreign_keys() { rules.push(rule.clone()) } }
+    }
+    rules
+}
+
 /// Refuses a table that bqlite must not change.
 pub fn Table.check_writable(table: Table) fails { Refused } {
-    let name = table.schema.name
-    if is_reserved_name(name) { fail Refused { reason: "the table $name belongs to SQLite and may not be changed" } }
-    if table.schema.read_only is .Some(reason) { fail Refused { reason: "$name is only for reading: $reason. Change this table with sqlite3." } }
+    if is_reserved_name(table.schema.name) { fail Refused { reason: "the table ${table.schema.name} belongs to SQLite and may not be changed" } }
+    if table.schema.read_only is .Some(reason) { fail only_for_reading(table.schema.name, reason) }
 }
+
+pub fn only_for_reading(table: str, reason: str) -> Refused { Refused { reason: "$table is only for reading: $reason. Change this table with sqlite3." } }
 
 fn stored_schema(sql: str) -> Schema fails { Refused } {
     if parse(sql)? is .Some(.CreateTable(create)) { return schema_of(create)? }
@@ -132,8 +155,8 @@ pub fn Rows.next(mut rows: Rows, mut pager: Pager, schema: Schema) -> Option<Row
     // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest has the default value.
     while values.len() < schema.columns.len() {
         let column = schema.columns[values.len()]
-        let .Some(value) = column.default else { fail Refused { reason: "bqlite cannot compute the default value of ${schema.name}.${column.name}" } }
-        values.push(value.clone())
+        let .Some(value) = column.plain_default() else { fail Refused { reason: "bqlite cannot compute the default value of ${schema.name}.${column.name}" } }
+        values.push(value)
     }
     for i in 0..values.len() {
         if schema.columns[i].affinity == .Real && values[i] is .Integer(n) { values[i] = .Real(n.to_f64()) }
@@ -142,22 +165,27 @@ pub fn Rows.next(mut rows: Rows, mut pager: Pager, schema: Schema) -> Option<Row
     .Some(Row { rowid: raw.rowid, values })
 }
 
-/// Adds a row with one value per column. Without a rowid, it gets the next one.
-pub fn Table.insert(table: Table, mut pager: Pager, rowid: Option<i64>, move values: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
-    let columns = table.schema.columns
-    for i in 0..values.len() {
-        values[i] = columns[i].affinity.convert(std.mem.replace(mut values[i], .Null))
+/// The row with this rowid.
+pub fn Table.find_row(table: Table, mut pager: Pager, rowid: i64) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let rows = table.rows(mut pager, rowid, rowid)?
+    rows.next(mut pager, table.schema)?
+}
+
+/// The rowid for a new row that does not say which one it wants.
+pub fn Table.next_rowid(table: Table, mut pager: Pager) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } { next_rowid(mut pager, table.tree)? }
+
+// These two only write the file. A statement changes rows through `Writer.change_row`, which also checks the rules.
+
+/// Adds a row with one value per column. Returns false, and changes nothing, if the rowid is taken.
+pub fn Table.insert(table: Table, mut pager: Pager, move row: Row) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for i in 0..row.values.len() {
         // An integer takes less room. `Rows.next` makes it a real again.
-        if columns[i].affinity == .Real && values[i] is .Real(r) && r.abs() < 140737488355328.0 && r.to_bits() != (-0.0f64).to_bits() {
-            if exact_integer(r) is .Some(n) { values[i] = .Integer(n) }
+        if table.schema.columns[i].affinity == .Real && row.values[i] is .Real(r) && r.abs() < 140737488355328.0 && r.to_bits() != (-0.0f64).to_bits() {
+            if exact_integer(r) is .Some(n) { row.values[i] = .Integer(n) }
         }
     }
-    if table.schema.rowid_column is .Some(i) { values[i] = .Null }
-    let at = if rowid is .Some(n) { n } else { next_rowid(mut pager, table.tree)? }
-    if !table.tree.insert(mut pager, at, encode_record(values))? {
-        let name = if table.schema.rowid_column is .Some(i) { columns[i].name.clone() } else { "rowid" }
-        fail Refused { reason: "UNIQUE constraint failed: ${table.schema.name}.$name. There is a row $at already." }
-    }
+    if table.schema.rowid_column is .Some(i) { row.values[i] = .Null }
+    table.tree.insert(mut pager, row.rowid, encode_record(row.values))?
 }
 
 /// Removes a row. Returns false if the table does not have it.

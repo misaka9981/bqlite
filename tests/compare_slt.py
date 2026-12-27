@@ -26,7 +26,7 @@ import programs
 from programs import check
 
 # When bqlite learns more SQL, this number grows. It must never get smaller.
-RIGHT = 152_553
+RIGHT = 152_557
 
 # One of the files has the text 'NULL' in a table.
 NULL = "(null)"

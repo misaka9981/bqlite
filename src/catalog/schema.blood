@@ -6,6 +6,9 @@ pub struct Schema {
     pub columns: Vec<Column>,
     /// The column declared `INTEGER PRIMARY KEY`. It is the rowid under another name, and its value in the record is null.
     pub rowid_column: Option<u64>,
+    /// What to do with a new row if its rowid is taken.
+    pub on_taken_rowid: OnConflict,
+    pub checks: Vec<Check>,
     /// Why bqlite must not change the table: it could break a rule that it does not check.
     pub read_only: Option<str>,
 }
@@ -14,59 +17,94 @@ pub struct Column {
     pub name: str,
     pub affinity: Affinity,
     pub collation: Collation,
-    /// `None` if the default is an expression that bqlite does not compute.
-    pub default: Option<Value>,
+    /// The expression after DEFAULT. Without one, the default is NULL.
+    pub default: Option<Expr>,
+    /// What to do with a new row that has NULL here. `None` if NULL is allowed.
+    pub not_null: Option<OnConflict>,
+    /// The type in capital letters, if the column takes no other values. Only STRICT tables have such columns.
+    pub only: Option<str>,
+}
+
+/// A foreign key, as the child table declares it: each value of the child must be a key of a row in the parent table.
+pub struct KeyRule {
+    pub child: str,
+    pub columns: Vec<str>,
+    pub references: References,
 }
 
 /// Refuses a table that bqlite cannot even read.
 pub fn schema_of(create: CreateTable) -> Schema fails { Refused } {
-    let schema = Schema { name: create.name.text.clone(), columns: [], rowid_column: .None, read_only: .None }
+    let schema = Schema { name: create.name.text.clone(), columns: [], rowid_column: .None, on_taken_rowid: .Abort, checks: [], read_only: .None }
+    let primary_keys: u64 = 0
+    for def in create.columns { for constraint in def.constraints { if constraint is .PrimaryKey { .. } { primary_keys += 1 } } }
+    for constraint in create.constraints { if constraint is .PrimaryKey { .. } { primary_keys += 1 } }
+    if primary_keys > 1 { fail Refused { reason: "table ${schema.name} has more than one primary key" } }
     for def in create.columns { schema.add_column(def, create.strict)? }
     for constraint in create.constraints {
         match constraint {
-            .PrimaryKey { columns, autoincrement: false, on_conflict: .None } if columns.len() == 1 && is_integer(create, columns[0].column) => {
+            .PrimaryKey { columns, autoincrement, on_conflict } if columns.len() == 1 && is_integer(create, columns[0].column) => {
                 schema.rowid_column = schema.find_column(columns[0].column.text)
+                schema.on_taken_rowid = on_conflict ?? .Abort
+                if autoincrement { schema.forbid("AUTOINCREMENT") }
             }
-            .PrimaryKey { columns, .. } => {
-                // This one is the rowid too, but with a rule that bqlite does not know.
-                if columns.len() == 1 && is_integer(create, columns[0].column) { schema.rowid_column = schema.find_column(columns[0].column.text) }
-                schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY")
-            }
+            .PrimaryKey { .. } => schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY"),
             .Unique { .. } => schema.forbid("UNIQUE"),
-            .Check(_) => schema.forbid("CHECK"),
-            .ForeignKey { .. } => schema.forbid("FOREIGN KEY"),
+            .Check(check) => schema.checks.push(check.clone()),
+            // See `CreateTable.foreign_keys`.
+            .ForeignKey { .. } => {}
         }
     }
     if create.without_rowid { fail Refused { reason: "bqlite does not support WITHOUT ROWID, which ${schema.name} has" } }
-    if create.strict { schema.forbid("STRICT") }
     schema
 }
 
 fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool) fails { Refused } {
     let is_any = strict && std.text.eq_ignore_ascii_case(def.type_name, "ANY")
     let affinity: Affinity = if def.type_name.is_empty() || is_any { .Blob } else { affinity_of(def.type_name) }
-    let column = Column { name: def.name.text.clone(), affinity, collation: .Binary, default: .Some(.Null) }
+    let column = Column { name: def.name.text.clone(), affinity, collation: .Binary, default: .None, not_null: .None, only: .None }
+    if strict {
+        let word = std.text.ascii_upper_str(def.type_name)
+        if word.is_empty() { fail Refused { reason: "missing datatype for ${schema.name}.${column.name}. Every column of a STRICT table needs one" } }
+        let known = match word { "INT" | "INTEGER" | "REAL" | "TEXT" | "BLOB" | "ANY" => true, _ => false }
+        if !known {
+            fail Refused { reason: "unknown datatype for ${schema.name}.${column.name}: ${def.type_name}. A STRICT table takes only INT, INTEGER, REAL, TEXT, BLOB, and ANY" }
+        }
+        if !is_any { column.only = .Some(word) }
+    }
     for constraint in def.constraints {
         match constraint {
             .PrimaryKey { descending: false, autoincrement, on_conflict } if std.text.eq_ignore_ascii_case(def.type_name, "INTEGER") => {
                 schema.rowid_column = .Some(schema.columns.len())
                 if autoincrement { schema.forbid("AUTOINCREMENT") }
-                if on_conflict.is_some() { schema.forbid("ON CONFLICT") }
+                schema.on_taken_rowid = on_conflict ?? .Abort
             }
             .PrimaryKey { .. } => schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY"),
-            .NotNull(_) => schema.forbid("NOT NULL"),
+            .NotNull(on_conflict) => column.not_null = .Some(on_conflict ?? .Abort),
             .Unique(_) => schema.forbid("UNIQUE"),
-            .Check(_) => schema.forbid("CHECK"),
-            .References(_) => schema.forbid("REFERENCES"),
+            .Check(check) => schema.checks.push(check.clone()),
+            // See `CreateTable.foreign_keys`.
+            .References(_) => {}
             .Collate(name) => column.collation = collation_named(name.text)?,
-            .Default(value) => {
-                column.default = plain_value(value)
-                if column.default is .Some(v) { column.default = .Some(affinity.convert(v.clone())) } else { schema.forbid("a DEFAULT that is not a plain value") }
-            }
+            .Default(value) => column.default = .Some(value.clone()),
             .Generated { .. } => fail Refused { reason: "bqlite does not support computed columns such as ${schema.name}.${column.name}" },
         }
     }
     schema.columns.push(move column)
+}
+
+/// The foreign keys of a table, in the order of the text.
+pub fn CreateTable.foreign_keys(create: CreateTable) -> Vec<KeyRule> {
+    let rules: Vec<KeyRule> = []
+    let child = create.name.text
+    for def in create.columns {
+        for constraint in def.constraints {
+            if constraint is .References(references) { rules.push(KeyRule { child: child.clone(), columns: [def.name.text.clone()], references: references.clone() }) }
+        }
+    }
+    for constraint in create.constraints {
+        if constraint is .ForeignKey { columns, references } { rules.push(KeyRule { child: child.clone(), columns: [name.text.clone() for name in columns], references: references.clone() }) }
+    }
+    rules
 }
 
 /// Remembers the first rule that bqlite cannot keep.
@@ -88,6 +126,13 @@ fn plain_value(e: Expr) -> Option<Value> {
         .Unary { op: .Plus, operand: .Literal(v) } => .Some(v.clone()),
         _ => .None,
     }
+}
+
+/// The default, if it is a plain value. Only such a default can stand in for a value that is missing in the file.
+pub fn Column.plain_default(column: Column) -> Option<Value> {
+    let .Some(e) = column.default else { return .Some(.Null) }
+    let .Some(v) = plain_value(e) else { return .None }
+    .Some(column.affinity.convert(v))
 }
 
 /// The position of a column. Upper and lower case count as the same name.

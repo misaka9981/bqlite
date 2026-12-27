@@ -11,8 +11,8 @@ test "CREATE TABLE says what each column means" {
     assert schema.read_only.is_none()
     assert [column.affinity for column in schema.columns] == [Affinity.Integer, .Text, .Real, .Blob]
     assert schema.columns[1].collation == .NoCase
-    assert schema.columns[1].default == .Some(.Text("x"))
-    assert schema.columns[2].default == .Some(.Real(-5.0))
+    assert schema.columns[1].plain_default() == .Some(.Text("x"))
+    assert schema.columns[2].plain_default() == .Some(.Real(-5.0))
     assert schema.find_column("NAME") == .Some(1)
     assert schema.find_column("rowid") == .None
 }

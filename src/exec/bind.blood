@@ -120,6 +120,7 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             bound
         }
         .Function { name, distinct, arguments } => {
+            if is_clock(name) { return plain(.Constant(.Text(clock_text(name, p.now))), []) }
             let word = std.text.ascii_lower_str(name.text)
             if is_aggregate(word, arguments.len()) {
                 // The query computed it already for a whole group of rows.
@@ -148,6 +149,12 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             plain(.InSubquery { value: v.formula.clone(), number, correlated }, [v])
         }
     }
+}
+
+/// The date, the time, or both, as SQLite writes them. They are in UTC.
+fn clock_text(name: Name, now: std.time.DateTime) -> str {
+    let (date, time) = (std.time.format_date(now.date), std.time.format_time(now.time))
+    match std.text.ascii_upper_str(name.text) { "CURRENT_DATE" => date, "CURRENT_TIME" => time, _ => "$date $time" }
 }
 
 /// Plans a query that is used as a value or after IN, and returns its only column.

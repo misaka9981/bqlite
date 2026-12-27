@@ -1,0 +1,158 @@
+namespace bqlite
+
+// Rules between two tables: a value of the child must be the key of a row in the parent.
+//
+// Changes of several rows can break a rule for a moment. `UPDATE people SET id = id + 10` leaves pets without an owner
+// until its last row, or until ON UPDATE CASCADE has changed the pets. So nothing is refused at once. Each change counts
+// the references that it breaks or repairs, and the count must be 0 at the end of the statement, or at the commit if the
+// key is DEFERRED.
+
+/// A foreign key between two tables of a `Writer`.
+struct ForeignKey {
+    /// `pets.owner`, for messages.
+    name: str,
+    parent_name: str,
+    child: u64,
+    column: u64,
+    /// `None` if the table does not exist. This can only happen while the child is dropped.
+    parent: Option<u64>,
+    on_delete: ForeignAction,
+    on_update: ForeignAction,
+    deferred: bool,
+}
+
+/// SQLite would stop with 1000 actions inside each other too.
+const DEEPEST_ACTION: u64 = 1000
+
+fn ForeignKey.failure(key: ForeignKey) -> str { "FOREIGN KEY constraint failed: ${key.name} refers to a row that ${key.parent_name} does not have" }
+
+// --- What CREATE TABLE says ---
+
+/// The position of the child column.
+fn KeyRule.column_in(rule: KeyRule, child: Schema) -> u64 fails { Refused } {
+    let names = std.text.join(rule.columns, ", ")
+    if rule.columns.len() != 1 || rule.references.columns.len() > 1 { fail not_yet("a foreign key of several columns, such as (${names}) in ${rule.child},") }
+    let .Some(i) = child.find_column(rule.columns[0]) else { fail Refused { reason: "unknown column $names in the foreign key of ${rule.child}" } }
+    i
+}
+
+/// Refuses a key to anything but the INTEGER PRIMARY KEY of the parent. Without an index, bqlite could not find the row fast.
+fn KeyRule.check_parent(rule: KeyRule, parent: Schema) fails { Refused } {
+    let wanted = rule.references.columns
+    if parent.rowid_column is .Some(i) && (wanted.is_empty() || std.text.eq_ignore_ascii_case(wanted[0].text, parent.columns[i].name)) { return }
+    let columns = if wanted.is_empty() { "" } else { "(${wanted[0].text})" }
+    fail not_yet("REFERENCES ${parent.name}$columns, which is not an INTEGER PRIMARY KEY,")
+}
+
+/// Whether the key can change or delete rows of the child.
+fn KeyRule.acts(rule: KeyRule) -> bool { rule.references.on_delete.acts() || rule.references.on_update.acts() }
+
+fn ForeignAction.acts(action: ForeignAction) -> bool { action != .NoAction && action != .Restrict }
+
+/// Refuses a new table with rules that bqlite could not keep later.
+fn Planner.check_new_table(mut p: Planner, create: CreateTable) fails { Refused } {
+    let schema = schema_of(create)?
+    let _ = p.rules(schema)?
+    for rule in create.foreign_keys() {
+        let _ = rule.column_in(schema)?
+        if std.text.eq_ignore_ascii_case(rule.references.table.text, schema.name) { rule.check_parent(schema)?; continue }
+        // The parent may come later. Until then, the child cannot be changed.
+        if p.catalog.find(rule.references.table.text)? is .Some(parent) { rule.check_parent(parent.schema)? }
+    }
+    for rule in p.catalog.foreign_keys(schema.name)? { if std.text.eq_ignore_ascii_case(rule.references.table.text, schema.name) { rule.check_parent(schema)? } }
+}
+
+// --- Counting ---
+
+/// The rowid that a value refers to. A value such as 'x' refers to no row.
+fn rowid_in(v: Value) -> Option<i64> { if Affinity.Integer.convert(v.clone()) is .Integer(n) { .Some(n) } else { .None } }
+
+/// Adds to the number of broken references of a key.
+fn Writer.count(mut w: Writer, mut pager: Pager, key: u64, change: i64) {
+    let rule = w.keys[key].failure()
+    if w.keys[key].deferred { add_to(mut pager.unmet, rule, change) } else { add_to(mut w.unmet, rule, change) }
+}
+
+fn add_to(mut counts: Map<str, i64>, rule: str, change: i64) {
+    let count = (counts.get_cloned(rule) ?? 0) + change
+    // A file from sqlite3 can have broken references that nobody counted. So a repair may find nothing to count down.
+    if count > 0 { counts.insert(rule.clone(), count) } else { let _ = counts.remove(rule) }
+}
+
+fn Writer.is_broken(w: Writer, pager: Pager, key: u64) -> bool {
+    if w.keys[key].deferred { pager.unmet.contains(w.keys[key].failure()) } else { w.unmet.contains(w.keys[key].failure()) }
+}
+
+/// Counts the references of a child row that have no parent. `change` is 1 for a row that was added, and -1 for one that
+/// will be removed. `other` is the same row after or before the change. What both have in common does not count.
+fn Writer.count_missing_parents(mut w: Writer, mut pager: Pager, at: u64, row: Row, other: Option<Row>, change: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for i in 0..w.keys.len() {
+        if w.keys[i].child != at || change < 0 && !w.is_broken(pager, i) { continue }
+        let column = w.keys[i].column
+        if row.values[column] is .Null { continue }
+        // A row can be its own parent. Then a new rowid can break a reference that did not change.
+        if other is .Some(before) && before.values[column] == row.values[column] && w.keys[i].parent != .Some(at) { continue }
+        let found = if w.keys[i].parent is .Some(parent) && rowid_in(row.values[column]) is .Some(rowid) { w.tables[parent].table.find_row(mut pager, rowid)?.is_some() } else { false }
+        if !found { w.count(mut pager, i, change) }
+    }
+}
+
+/// Counts the rows that refer to a parent row. `change` is 1 if the parent is gone, and -1 if it is new.
+fn Writer.count_children(mut w: Writer, mut pager: Pager, at: u64, rowid: i64, change: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for i in 0..w.keys.len() {
+        if w.keys[i].parent != .Some(at) || change < 0 && !w.is_broken(pager, i) { continue }
+        let children = w.children(mut pager, i, rowid)?.len().to_i64()
+        if children > 0 { w.count(mut pager, i, change * children) }
+    }
+}
+
+/// The rowids of the rows that refer to a parent row. This reads the whole child table, because there is no index yet.
+fn Writer.children(w: Writer, mut pager: Pager, key: u64, parent: i64) -> Vec<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let column = w.keys[key].column
+    let table = w.tables[w.keys[key].child].table
+    let is_rowid = table.schema.rowid_column == .Some(column)
+    let rows = table.rows(mut pager, if is_rowid { parent } else { std.i64.MIN }, if is_rowid { parent } else { std.i64.MAX })?
+    let found: Vec<i64> = []
+    while rows.next(mut pager, table.schema)? is .Some(row) { if rowid_in(row.values[column]) == .Some(parent) { found.push(row.rowid) } }
+    found
+}
+
+// --- Actions ---
+
+/// The column that an action sets, as in `is_set`.
+fn Writer.key_target(w: Writer, key: ForeignKey) -> u64 {
+    let schema = w.tables[key.child].table.schema
+    if schema.rowid_column == .Some(key.column) { schema.columns.len() } else { key.column }
+}
+
+/// Does what ON DELETE and ON UPDATE say after a parent row lost its rowid `old`. After a delete, `new` is `None`.
+/// The newest key comes first, as in SQLite. The order matters if one key deletes a child and another one sets it to NULL.
+fn Writer.act_on_children(mut w: Writer, mut pager: Pager, at: u64, old: i64, new: Option<i64>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    for i in 0..w.keys.len() {
+        if w.keys[i].parent != .Some(at) { continue }
+        let action = if new.is_none() { w.keys[i].on_delete } else { w.keys[i].on_update }
+        if action == .NoAction { continue }
+        if depth == DEEPEST_ACTION { fail Refused { reason: "too many levels of ON DELETE and ON UPDATE inside each other. At most $DEEPEST_ACTION are possible" } }
+        let children = w.children(mut pager, i, old)?
+        if action == .Restrict {
+            if !children.is_empty() { fail Broken { reason: "FOREIGN KEY constraint failed: ${w.keys[i].name} still refers to row $old of ${w.keys[i].parent_name}", action: .Abort } }
+            continue
+        }
+        let (child, column) = (w.keys[i].child, w.keys[i].column)
+        let set: Option<Vec<u64>> = .Some([w.key_target(w.keys[i])])
+        for rowid in children {
+            // An earlier action can have deleted the row.
+            let .Some(row) = w.tables[child].table.find_row(mut pager, rowid)? else { continue }
+            let changed: Option<Row> = .None
+            if !(action == .Cascade && new.is_none()) {
+                let value = match action { .Cascade => Value.Integer(new ?? 0), .SetDefault => w.tables[child].rules.default(column, mut pager)?, _ => Value.Null }
+                let after = row.clone()
+                if w.tables[child].table.schema.rowid_column == .Some(column) { after.rowid = rowid_from(value)? }
+                after.values[column] = value
+                changed = .Some(after)
+            }
+            // The words of the statement, such as OR IGNORE, do not count for its actions.
+            let _ = w.change_row(mut pager, child, .Some(row), changed, set, .Some(.Abort), depth + 1)?
+        }
+    }
+}

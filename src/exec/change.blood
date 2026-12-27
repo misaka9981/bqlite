@@ -2,21 +2,55 @@ namespace bqlite
 
 // The statements that change the file.
 
-/// Changes everything that the plan says, or nothing.
-pub fn run_change(mut pager: Pager, move change: ChangePlan) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Changes everything that the plan says, or nothing. Only OR FAIL keeps the rows before the wrong one. Then this returns
+/// the reason, and the caller must still commit.
+pub fn run_change(mut pager: Pager, move change: ChangePlan) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     // The rows are collected before the first change. A scan that runs while its table changes could miss a row,
     // or find one twice.
     let rows: Vec<Vec<Value>> = []
     while change.source.next(mut pager)? is .Some(row) { rows.push(row) }
     pager.start_writing()?
     errdefer pager.undo()
+    let failed: Option<str> = .None
+    try { change.run(mut pager, rows)? } catch {
+        Broken { reason, action: .Fail } => failed = .Some(reason),
+        Broken { reason, action: .Rollback } => {
+            pager.rollback()
+            fail Refused { reason: "$reason. The whole transaction was rolled back." }
+        },
+        Broken { reason, .. } => fail Refused { reason },
+        e => fail e,
+    }
+    change.writer.finish()?
+    failed
+}
+
+fn ChangePlan.run(mut change: ChangePlan, mut pager: Pager, rows: Vec<Vec<Value>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     match change.kind {
         .Nothing => {}
-        .Insert { table, targets } => for row in rows { insert_row(mut pager, table, targets, row)? },
-        .Update { table, set } => for row in rows { update_row(mut pager, table, set, last_integer(row), mut change.source.queries)? },
-        .Delete(table) => for row in rows { let _ = table.delete(mut pager, last_integer(row))? },
+        .Insert(targets) => for row in rows {
+            let new = change.writer.new_row(mut pager, targets, row)?
+            let _ = change.writer.change_row(mut pager, 0, .None, .Some(new), .None, change.chosen, 0)?
+        },
+        .Update(set) => {
+            let columns: Option<Vec<u64>> = .Some([assignment.0 for assignment in set])
+            for row in rows {
+                // OR REPLACE and actions can have changed or deleted the row since the scan.
+                let .Some(old) = change.writer.tables[0].table.find_row(mut pager, last_integer(row))? else { continue }
+                let new = updated_row(mut pager, change.writer.tables[0].table.schema, set, old, mut change.source.queries)?
+                let _ = change.writer.change_row(mut pager, 0, .Some(old), .Some(new), columns, change.chosen, 0)?
+            }
+        }
+        .Delete => for row in rows {
+            let old = change.writer.tables[0].table.find_row(mut pager, last_integer(row))?
+            if old.is_some() { let _ = change.writer.change_row(mut pager, 0, old, .None, .None, .None, 0)? }
+        },
         .Create(create) => create_table(mut pager, create)?,
-        .Drop(table) => table.drop(mut pager)?,
+        .Drop => {
+            change.writer.empty_table(mut pager)?
+            change.writer.finish()?
+            change.writer.tables[0].table.drop(mut pager)?
+        }
     }
 }
 
@@ -24,56 +58,65 @@ pub fn run_change(mut pager: Pager, move change: ChangePlan) needs { std.sys.Fs 
 pub struct ChangePlan {
     label: str,
     kind: ChangeKind,
+    /// The table to change. CREATE TABLE has none.
+    writer: Writer,
+    /// The word after OR, as in INSERT OR IGNORE.
+    chosen: Option<OnConflict>,
     /// The rows to insert, or the rows to change with their rowid as the last value. Empty for other statements.
     source: Plan,
 }
 
-/// What EXPLAIN shows.
+/// What EXPLAIN shows: the rules for each row, and where the rows come from.
 pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    match change.kind {
-        .Insert { .. } | .Update { .. } | .Delete(_) => "${change.label}\n`-- ${change.source.tree(mut pager, "    ")?}",
-        .Nothing | .Create(_) | .Drop(_) => "${change.label}\n",
+    let event: RowEvent = match change.kind {
+        .Nothing | .Create(_) => return "${change.label}\n",
+        .Insert(_) => .Insert,
+        .Update(set) => .Update([assignment.0 for assignment in set]),
+        .Delete | .Drop => .Delete,
     }
+    let lines: Vec<str> = []
+    change.writer.push_rules(mut lines, 0, event, change.chosen, "")
+    let rules = std.text.join(["|-- check: $line\n" for line in lines], "")
+    if change.kind is .Drop { return "${change.label}\n$rules" }
+    "${change.label}\n$rules`-- ${change.source.tree(mut pager, "    ")?}"
 }
 
 enum ChangeKind {
     Nothing,
     /// For each value of a source row, the column that gets it. The position after the last column is the rowid.
-    Insert { table: Table, targets: Vec<u64> },
-    Update { table: Table, set: Vec<(u64, Formula)> },
-    Delete(Table),
+    Insert(Vec<u64>),
+    Update(Vec<(u64, Formula)>),
+    Delete,
     Create(CreateTable),
-    Drop(Table),
+    Drop,
 }
 
-pub fn plan_change(move catalog: Catalog, statement: Statement) -> ChangePlan fails { Refused } {
+pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.DateTime) -> ChangePlan fails { Refused } {
+    let p = Planner.new(move catalog, now)
     match statement {
-        .Insert(insert) => plan_insert(move catalog, insert)?,
+        .Insert(insert) => plan_insert(move p, insert)?,
         .Update(update) => {
-            refuse_conflict_action(update.on_conflict)?
-            let table = catalog.open(update.table.text)?
-            table.check_writable()?
-            let p = Planner.new(move catalog)
+            let writer = p.writer(update.table.text, false)?
+            let schema = writer.tables[0].table.schema.clone()
             let rows = p.rows_to_change(update.table, update.alias, update.where)?
-            let set = [(target(table, assignment.column)?, p.bind(assignment.value)?.formula) for assignment in update.set]
-            ChangePlan { label: "update ${table.schema.name}", source: p.finish(rows), kind: .Update { table, set } }
+            let set = [(target(schema, assignment.column)?, p.bind(assignment.value)?.formula) for assignment in update.set]
+            ChangePlan { label: "update ${schema.name}", source: p.finish(rows), writer, chosen: update.on_conflict, kind: .Update(set) }
         }
         .Delete(delete) => {
-            let table = catalog.open(delete.table.text)?
-            table.check_writable()?
-            let p = Planner.new(move catalog)
+            let writer = p.writer(delete.table.text, false)?
             let rows = p.rows_to_change(delete.table, delete.alias, delete.where)?
-            ChangePlan { label: "delete from ${table.schema.name}", source: p.finish(rows), kind: .Delete(table) }
+            ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", source: p.finish(rows), writer, chosen: .None, kind: .Delete }
         }
-        .CreateTable(create) => without_rows("create the table ${create.name.text}", .Create(create.clone())),
+        .CreateTable(create) => {
+            // If the name is taken, `create_table` says so.
+            if !p.catalog.has(create.name.text) { p.check_new_table(create)? }
+            without_rows("create the table ${create.name.text}", .Create(create.clone()))
+        }
         .DropTable { name, if_exists } => {
-            let found = catalog.find(name.text)?
-            if found is .Some(table) {
-                table.check_writable()?
-                return without_rows("drop the table ${table.schema.name}", .Drop(table))
-            }
-            if !if_exists { fail Refused { reason: "there is no table ${name.text}" } }
-            without_rows("nothing to drop", .Nothing)
+            if p.catalog.find(name.text)?.is_none() && if_exists { return without_rows("nothing to drop", .Nothing) }
+            let plan = without_rows("drop the table ${name.text}", .Drop)
+            plan.writer = p.writer(name.text, true)?
+            plan
         }
         .CreateIndex(_) => fail not_yet("CREATE INDEX"),
         .DropIndex { .. } => fail not_yet("DROP INDEX"),
@@ -81,15 +124,13 @@ pub fn plan_change(move catalog: Catalog, statement: Statement) -> ChangePlan fa
     }
 }
 
-fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values([]), queries: [] }, kind } }
+fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values([]), queries: [] }, writer: Writer { tables: [], keys: [], unmet: Map.new() }, chosen: .None, kind } }
 
-fn plan_insert(move catalog: Catalog, insert: Insert) -> ChangePlan fails { Refused } {
-    refuse_conflict_action(insert.on_conflict)?
-    let table = catalog.open(insert.table.text)?
-    table.check_writable()?
-    let name = table.schema.name.clone()
-    let targets = if insert.columns.is_empty() { [if table.schema.rowid_column == .Some(i) { table.schema.columns.len() } else { i } for i in 0..table.schema.columns.len()] } else { [target(table, column)? for column in insert.columns] }
-    let p = Planner.new(move catalog)
+fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } {
+    let writer = p.writer(insert.table.text, false)?
+    let schema = writer.tables[0].table.schema.clone()
+    let name = schema.name.clone()
+    let targets = if insert.columns.is_empty() { [if schema.rowid_column == .Some(i) { schema.columns.len() } else { i } for i in 0..schema.columns.len()] } else { [target(schema, column)? for column in insert.columns] }
     let rows = if insert.rows is .Some(select) {
         let query = p.query(select)?
         let width = query.names.len()
@@ -102,17 +143,11 @@ fn plan_insert(move catalog: Catalog, insert: Insert) -> ChangePlan fails { Refu
         targets = []
         Operator.values([[]])
     }
-    ChangePlan { label: "insert into $name", source: p.finish(rows), kind: .Insert { table, targets } }
-}
-
-fn refuse_conflict_action(given: Option<OnConflict>) fails { Refused } {
-    // ABORT is what happens anyway.
-    if given is .Some(action) && action != .Abort { fail not_yet("OR $action") }
+    ChangePlan { label: "insert into $name", source: p.finish(rows), writer, chosen: insert.on_conflict, kind: .Insert(targets) }
 }
 
 /// The position that a value for this name goes to.
-fn target(table: Table, name: Name) -> u64 fails { Refused } {
-    let schema = table.schema
+fn target(schema: Schema, name: Name) -> u64 fails { Refused } {
     let found = schema.find_column(name.text)
     if found is .Some(i) && schema.rowid_column != found { return i }
     if found.is_none() && !is_rowid_name(name.text) { fail Refused { reason: "table ${schema.name} has no column named ${name.text}" } }
@@ -121,32 +156,33 @@ fn target(table: Table, name: Name) -> u64 fails { Refused } {
 
 fn last_integer(row: Vec<Value>) -> i64 { if !row.is_empty() && row[row.len() - 1] is .Integer(n) { n } else { 0 } }
 
-fn insert_row(mut pager: Pager, table: Table, targets: Vec<u64>, row: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
-    let values = [column.default.clone() ?? .Null for column in table.schema.columns]
-    values.push(.Null)
-    // If a column is named twice, the first value counts.
-    let i = targets.len()
-    while i > 0 {
-        i -= 1
-        values[targets[i]] = row[i].clone()
+/// The row that INSERT describes. The columns that it does not name get their defaults.
+fn Writer.new_row(w: Writer, mut pager: Pager, targets: Vec<u64>, given: Vec<Value>) -> Row needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let width = w.tables[0].table.schema.columns.len()
+    let values: Vec<Value> = []
+    for i in 0..width + 1 {
+        // If a column is named twice, the first value counts.
+        let at = targets.find_index { target => target == i }
+        values.push(if at is .Some(at) { given[at].clone() } else if i < width { w.tables[0].rules.default(i, mut pager)? } else { .Null })
     }
-    let given = values.pop() ?? .Null
+    let wanted = values.pop() ?? .Null
     // NULL asks for the next rowid.
-    let rowid: Option<i64> = if given is .Null { .None } else { .Some(rowid_from(given)?) }
-    table.insert(mut pager, rowid, values)?
+    let rowid = if wanted is .Null { w.tables[0].table.next_rowid(mut pager)? } else { rowid_from(wanted)? }
+    if w.tables[0].table.schema.rowid_column is .Some(i) { values[i] = .Integer(rowid) }
+    Row { rowid, values }
 }
 
-fn update_row(mut pager: Pager, table: Table, set: Vec<(u64, Formula)>, rowid: i64, mut queries: Vec<Subquery>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
-    let rows = table.rows(mut pager, rowid, rowid)?
-    let .Some(row) = rows.next(mut pager, table.schema)? else { return }
-    row.values.push(.Integer(rowid))
-    let old = row.values.clone()
+/// The row that UPDATE makes from an old one.
+fn updated_row(mut pager: Pager, schema: Schema, set: Vec<(u64, Formula)>, old: Row, mut queries: Vec<Subquery>) -> Row needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let before = old.values.clone()
+    before.push(.Integer(old.rowid))
+    let values = before.clone()
     // All new values are computed from the old row, so `SET a = b, b = a` swaps them. As in SQLite, a correlated query
     // that reads this table sees the rows that were changed before this one.
-    for change in set { row.values[change.0] = change.1.value(Here { outer: [], row: old }, mut pager, mut queries)? }
-    let new_rowid = rowid_from(row.values.pop() ?? .Null)?
-    let _ = table.delete(mut pager, rowid)?
-    table.insert(mut pager, .Some(new_rowid), row.values)?
+    for change in set { values[change.0] = change.1.value(Here { outer: [], row: before }, mut pager, mut queries)? }
+    let rowid = rowid_from(values.pop() ?? .Null)?
+    if schema.rowid_column is .Some(i) { values[i] = .Integer(rowid) }
+    Row { rowid, values }
 }
 
 fn rowid_from(v: Value) -> i64 fails { Refused } {

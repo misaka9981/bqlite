@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 5.
+Done: blocks 1 to 6.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -249,6 +249,7 @@ Question: how does a database keep wrong data out?
 | `src/catalog/schema.blood` | Also: defaults, strict types, checks, and foreign keys of a table |
 | `src/exec/constraint.blood` | Whether one new row is allowed, and what happens if it is not |
 | `src/exec/foreign_key.blood` | Rules between two tables |
+| `src/exec/writer.blood` | `Writer.change_row`: the only place that inserts, updates, or deletes a row. Checks, foreign keys, and later the index entries hang on it |
 
 - **`NOT NULL`, `DEFAULT`, `CHECK`, `STRICT`, `INTEGER PRIMARY KEY`, and foreign keys.** `UNIQUE` and other primary keys need an index to be checked fast, so they come in block 7. Until then a table that has them stays read-only.
 - **`STRICT` tables** accept only values of the declared type, by SQLite's rules. A normal table keeps SQLite's loose rules.
@@ -256,6 +257,8 @@ Question: how does a database keep wrong data out?
 - **Foreign keys are always checked.** sqlite3 checks them only after `PRAGMA foreign_keys = ON`, to protect old programs. bqlite has no old programs.
 - **A foreign key** may point to an `INTEGER PRIMARY KEY` now, and to unique columns after block 7. The actions `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, and `NO ACTION` follow SQLite. A `DEFERRED` key is checked at the commit, and a commit that breaks one is refused while the transaction stays open.
 - **Without an index on the child column,** each change of a parent scans the child table. Symptom: deletes get slow. Block 7 uses an index if there is one.
+- **Broken references are counted, not refused at once.** `UPDATE people SET id = id + 10` breaks references for a moment. The count must be 0 at the end of the statement, or at the commit for a deferred key.
+- **bqlite is stricter than sqlite3 3.54 in one place:** a statement that fails with a type error changes nothing. In a transaction, sqlite3 can keep the rows that the statement added before the error.
 - **Not covered:** `AUTOINCREMENT`, generated columns, `ALTER TABLE`. They are refused by name.
 
 ## Block 7: secondary indexes

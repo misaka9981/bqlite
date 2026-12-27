@@ -35,8 +35,9 @@ priv fn insert(mut pager: Pager, table: str, values: Vec<Value>) -> i64 needs { 
     let opened = read_catalog(mut pager)?.open(table)?
     pager.start_writing()?
     errdefer pager.undo()
-    opened.insert(mut pager, .None, values.clone())?
-    opened.tree.largest_rowid(mut pager)? ?? 0
+    let rowid = opened.next_rowid(mut pager)?
+    assert opened.insert(mut pager, Row { rowid, values: values.clone() })?
+    rowid
 }
 
 /// Removes a row that must exist.

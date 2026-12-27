@@ -1,0 +1,99 @@
+namespace bqlite
+
+// The rules for one row alone: NOT NULL, the types of a STRICT table, and CHECK. Rules between two tables are in
+// foreign_key.blood, and whether the rowid is free is in writer.blood.
+
+/// The expressions of a CREATE TABLE, ready to run.
+pub struct Rules {
+    /// The default of each column.
+    defaults: Vec<Formula>,
+    checks: Vec<ReadyCheck>,
+}
+
+/// `reads` has the columns in the condition.
+struct ReadyCheck { name: str, condition: Formula, reads: Vec<u64> }
+
+/// Why a new row is not allowed, and what this does to the statement and its transaction. IGNORE is not here, because it
+/// only skips the row.
+pub struct Broken { pub reason: str, pub action: OnConflict }
+
+/// Prepares the rules of a table. A DEFAULT sees no column, and a CHECK sees the columns of its row.
+fn Planner.rules(mut p: Planner, schema: Schema) -> Rules fails { Refused } {
+    let scopes = std.mem.replace(mut p.scopes, [Scope.new(0)])
+    let queries = p.queries.len()
+    let defaults = [if column.default is .Some(e) { p.bind(e)?.formula.clone() } else { Formula.Constant(.Null) } for column in schema.columns]
+    p.scopes[0].add_table(schema.name, schema)
+    let checks: Vec<ReadyCheck> = []
+    for check in schema.checks {
+        let condition = p.bind(check.condition)?.formula.clone()
+        checks.push(ReadyCheck { name: check.name.clone(), condition, reads: std.mem.take(mut p.scopes[0].used) })
+    }
+    if p.queries.len() > queries { fail Refused { reason: "a CHECK or a DEFAULT of ${schema.name} has a query inside, and that is not allowed" } }
+    p.scopes = scopes
+    Rules { defaults, checks }
+}
+
+/// Whether a change gives this column a value. `set` has the columns that an UPDATE names, and an INSERT gives a value to
+/// each column. The number of the rowid is the one after the last column.
+fn is_set(set: Option<Vec<u64>>, column: u64) -> bool { if set is .Some(columns) { columns.contains(column) } else { true } }
+
+fn ReadyCheck.applies(check: ReadyCheck, set: Option<Vec<u64>>) -> bool { set.is_none() || check.reads.view_of().any { column => is_set(set, column) } }
+
+/// Converts the values of a new row as its columns want, and checks the rules. Returns false if the row must be skipped.
+/// `chosen` is the word after OR in the statement. It wins over the ON CONFLICT of a rule.
+/// An UPDATE checks only the rules for the columns in `set`, as in SQLite.
+/// The first broken rule names the error, so the order is the one of SQLite.
+fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
+    for i in 0..schema.columns.len() {
+        let .Some(declared) = schema.columns[i].not_null else { continue }
+        if !(row.values[i] is .Null) || schema.rowid_column == .Some(i) || !is_set(set, i) { continue }
+        match chosen ?? declared {
+            // Here REPLACE takes the default. If that is NULL too, the check below refuses it.
+            .Replace if schema.columns[i].default.is_some() => row.values[i] = rules.default(i, mut pager)?,
+            .Ignore => return false,
+            action => fail Broken { reason: "NOT NULL constraint failed: ${schema.name}.${schema.columns[i].name}", action },
+        }
+    }
+    for i in 0..schema.columns.len() {
+        let column = schema.columns[i]
+        if row.values[i] is .Null && column.not_null.is_some() && schema.rowid_column != .Some(i) && is_set(set, i) {
+            fail Broken { reason: "NOT NULL constraint failed: ${schema.name}.${column.name}", action: .Abort }
+        }
+        row.values[i] = column.affinity.convert(std.mem.replace(mut row.values[i], .Null))
+    }
+    if !(rules.checks.view_of().any { check => check.applies(set) }) { return true }
+
+    schema.check_types(row.values)?
+    let values = row.values.clone()
+    values.push(.Integer(row.rowid))
+    for check in rules.checks {
+        if !check.applies(set) { continue }
+        // NULL means unknown, and only a condition that is false refuses the row.
+        if truth_of(check.condition.value(Here { outer: [], row: values }, mut pager, mut [])?) != .Some(false) { continue }
+        let action = chosen ?? .Abort
+        if action == .Ignore { return false }
+        fail Broken { reason: "CHECK constraint failed: ${check.name}", action }
+    }
+    true
+}
+
+fn Rules.default(rules: Rules, i: u64, mut pager: Pager) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    rules.defaults[i].value(Here { outer: [], row: [] }, mut pager, mut [])?
+}
+
+/// Refuses a value of another type in a STRICT table. The values are converted already, so '12' in an INT column is 12 here.
+fn Schema.check_types(schema: Schema, values: Vec<Value>) fails { Refused } {
+    for i in 0..values.len() {
+        let column = schema.columns[i]
+        let .Some(wanted) = column.only else { continue }
+        let (found, fits) = match values[i] {
+            .Null => ("NULL", true),
+            .Integer(_) => ("INT", column.affinity == .Integer),
+            .Real(_) => ("REAL", column.affinity == .Real),
+            .Text(_) => ("TEXT", column.affinity == .Text),
+            .Blob(_) => ("BLOB", column.affinity == .Blob),
+        }
+        // As in SQLite, this always ends the whole statement, even after OR IGNORE.
+        if !fits { fail Refused { reason: "cannot store $found value in $wanted column ${schema.name}.${column.name}" } }
+    }
+}
