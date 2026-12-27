@@ -1,0 +1,241 @@
+namespace bqlite
+
+/// One page of a table, kept as the exact bytes of the file. A leaf page has the rows. An interior
+/// page has no rows, only the way to them: its children, and which rowids each child has.
+///
+///   page:          | page header | cell positions, growing right | free space | cells, growing left | reserved |
+///   leaf cell:     | record size (varint) | rowid (varint) | record |
+///   interior cell: | child page (4 bytes) | the largest rowid that the child may have (varint) |
+///
+/// A long record has only its first part here. The number of its first overflow page (4 bytes) follows.
+///
+/// The page header, counted from `start`:
+///   0     the kind of page: 13 for a leaf, 5 for an interior page
+///   1..3  the first free block, a gap that a delete by sqlite3 left between cells. bqlite makes none.
+///   3..5  how many cells the page has
+///   5..7  where the cells begin
+///   7     how many bytes are lost in gaps under 4 bytes, too small for a free block
+///   8..12 only in an interior page: the last child, for all rowids after the last cell
+pub struct Page {
+    bytes: std.bytes.Bytes,
+    /// Where the page header starts: 100 on page 1, because the file header comes first. Otherwise 0.
+    start: u64,
+    /// Where the reserved bytes start. Cells end here.
+    end: u64,
+    /// How many bytes nothing uses, gaps between cells included.
+    free: u64,
+}
+
+/// Where one cell and its parts lie in the page.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    /// The rowid of a row, or the largest rowid of a child.
+    pub rowid: i64,
+    /// The size of the whole record. 0 in an interior page.
+    size: u64,
+    /// The first overflow page, or 0 if the whole record is in this page.
+    overflow: u32,
+    from: u64,
+    record: u64,
+    record_end: u64,
+    to: u64,
+}
+
+/// A cell outside any page, on its way into one.
+pub struct LooseCell {
+    pub rowid: i64,
+    bytes: std.bytes.Bytes,
+}
+
+/// A leaf page with no rows.
+pub fn Page.empty(start: u64, page_size: u64, reserved: u64) -> Page {
+    let page = Page { bytes: std.bytes.Bytes.zeroed(page_size), start, end: page_size - reserved, free: 0 }
+    page.fill(true, [])
+    page
+}
+
+/// Takes the bytes of a whole page and checks all of it, so that later steps can trust it.
+pub fn Page.load(move bytes: std.bytes.Bytes, start: u64, reserved: u64) -> Page fails { Refused } {
+    let end = bytes.len() - reserved
+    let page = Page { bytes, start, end, free: 0 }
+    let kind = page.bytes.byte(start)
+    if kind == 2 || kind == 10 { fail Refused { reason: "this table is stored as an index (WITHOUT ROWID), which bqlite cannot read" } }
+    if kind != 13 && kind != 5 { fail Refused { reason: "the file is damaged: a page has the unknown kind $kind" } }
+    let begin = page.cells_begin()
+    if page.positions_end() > begin || begin > end { fail Refused { reason: "the file is damaged: the parts of a page overlap" } }
+    let room = end - begin
+    let before: Option<i64> = .None
+    for i in 0..page.len() {
+        let cell = page.cell(i)?
+        if cell.from < begin || cell.to - cell.from > room { fail Refused { reason: "the file is damaged: the cells of a page overlap" } }
+        room -= cell.to - cell.from
+        if before is .Some(rowid) && rowid >= cell.rowid { fail Refused { reason: "the file is damaged: rowid ${cell.rowid} comes after $rowid" } }
+        before = .Some(cell.rowid)
+    }
+    page.free = room + begin - page.positions_end()
+    page
+}
+
+pub fn Page.is_leaf(page: Page) -> bool { page.bytes.byte(page.start) == 13 }
+
+/// How many cells the page has. An interior page has one more child than cells.
+pub fn Page.len(page: Page) -> u64 { std.bytes.load_u16_be(page.bytes, page.start + 3).to_u64() }
+
+/// Finds cell number `i`, counted from 0 in rowid order.
+pub fn Page.cell(page: Page, i: u64) -> Cell fails { Refused } {
+    let from = std.bytes.load_u16_be(page.bytes, page.position_at(i)).to_u64()
+    let cells = page.bytes.view_range(0, page.end)
+    if !page.is_leaf() {
+        let rowid = read_varint(cells, from + 4)?
+        let to = rowid.next
+        return Cell { rowid: rowid.value.cast_signed(), size: 0, overflow: 0, from, record: to, record_end: to, to }
+    }
+    let size = read_varint(cells, from)?
+    let rowid = read_varint(cells, size.next)?
+    let record_end = rowid.next + local_size(size.value, page.end)
+    let to = if record_end - rowid.next < size.value { record_end + 4 } else { record_end }
+    if to > page.end { fail Refused { reason: "the file is damaged: a row goes past the end of its page" } }
+    let overflow = if to > record_end { std.bytes.load_u32_be(page.bytes, record_end) } else { 0 }
+    Cell { rowid: rowid.value.cast_signed(), size: size.value, overflow, from, record: rowid.next, record_end, to }
+}
+
+/// The record of a cell that `cell` returned, or the first part of a long one.
+pub fn Page.record(page: Page, cell: Cell) -> [u8] { page.bytes.view_range(cell.record, cell.record_end) }
+
+/// The page number of child `i` of an interior page. The last child comes after all cells.
+pub fn Page.child(page: Page, i: u64) -> u32 {
+    if i == page.len() { return std.bytes.load_u32_be(page.bytes, page.start + 8) }
+    std.bytes.load_u32_be(page.bytes, std.bytes.load_u16_be(page.bytes, page.position_at(i)).to_u64())
+}
+
+/// The first cell with this rowid or a larger one, or `len` if there is none.
+/// In an interior page, this is also the number of the child that has the rowid.
+pub fn Page.search(page: Page, rowid: i64) -> u64 fails { Refused } {
+    let low: u64 = 0
+    let high = page.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if page.cell(middle)?.rowid < rowid { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The cell of a row. `overflow` is what `Pager.write_overflow` returned for the record.
+pub fn row_cell(rowid: i64, record: [u8], overflow: u32, usable: u64) -> LooseCell {
+    let bytes = std.bytes.Bytes.new()
+    push_varint(mut bytes, record.len())
+    push_varint(mut bytes, rowid.cast_unsigned())
+    bytes.push_bytes(record[..local_size(record.len(), usable)])
+    if overflow != 0 { bytes.push_u32_be(overflow) }
+    LooseCell { rowid, bytes }
+}
+
+/// The cell of a child whose rowids go up to `rowid`.
+pub fn child_cell(child: u32, rowid: i64) -> LooseCell {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(child)
+    push_varint(mut bytes, rowid.cast_unsigned())
+    LooseCell { rowid, bytes }
+}
+
+/// The bytes that a cell needs in a page: its own, and two for its position.
+pub fn LooseCell.size(cell: LooseCell) -> u64 { cell.bytes.len() + 2 }
+
+/// The bytes that a page has for cells and their positions.
+pub fn Page.room(page: Page, leaf: bool) -> u64 { page.end - page.start - header_size(leaf) }
+
+/// Puts a cell before cell number `i`. Returns false, and changes nothing, if the page has no room.
+pub fn Page.insert(mut page: Page, i: u64, cell: LooseCell) -> bool fails { Refused } {
+    if cell.size() > page.free { return false }
+    page.pack()?
+    let count = page.len()
+    let from = page.cells_begin() - cell.bytes.len()
+    page.bytes.copy_from_slice(from, cell.bytes, 0, cell.bytes.len())
+    // Move the later positions right by one, and put the new one in the gap.
+    let at = page.position_at(i)
+    page.bytes.copy_within(at + 2, at, 2 * (count - i))
+    page.bytes.put_u16_be(at, from.to_u16())
+    page.set_header(count + 1, from)
+    page.free -= cell.size()
+    true
+}
+
+/// Removes cell number `i`. The caller frees the overflow pages of the cell.
+pub fn Page.remove(mut page: Page, i: u64) fails { Refused } {
+    page.pack()?
+    let count = page.len()
+    let begin = page.cells_begin()
+    let gone = page.cell(i)?
+    let size = gone.to - gone.from
+    // Close the gap: the cells before it in the page move right.
+    page.bytes.copy_within(begin + size, begin, gone.from - begin)
+    let at = page.position_at(i)
+    page.bytes.copy_within(at, at + 2, 2 * (count - i - 1))
+    for j in 0..count - 1 {
+        let from = std.bytes.load_u16_be(page.bytes, page.position_at(j)).to_u64()
+        if from < gone.from { page.bytes.put_u16_be(page.position_at(j), (from + size).to_u16()) }
+    }
+    page.set_header(count - 1, begin + size)
+    page.free += size + 2
+}
+
+/// Copies all cells out of the page. The last child of an interior page becomes a cell too.
+/// Its rowids go up to `max`, which only the parent of the page knows.
+pub fn Page.loose_cells(page: Page, max: i64) -> Vec<LooseCell> fails { Refused } {
+    let cells: Vec<LooseCell> = []
+    for i in 0..page.len() {
+        let cell = page.cell(i)?
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_bytes(page.bytes.view_range(cell.from, cell.to))
+        cells.push(LooseCell { rowid: cell.rowid, bytes })
+    }
+    if !page.is_leaf() { cells.push(child_cell(page.child(page.len()), max)) }
+    cells
+}
+
+/// Replaces the content of the page, the opposite of `loose_cells`. The cells must fit.
+/// The file header on page 1 and the reserved bytes stay.
+pub fn Page.fill(mut page: Page, leaf: bool, cells: [LooseCell]) {
+    for i in page.start..page.end { page.bytes.set(i, 0) }
+    page.bytes.set(page.start, if leaf { 13 } else { 5 })
+    let count = cells.len()
+    if !leaf {
+        count -= 1
+        page.bytes.copy_from_slice(page.start + 8, cells[count].bytes, 0, 4)
+    }
+    let begin = page.end
+    for i in 0..count {
+        let bytes = cells[i].bytes.view_of()
+        begin -= bytes.len()
+        page.bytes.copy_from_slice(begin, bytes, 0, bytes.len())
+        page.bytes.put_u16_be(page.position_at(i), begin.to_u16())
+    }
+    page.set_header(count, begin)
+    page.free = begin - page.positions_end()
+}
+
+/// Joins the gaps that sqlite3 left between cells with the free space in the middle.
+fn Page.pack(mut page: Page) fails { Refused } {
+    if page.free == page.cells_begin() - page.positions_end() { return }
+    let cells = page.loose_cells(std.i64.MAX)?
+    page.fill(page.is_leaf(), cells)
+}
+
+fn header_size(leaf: bool) -> u64 { if leaf { 8 } else { 12 } }
+
+/// Where the position of cell number `i` is stored.
+fn Page.position_at(page: Page, i: u64) -> u64 { page.start + header_size(page.is_leaf()) + 2 * i }
+
+fn Page.positions_end(page: Page) -> u64 { page.position_at(page.len()) }
+
+fn Page.cells_begin(page: Page) -> u64 {
+    let stored = std.bytes.load_u16_be(page.bytes, page.start + 5).to_u64()
+    // 65536 does not fit in two bytes, so the format stores it as 0.
+    if stored == 0 { 65536 } else { stored }
+}
+
+fn Page.set_header(mut page: Page, count: u64, begin: u64) {
+    page.bytes.put_u16_be(page.start + 3, count.to_u16())
+    // For 65536, `to_u16` keeps the low 16 bits, which gives the 0 that the format wants.
+    page.bytes.put_u16_be(page.start + 5, begin.to_u16())
+}

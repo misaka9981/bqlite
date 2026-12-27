@@ -19,7 +19,7 @@ tools/blood run -- shell school.db     # then type: help
 ## Test it
 
 ```sh
-tools/test-all    # everything below, in under a minute
+tools/test-all    # everything below, in about a minute
 ```
 
 It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power losses). Then it runs the scripts that compare bqlite with the real `sqlite3`:
@@ -27,5 +27,6 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | Script | Compares |
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
+| `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

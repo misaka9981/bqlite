@@ -1,10 +1,12 @@
 """Runs the two programs that the tests compare: bqlite and the real sqlite3."""
 
 import concurrent.futures
+import fcntl
 import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SQLITE = ["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null"]
@@ -29,6 +31,19 @@ def build(folder):
         return
     bqlite = str(folder / "bqlite")
     subprocess.run(["tools/blood", "build", "-o", bqlite], cwd=ROOT, check=True, capture_output=True)
+
+
+def unit_test_files(folder, variable, test):
+    """Runs one unit test that writes files into the folder which the environment variable names."""
+    folder.mkdir()
+    environment = {**os.environ, variable: str(folder), "BLOOD_NO_VERDICT_CACHE": "1"}
+    # Blood cannot build one checkout twice at the same time, so the scripts wait for each other.
+    with open(pathlib.Path(tempfile.gettempdir()) / "bqlite-unit-tests.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        subprocess.run(["tools/blood", "test", "-k", test], cwd=ROOT, env=environment, check=True, capture_output=True)
+    files = sorted(folder.iterdir())
+    check(len(files) > 100, f"the unit test {test} wrote only {len(files)} files")
+    return files
 
 
 def run_together(jobs):

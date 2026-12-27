@@ -1,0 +1,56 @@
+namespace bqlite
+
+/// The most bytes of clean pages that stay in memory. This is the default limit of SQLite: 2000 times
+/// 1024 bytes. It holds all interior pages of a table with millions of short rows, so finding a row
+/// there reads one page of the file.
+const CACHE_BYTES: u64 = 2048000
+
+/// Copies of pages, exactly as they are in the file. A changed page is not here: it stays in
+/// `Pager.changed` until the commit has written it.
+///
+/// The copies are valid as long as the change counter of the file is `counter`.
+struct Cache {
+    slots: Vec<Slot>,
+    /// Which slot has a page.
+    places: Map<u32, u64>,
+    /// The slot that `put` looks at next when it needs one.
+    hand: u64,
+    counter: u32,
+}
+
+struct Slot {
+    number: u32,
+    page: std.bytes.Bytes,
+    /// Whether the page was read since the hand came by.
+    used: bool,
+}
+
+fn Cache.new(counter: u32) -> Cache { Cache { slots: [], places: Map.new(), hand: 0, counter } }
+
+fn Cache.get(mut cache: Cache, number: u32) -> Option<std.bytes.Bytes> {
+    let .Some(place) = cache.places.get_cloned(number) else { return .None }
+    cache.slots[place].used = true
+    .Some(cache.slots[place].page.clone())
+}
+
+/// Adds a page, or replaces it. A full cache forgets a page that was not read for a while: the hand
+/// goes around and takes the first page that was not read since its last visit.
+fn Cache.put(mut cache: Cache, number: u32, move page: std.bytes.Bytes) {
+    if cache.places.get_cloned(number) is .Some(place) {
+        cache.slots[place].page = page
+        return
+    }
+    if (cache.slots.len() + 1) * page.len() <= CACHE_BYTES {
+        cache.places.insert(number, cache.slots.len())
+        cache.slots.push(Slot { number, page, used: false })
+        return
+    }
+    while cache.slots[cache.hand].used {
+        cache.slots[cache.hand].used = false
+        cache.hand = (cache.hand + 1) % cache.slots.len()
+    }
+    let _ = cache.places.remove(cache.slots[cache.hand].number)
+    cache.places.insert(number, cache.hand)
+    cache.slots[cache.hand] = Slot { number, page, used: false }
+    cache.hand = (cache.hand + 1) % cache.slots.len()
+}

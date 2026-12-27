@@ -4,7 +4,6 @@ Exits with 1 at the first difference.
 Run from the repository root: python3 -I tests/compare_recovery.py
 """
 
-import os
 import pathlib
 import random
 import shutil
@@ -58,7 +57,8 @@ class Session:
         out = b""
         while not out.endswith(self.answer):
             byte = self.process.stdout.read(1)
-            check(byte, "a program stopped too early", line, out.decode())
+            if not byte:
+                check(False, "a program stopped too early", line, out.decode())
             out += byte
         return out[: -len(self.answer)].decode()
 
@@ -80,15 +80,6 @@ def bqlite_session(db):
 
 OLD = ["1|'Ann'|30", "1|'Rex'|'Ann'"]
 NEW = ["1|'Ann'|30", "2|'Bob'|31", "rooms"]
-
-
-def make_images(folder):
-    """The simulated disk cuts the power at every step of a commit. The unit test writes the files here."""
-    environment = {**os.environ, "BQLITE_IMAGES": str(folder), "BLOOD_NO_VERDICT_CACHE": "1"}
-    subprocess.run(["tools/blood", "test", "-k", "crash images"], cwd=programs.ROOT, env=environment, check=True, capture_output=True)
-    images = sorted(folder.iterdir())
-    check(len(images) > 100, f"the unit test wrote only {len(images)} crash images")
-    return images
 
 
 def crash_image(image):
@@ -291,7 +282,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bqlite-recovery-") as name:
         folder = pathlib.Path(name)
         programs.build(folder)
-        images = make_images(folder / "images")
+        images = programs.unit_test_files(folder / "images", "BQLITE_IMAGES", "crash images")
         jobs = [(crash_image, image) for image in images]
         jobs += [(handmade_journals, folder, seed) for seed in range(20)]
         jobs += [
@@ -309,4 +300,5 @@ def main():
     print(f"  sqlite3 left a journal with {seen['segments']} segments.")
 
 
-main()
+if __name__ == "__main__":
+    main()

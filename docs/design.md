@@ -16,7 +16,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 | Folder | Owns |
 |---|---|
-| `src/storage/` | The file: header, pages, reading and writing them. Later: the journal, the page cache, the B-tree |
+| `src/storage/` | The file: header, pages, reading and writing them. The journal, the page cache, the B-tree |
 | `src/record/` | Values and rows as bytes |
 | `src/catalog/` | Which tables exist, and the operations on them |
 | `src/sql/`, `src/exec/` | Added in block 5: the parser, and the operators that run a query |
@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 3, and 4a.
+Done: blocks 1 to 4.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -150,7 +150,7 @@ free pages: header bytes 32 to 39 -> trunk page: | next trunk | how many | free 
 |---|---|
 | `src/storage/page.blood` | One page, leaf or interior, as bytes: replaces `leaf.blood`. No file access |
 | `src/storage/tree.blood` | A table as a tree of pages, known by its root page number: find a row, insert, delete, and a cursor that walks the rows in order |
-| `src/storage/pager.blood` | Adds a page cache with a fixed limit |
+| `src/storage/cache.blood` | Clean pages in memory, with a fixed limit |
 
 - **The root keeps its page number,** because the list of tables stores it. A full root moves its content into a new child and becomes the parent.
 - **Page 1 is the root of the list of tables,** and its header starts at byte 100. It can split like any other root.
@@ -159,3 +159,5 @@ free pages: header bytes 32 to 39 -> trunk page: | next trunk | how many | free 
 - **The cache** keeps clean pages between transactions while the change counter stays the same. Changed pages stay in memory until commit, as before.
 - **The cursor** gives one row at a time, so that a scan does not load the whole table. Block 5 reads rows only through it.
 - **Damaged trees** end in a refusal: a page that is its own ancestor, a wrong kind of page, rowids out of order.
+- **Measured** with `tests/compare_tree.py`: in a table of 1,000,000 rows, one row costs 4 pages (page 1, and one for each of 3 levels). A scan reads all 30,367 pages in 5.5 MiB of memory. 100,000 rows added at the end fill leaf pages to 99.5%, the same as sqlite3.
+- **Not covered:** a table must not change while a cursor is open on it. The cursor would still see old pages. A huge transaction keeps all its changed pages in memory.

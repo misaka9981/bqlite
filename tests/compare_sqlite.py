@@ -220,18 +220,8 @@ def bqlite_writes(folder, seed):
         agree(db, table, columns, expected, "after inserts")
         bqlite_delete(db, table, expected, some(rng, expected))
         agree(db, table, columns, expected, "after deletes")
-        # Fill the page. The first refused row ends it.
-        while True:
-            row = random_row(rng, len(columns), longest)
-            command = " ".join(["insert", name_for_bqlite(table), *map(for_bqlite, row)])
-            before = db.read_bytes()
-            if shell(db, [command])[0]:
-                expected[max(expected) + 1] = row
-                continue
-            check(db.read_bytes() == before, "a refused insert changed the file")
-            refused(db, command, "the table is full")
-            break
-        agree(db, table, columns, expected, "with a full page")
+        bqlite_insert(db, table, expected, [random_row(rng, len(columns), longest) for _ in range(40)])
+        agree(db, table, columns, expected, "with several pages")
         bqlite_delete(db, table, expected, list(expected))
         agree(db, table, columns, expected, "after deleting every row")
 
@@ -316,6 +306,9 @@ def refusals(folder):
         ("delete people 2", "no row 2"),
         ("delete people x", "not a rowid"),
         ("delete people", "needs one rowid"),
+        ("get people 2", "no row 2"),
+        ("get people x", "not a rowid"),
+        ("get people", "needs one rowid"),
         ("table PEOPLE a", "exists already"),
         ("table sqlite_people a", "belong to SQLite"),
         ("table pets a b A", "appears twice"),
@@ -343,7 +336,6 @@ def refusals(folder):
         ('create table "t"("a", "b"); create trigger g after insert on T begin select 1; end;', None, "trigger g"),
         ('create table "t"("a" primary key, "b") without rowid;', "WITHOUT ROWID", only_reads),
         ("create virtual table t using fts5(a, b);", "no page in the file", only_reads),
-        ('create table "t"("a", "b"); insert into t select value, zeroblob(100) from generate_series(1, 99);', "more than one page", "more than one page"),
         ("""create table "t"("a", "b"); insert into t values(1, cast(x'ff' as text));""", "not UTF-8", None),
         ('pragma encoding = "UTF-16le"; create table "t"("a", "b");', "UTF-16", "UTF-16"),
         ('pragma journal_mode = wal; create table "t"("a", "b");', "WAL", "WAL"),
@@ -376,16 +368,6 @@ def refusals(folder):
     refused(vacuum, "table u a", "auto-vacuum")
     change(vacuum, ["insert t 1"])
     agree(vacuum, "t", ["a"], {1: [1]}, "in an auto-vacuum file")
-
-    many = folder / "many.db"
-    sqlite(many, "".join(f"create table t{i}(a);" for i in range(200)))
-    refused(many, "table u a", "more than one page")
-    full = folder / "full.db"
-    new_file(full, (512, 0))
-    while shell(full, [f"table t{full.stat().st_size} a"])[0]:
-        pass
-    refused(full, f"table t{full.stat().st_size} a", "no room for the table")
-    check(sqlite(full, "pragma integrity_check;") == ["ok"], "integrity_check fails with a full page 1")
 
     cut = folder / "cut.db"
     cut.write_bytes(db.read_bytes()[:4096])

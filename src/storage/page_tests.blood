@@ -1,0 +1,178 @@
+namespace bqlite
+
+/// What a cell must hold: a record in a leaf page, 4 bytes for a page number in an interior page.
+@derive(Eq)
+struct Expected { rowid: i64, content: Vec<u8> }
+
+/// The content of a page, in the order the page gives it, without the last child.
+priv fn content_of(page: Page) -> Vec<Expected> fails { Refused } {
+    let found: Vec<Expected> = []
+    for i in 0..page.len() {
+        let cell = page.cell(i)?
+        let content = if page.is_leaf() { page.record(cell).to_vec() } else { page_number(page.child(i)) }
+        found.push(Expected { rowid: cell.rowid, content })
+    }
+    found
+}
+
+priv fn page_number(number: u32) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(number)
+    bytes.view_of().to_vec()
+}
+
+/// Adds a cell at its place. Returns whether the page took it. If not, checks that nothing changed.
+priv fn try_insert(mut page: Page, rowid: i64, content: [u8]) -> bool fails { Refused } {
+    let before = page.bytes.clone()
+    let cell = if page.is_leaf() { row_cell(rowid, content, 0, page.end) } else { child_cell(std.bytes.load_u32_be(content, 0), rowid) }
+    let taken = page.insert(page.search(rowid)?, cell)?
+    if !taken { assert page.bytes.view_of() == before.view_of() }
+    taken
+}
+
+/// Removes a cell. Returns false if the page does not have it.
+priv fn try_remove(mut page: Page, rowid: i64) -> bool fails { Refused } {
+    let i = page.search(rowid)?
+    if i == page.len() || page.cell(i)?.rowid != rowid { return false }
+    page.remove(i)?
+    true
+}
+
+/// Whether `load` refuses these bytes instead of stopping the program.
+priv fn refuses_page(bytes: std.bytes.Bytes) -> bool {
+    try { let _ = Page.load(bytes.clone(), 0, 0)?; false } catch { Refused { .. } => true }
+}
+
+const LAST_CHILD: u32 = 77
+
+/// An empty page with marks in the bytes that must never change: before the page header, and after the end.
+priv fn marked_page(leaf: bool, start: u64) -> Page {
+    let page = Page.empty(start, 512, 12)
+    for i in 0..start { page.bytes.set(i, 0xAA) }
+    for i in 500..512 { page.bytes.set(i, 0xBB) }
+    if !leaf { page.fill(false, [child_cell(LAST_CHILD, std.i64.MAX)]) }
+    page
+}
+
+priv fn cell_size(leaf: bool, cell: Expected) -> u64 {
+    let size = varint(cell.rowid.cast_unsigned()).len() + cell.content.len() + 2
+    if leaf { size + varint(cell.content.len()).len() } else { size }
+}
+
+test "random inserts and removes keep a page equal to a sorted list" {
+    for (leaf, start) in [(true, 0u64), (true, 100), (false, 0), (false, 100)] {
+        for seed in 0..20 {
+            let rng = std.rand.seeded(seed)
+            let page = marked_page(leaf, start)
+            let expected: Vec<Expected> = []
+            let refused: u64 = 0
+            for _ in 0..400 {
+                if rng.below(5) < 3 {
+                    // Records of 2 to 41 bytes, and rowids of every size, negative ones too.
+                    let content = std.rand.stream_bytes(rng.next(), if leaf { 2 + rng.below(40) } else { 4 })
+                    let new = Expected { rowid: rng.next().cast_signed() >> rng.below(64).to_i64(), content }
+                    let place: u64 = 0
+                    let used = cell_size(leaf, new)
+                    let exists = false
+                    for cell in expected {
+                        exists = exists || cell.rowid == new.rowid
+                        if cell.rowid < new.rowid { place += 1 }
+                        used += cell_size(leaf, cell)
+                    }
+                    if exists { continue }
+                    let fits = used <= 500 - start - if leaf { 8 } else { 12 }
+                    assert try_insert(mut page, new.rowid, new.content)? == fits
+                    if fits { expected.insert(place, move new)? } else { refused += 1 }
+                } else if !expected.is_empty() {
+                    let gone = expected.remove(rng.below(expected.len()))?
+                    assert try_remove(mut page, gone.rowid)?
+                    assert !try_remove(mut page, gone.rowid)?
+                }
+                let copy = Page.load(page.bytes.clone(), start, 12)?
+                assert content_of(copy)? == expected
+                assert copy.free == page.free
+                assert leaf || copy.child(copy.len()) == LAST_CHILD
+            }
+            assert refused > 0
+            // Taking all cells out and putting them back gives the same content.
+            page.fill(leaf, page.loose_cells(std.i64.MAX)?)
+            assert content_of(page)? == expected
+            for i in 0..start { assert page.bytes.byte(i) == 0xAA }
+            for i in 500..512 { assert page.bytes.byte(i) == 0xBB }
+        }
+    }
+}
+
+test "search finds the first cell with the rowid or a larger one" {
+    let page = Page.empty(0, 512, 0)
+    assert page.search(5)? == 0
+    for rowid in [10i64, 20, 30] { assert try_insert(mut page, rowid, [2, 0])? }
+    for (rowid, place) in [(std.i64.MIN, 0u64), (10i64, 0), (11, 1), (20, 1), (30, 2), (31, 3), (std.i64.MAX, 3)] {
+        assert page.search(rowid)? == place
+    }
+}
+
+test "a full page takes as many rows as were removed" {
+    let record = Vec.filled<u8>(50, 7)
+    let page = Page.empty(0, 4096, 0)
+    let count: i64 = 0
+    while try_insert(mut page, count + 1, record)? { count += 1 }
+    // Each row takes 50 bytes, 2 varints of one byte, and a position of 2 bytes.
+    assert count == (4096 - 8) / 54
+    for i in 1i64..=10 { assert try_remove(mut page, i * 7)? }
+    for i in 1i64..=10 { assert try_insert(mut page, i * 7, record)? }
+    assert !try_insert(mut page, count + 1, record)?
+}
+
+test "a long record keeps its first part and a page number in the page" {
+    // 465 bytes still stay in a page with 500 usable bytes. Of 466 bytes, only 38 do.
+    for (size, local, overflow) in [(465u64, 465u64, 0u32), (466, 38, 9)] {
+        let page = Page.empty(0, 512, 12)
+        let record = std.rand.stream_bytes(1, size)
+        assert page.insert(0, row_cell(1, record, overflow, 500))?
+        let cell = Page.load(page.bytes.clone(), 0, 12)?.cell(0)?
+        assert (cell.size, cell.overflow) == (size, overflow)
+        assert page.record(cell) == record[..local]
+    }
+}
+
+test "an empty page of 65536 bytes stores its row start as 0" {
+    let page = Page.empty(0, 65536, 0)
+    assert page.bytes.view_of()[5..7] == [0, 0]
+    assert try_insert(mut page, 1, [2, 0])?
+    assert page.cell(0)?.from == 65532
+}
+
+test "a damaged page is refused" {
+    for leaf in [true, false] {
+        let good = Page.empty(0, 512, 0)
+        if !leaf { good.fill(false, [child_cell(LAST_CHILD, std.i64.MAX)]) }
+        for rowid in 1i64..=5 { assert try_insert(mut good, rowid, Vec.filled<u8>(if leaf { 60 } else { 4 }, 7))? }
+        // Damage every byte in turn. The page may still be readable, but nothing may stop the program.
+        let refused: u64 = 0
+        for at in 0..512 {
+            for value in [0u8, 1, 127, 128, 255] {
+                let bytes = good.bytes.clone()
+                bytes.set(at, value)
+                if refuses_page(bytes) { refused += 1 } else {
+                    let page = Page.load(move bytes, 0, 0)?
+                    if page.search(9)? == page.len() { let _ = try_insert(mut page, 9, [2, 0, 0, 0])? }
+                    let _ = try_remove(mut page, 2)?
+                    page.fill(page.is_leaf(), page.loose_cells(std.i64.MAX)?)
+                }
+            }
+        }
+        assert refused > 0
+    }
+}
+
+test "rowids out of order are refused" {
+    for leaf in [true, false] {
+        for (first, second, good) in [(1i64, 2i64, true), (2, 2, false), (3, 2, false), (-1, 1, true), (1, -1, false)] {
+            let cells: Vec<LooseCell> = if leaf { [row_cell(first, [2, 0], 0, 512), row_cell(second, [2, 0], 0, 512)] } else { [child_cell(5, first), child_cell(6, second), child_cell(7, 9)] }
+            let page = Page.empty(0, 512, 0)
+            page.fill(leaf, cells)
+            assert refuses_page(page.bytes) != good
+        }
+    }
+}

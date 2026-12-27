@@ -60,15 +60,37 @@ priv enum Change {
     ReuseAtOnce,
     /// Uses 3 pages that an earlier commit freed, and 2 new ones.
     ReuseLater,
+    /// Adds a row to a table whose only page is full, so the root moves its rows into two new pages.
+    MoveRootDown,
+    /// Adds a row to a full leaf page in the middle. It and its neighbors share their rows with a new page.
+    Split,
+    /// Deletes rows until three leaf pages become two.
+    Merge,
 }
 
-/// Pages 4 to 6 have the chain of a long row, or are free after it.
+const PEOPLE: Tree = Tree { root: 2 }
+
+/// Adds a row that takes about a fourth of a page.
+priv fn add_person(mut db: Pager, rowid: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.start_writing()?
+    PEOPLE.insert(mut db, rowid, encode_record([.Blob(std.rand.stream_bytes(rowid.cast_unsigned(), 900)), .Null]))?
+}
+
+/// After it, pages 4 to 6 have the chain of a long row, or are free, or are the leaf pages of `people`.
 priv fn make_before(change: Change) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     make_school()?
     if change is .School { return }
     let db = Pager.open(SCHOOL)?
     defer db.close()
     db.begin()?
+    if change is .MoveRootDown | .Split | .Merge {
+        delete(mut db, "people", 1)?
+        let rows = if change is .MoveRootDown { 4i64 } else { 12i64 }
+        for i in 1..=rows { add_person(mut db, i * 10)? }
+        // Four rows fit in a page. Two rows are left in the first leaf page, and two in the last.
+        if change is .Merge { for rowid in [10i64, 20, 90, 100] { delete(mut db, "people", rowid)? } }
+        return db.commit()?
+    }
     let _ = insert(mut db, "people", [.Blob(std.rand.stream_bytes(1, 3 * 4092)), .Null])?
     db.commit()?
     if change is .ReuseLater {
@@ -83,8 +105,14 @@ priv fn commit_change(change: Change) needs { std.sys.Fs } fails { std.sys.IoErr
     let db = Pager.open(SCHOOL)?
     defer db.close()
     db.begin()?
-    if change is .ReuseAtOnce { delete(mut db, "people", 2)? }
-    let _ = insert(mut db, "people", [.Blob(std.rand.stream_bytes(2, 5 * 4092)), .Null])?
+    match change {
+        .MoveRootDown | .Split => add_person(mut db, 55)?,
+        .Merge => { for rowid in [50i64, 60, 70] { delete(mut db, "people", rowid)? } }
+        _ => {
+            if change is .ReuseAtOnce { delete(mut db, "people", 2)? }
+            let _ = insert(mut db, "people", [.Blob(std.rand.stream_bytes(2, 5 * 4092)), .Null])?
+        }
+    }
     db.commit()?
 }
 
@@ -113,12 +141,16 @@ priv layer Committing(change: Change, files: BeforeAfter): std.sim.CutSweepTarge
 }
 
 test "a power loss during a commit leaves the old or the new file" {
-    // Pages in the old file, pages in the new file, and free pages in the old file.
-    for (change, old, new, free) in [(Change.School, 3u64, 4u64, 0u32), (.ReuseAtOnce, 6, 8, 0), (.ReuseLater, 6, 8, 3)] {
+    // Pages in the old file and in the new file, and free pages in both.
+    let cases = [
+        (Change.School, 3u64, 4u64, 0u32, 0u32), (.ReuseAtOnce, 6, 8, 0, 0), (.ReuseLater, 6, 8, 3, 0),
+        (.MoveRootDown, 3, 5, 0, 0), (.Split, 6, 7, 0, 0), (.Merge, 6, 6, 0, 1),
+    ]
+    for (change, old, new, old_free, new_free) in cases {
         let files = provide { std.sys.MemFs } { before_and_after(change)? }
         assert (files.old.len(), files.new.len()) == (old * 4096, new * 4096)
-        assert std.bytes.load_u32_be(files.old, 36) == free
-        assert std.bytes.load_u32_be(files.new, 36) == 0
+        assert std.bytes.load_u32_be(files.old, 36) == old_free
+        assert std.bytes.load_u32_be(files.new, 36) == new_free
         let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? }
         dbg("commit: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
         assert sweep.baseline()
@@ -181,7 +213,7 @@ test "a power loss during recovery still leads to the old file" {
 }
 
 test "a finished commit survives a power loss" {
-    for change in [Change.School, .ReuseAtOnce, .ReuseLater] {
+    for change in [Change.School, .ReuseAtOnce, .ReuseLater, .MoveRootDown, .Split, .Merge] {
         let files = provide { std.sys.MemFs } { before_and_after(change)? }
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let lost: u64 = 0
@@ -267,11 +299,11 @@ test "rollback never touches the file" {
         defer db.close()
         db.begin()?
         change_school(mut db)?
-        assert scan(db, "people")?.len() == 2
+        assert all_rows(mut db, "people")?.len() == 2
         db.rollback()
         assert std.sys.Fs.read(SCHOOL)? == old
         db.begin()?
-        assert scan(db, "people")?.len() == 1
+        assert all_rows(mut db, "people")?.len() == 1
     }
 }
 
@@ -294,7 +326,7 @@ test "two pagers share one file as SQLite's locks allow" {
         change_school(mut a)?
         // One program will write. Others can still read, but not write.
         b.begin()?
-        assert scan(b, "people")?.len() == 1
+        assert all_rows(mut b, "people")?.len() == 1
         assert try { b.start_writing()?; false } catch { Refused { .. } => true, _ => ? }
         // While b reads, a cannot commit. Its transaction stays open, and it works later.
         assert try { a.commit()?; false } catch { Refused { .. } => true, _ => ? }
@@ -302,7 +334,7 @@ test "two pagers share one file as SQLite's locks allow" {
         b.rollback()
         a.commit()?
         b.begin()?
-        assert scan(b, "people")?.len() == 2
+        assert all_rows(mut b, "people")?.len() == 2
     }
 }
 

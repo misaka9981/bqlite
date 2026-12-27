@@ -56,10 +56,12 @@ const HELP: str = r#"commands:
   table NAME COLUMN COLUMN ...   create a table, as in: table people name age
   insert NAME VALUE VALUE ...    add a row, as in: insert people 'Ann' 30
   select NAME                    show all rows as rowid|value|value
+  get NAME ROWID                 show one row, as in: get people 2
   delete NAME ROWID              remove one row, as in: delete people 2
   begin                          start a transaction: the changes after it belong together
   commit                         save all changes since begin
   rollback                       forget all changes since begin
+  stats                          show how many pages were used since the last stats
   help                           show this list
   exit                           leave the shell
 Without begin, each command is saved at once.
@@ -105,15 +107,21 @@ fn run_commands(mut pager: Pager, path: str) -> u8 needs { std.sys.Fs, std.sys.S
     }
 }
 
-/// Runs one command and returns what to print.
-fn run_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Runs one command and returns what to print. Only rows are printed at once, because there can be many.
+fn run_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let command = words[0].text.clone()
     if command == "help" { return HELP }
+    if command == "stats" {
+        let answer = "pages used: ${pager.pages_used}, read from the file: ${pager.pages_read}\n"
+        pager.pages_used = 0
+        pager.pages_read = 0
+        return answer
+    }
     if command == "begin" || command == "commit" || command == "rollback" {
         if words.len() > 1 { fail Refused { reason: "$command stands alone. Run: $command" } }
         return run_transaction_command(mut pager, command)?
     }
-    if command != "table" && command != "insert" && command != "select" && command != "delete" {
+    if command != "table" && command != "insert" && command != "select" && command != "get" && command != "delete" {
         fail Refused { reason: "there is no command $command. To see all commands, run: help" }
     }
     if pager.in_transaction() { return run_table_command(mut pager, words)? }
@@ -141,7 +149,7 @@ fn run_transaction_command(mut pager: Pager, command: str) -> str needs { std.sy
     "rolled back\n"
 }
 
-fn run_table_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn run_table_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let command = words[0].text.clone()
     if words.len() < 2 { fail Refused { reason: "$command needs the name of a table. To see an example, run: help" } }
     let name = words[1].text.clone()
@@ -156,21 +164,47 @@ fn run_table_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.
         "inserted row ${insert(mut pager, name, values)?}\n"
     } else if command == "select" {
         if !rest.is_empty() { fail Refused { reason: "select shows all rows and takes only a table name. Run: select $name" } }
-        let lines = ""
-        for row in scan(pager, name)? {
-            lines.push("${row.rowid}")
-            for value in row.values { lines.push("|$value") }
-            lines.push("\n")
-        }
-        lines
+        print_rows(mut pager, name)?
+        ""
     } else {
-        if rest.len() != 1 { fail Refused { reason: "delete needs one rowid, as in: delete $name 2" } }
+        if rest.len() != 1 { fail Refused { reason: "$command needs one rowid, as in: $command $name 2" } }
         let rowid = try { std.num.parse_i64(rest[0].text)? } catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail Refused { reason: "${rest[0].text} is not a rowid. Give the number that select shows first, as in: delete $name 2" },
+            std.Malformed { .. } | std.Overflow { .. } => fail Refused { reason: "${rest[0].text} is not a rowid. Give the number that select shows first, as in: $command $name 2" },
+        }
+        if command == "get" {
+            let rows = scan_range(mut pager, name, rowid, rowid)?
+            let .Some(row) = rows.next(mut pager)? else { fail Refused { reason: "$name has no row $rowid. To see its rows, run: select $name" } }
+            return line_of(row)
         }
         delete(mut pager, name, rowid)?
         "deleted row $rowid\n"
     }
+}
+
+/// Prints the rows while it reads them, so that a long table does not fill the memory.
+fn print_rows(mut pager: Pager, table: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let rows = scan(mut pager, table)?
+    let lines = ""
+    loop {
+        let row = try { rows.next(mut pager)? } catch {
+            // The rows before the damaged one are good.
+            e => { std.sys.Stdio.write_out(lines)?; fail e }
+        }
+        if row is .Some(row) { lines.push(line_of(row)) }
+        // One write for many short rows is faster than one for each.
+        if row.is_none() || lines.len() > 65536 {
+            std.sys.Stdio.write_out(lines)?
+            lines = ""
+        }
+        if row.is_none() { return }
+    }
+}
+
+fn line_of(row: Row) -> str {
+    let line = "${row.rowid}"
+    for value in row.values { line.push("|$value") }
+    line.push("\n")
+    line
 }
 
 struct Word {

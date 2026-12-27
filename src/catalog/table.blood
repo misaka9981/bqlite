@@ -5,6 +5,13 @@ pub struct Row {
     pub values: Vec<Value>,
 }
 
+/// Reads the rows of a table one at a time, in rowid order.
+pub struct Rows {
+    cursor: Cursor,
+    /// How many values each row has, if bqlite knows the columns.
+    columns: u64,
+}
+
 /// One row of the list on page 1. Tables, indexes, triggers, and views are all listed there.
 struct Listed {
     /// "table", "index", "trigger", or "view".
@@ -17,11 +24,8 @@ struct Listed {
     sql: str,
 }
 
-/// What page 1 says about the tables.
-struct Schema {
-    page: Leaf,
-    list: Vec<Listed>,
-}
+/// The list of all tables is a table itself. Its root is page 1.
+const LIST: Tree = Tree { root: 1 }
 
 // These operations run inside a transaction of the pager. A refused operation takes back what it did,
 // and earlier changes of the transaction stay.
@@ -29,8 +33,8 @@ struct Schema {
 /// Adds an empty table.
 pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     check_names(name, columns)?
-    let schema = read_schema(pager)?
-    for other in schema.list {
+    let list = read_list(mut pager)?
+    for other in list {
         // A trigger may share its name with a table. An index or a view may not.
         if other.kind != "trigger" && std.text.eq_ignore_ascii_case(other.name, name) {
             fail Refused { reason: "the ${other.kind} ${other.name} exists already. Choose another name." }
@@ -39,77 +43,73 @@ pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.
 
     pager.start_writing()?
     errdefer pager.undo()
-    let page = pager.allocate_page()?
-    let list = [quoted(column, "\"") for column in columns]
-    let sql = "CREATE TABLE ${quoted(name, "\"")}(${std.text.join(list, ", ")})"
-    let record = encode_record([.Text("table"), .Text(name.clone()), .Text(name.clone()), .Integer(page.to_i64()), .Text(sql)])
-    let rowid = next_rowid(schema.page)?
-    let overflow = pager.write_overflow(record)?
-    try { schema.page.insert(rowid, record, overflow)? } catch {
-        Refused { .. } => fail Refused { reason: "page 1 lists all tables, and it has no room for the table $name. Use shorter names, or another file." },
-    }
+    let root = pager.allocate_page()?
+    let empty = Page.empty(0, pager.header.page_size.to_u64(), pager.header.reserved.to_u64())
+    pager.write_page(root, move empty.bytes)
+    let all_columns = std.text.join([quoted(column, "\"") for column in columns], ", ")
+    let sql = "CREATE TABLE ${quoted(name, "\"")}($all_columns)"
+    let record = encode_record([.Text("table"), .Text(name.clone()), .Text(name.clone()), .Integer(root.to_i64()), .Text(sql)])
+    let rowid = next_rowid(mut pager, LIST)?
+    LIST.insert(mut pager, rowid, record)?
 
+    let first = pager.read_page(1)?
     // The schema cookie tells other programs that the list of tables changed.
-    let cookie = std.bytes.load_u32_be(schema.page.bytes, 40)
-    schema.page.bytes.put_u32_be(40, cookie.wrapping_add(1))
+    first.put_u32_be(40, std.bytes.load_u32_be(first, 40).wrapping_add(1))
     // A file from sqlite3 that never had a table has 0 for the schema format and the text encoding.
-    if std.bytes.load_u32_be(schema.page.bytes, 44) == 0 { schema.page.bytes.put_u32_be(44, 4) }
-    schema.page.bytes.put_u32_be(56, 1)
-    let empty = Leaf.empty(0, pager.header.page_size.to_u64(), pager.header.reserved.to_u64())
-    pager.write_page(1, move schema.page.bytes)
-    pager.write_page(page, move empty.bytes)
+    if std.bytes.load_u32_be(first, 44) == 0 { first.put_u32_be(44, 4) }
+    first.put_u32_be(56, 1)
+    pager.write_page(1, move first)
 }
 
 /// Adds a row and returns its rowid.
 pub fn insert(mut pager: Pager, table: str, values: Vec<Value>) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let schema = read_schema(pager)?
-    let listed = find_table(schema, table)?
-    let columns = writable_columns(schema, listed)?
+    let list = read_list(mut pager)?
+    let listed = find_table(list, table)?
+    let columns = writable_columns(list, listed)?
     if values.len() != columns.len() {
         fail Refused { reason: "${listed.name} has ${columns.len()} columns (${std.text.join(columns, ", ")}), but you gave ${values.len()} values. Give one value for each column." }
     }
-    let leaf = read_leaf(pager, listed.page)?
-    let rowid = next_rowid(leaf)?
-    let record = encode_record(values)
+    let tree = tree_of(pager, listed)?
     pager.start_writing()?
     errdefer pager.undo()
-    let overflow = pager.write_overflow(record)?
-    leaf.insert(rowid, record, overflow)?
-    pager.write_page(listed.page.to_u32(), move leaf.bytes)
+    let rowid = next_rowid(mut pager, tree)?
+    tree.insert(mut pager, rowid, encode_record(values))?
     rowid
 }
 
-/// Reads all rows of a table in rowid order.
-pub fn scan(pager: Pager, table: str) -> Vec<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let schema = read_schema(pager)?
-    let listed = find_table(schema, table)?
-    let leaf = read_leaf(pager, listed.page)?
-    let rows: Vec<Row> = []
-    for i in 0..leaf.len() {
-        let cell = leaf.cell(i)?
-        let values = decode_record(whole_record(pager, leaf, cell)?)?
-        // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest is null.
-        if columns_of(listed) is .Some(columns) {
-            while values.len() < columns.len() { values.push(.Null) }
-        }
-        rows.push(Row { rowid: cell.rowid, values })
-    }
-    rows
+/// All rows of a table.
+pub fn scan(mut pager: Pager, table: str) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    scan_range(mut pager, table, std.i64.MIN, std.i64.MAX)?
+}
+
+/// The rows of a table with rowids `from` to `to`, both included.
+pub fn scan_range(mut pager: Pager, table: str, from: i64, to: i64) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let list = read_list(mut pager)?
+    let listed = find_table(list, table)?
+    let columns: u64 = if columns_of(listed) is .Some(names) { names.len() } else { 0 }
+    Rows { cursor: tree_of(pager, listed)?.rows(mut pager, from, to)?, columns }
+}
+
+/// The next row, or `None` after the last one.
+pub fn Rows.next(mut rows: Rows, mut pager: Pager) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(raw) = rows.cursor.next(mut pager)? else { return .None }
+    let values = decode_record(raw.record)?
+    // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest is null.
+    for _ in values.len()..std.num.max(values.len(), rows.columns) { values.push(.Null) }
+    .Some(Row { rowid: raw.rowid, values })
 }
 
 /// Removes a row.
 pub fn delete(mut pager: Pager, table: str, rowid: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let schema = read_schema(pager)?
-    let listed = find_table(schema, table)?
-    let _ = writable_columns(schema, listed)?
-    let leaf = read_leaf(pager, listed.page)?
-    let .Some(cell) = leaf.delete(rowid)? else {
-        fail Refused { reason: "${listed.name} has no row $rowid. To see its rows, run: select ${listed.name}" }
-    }
+    let list = read_list(mut pager)?
+    let listed = find_table(list, table)?
+    let _ = writable_columns(list, listed)?
+    let tree = tree_of(pager, listed)?
     pager.start_writing()?
     errdefer pager.undo()
-    pager.free_overflow(cell)?
-    pager.write_page(listed.page.to_u32(), move leaf.bytes)
+    if !tree.delete(mut pager, rowid)? {
+        fail Refused { reason: "${listed.name} has no row $rowid. To see its rows, run: select ${listed.name}" }
+    }
 }
 
 /// Refuses names that would make `sqlite3` reject the stored SQL.
@@ -128,13 +128,13 @@ fn check_names(table: str, columns: Vec<str>) fails { Refused } {
     }
 }
 
-/// Reads page 1 and checks that bqlite understands the file.
-fn read_schema(pager: Pager) -> Schema needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let page = read_leaf(pager, 1)?
-    if std.bytes.load_u32_be(page.bytes, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
+/// Reads the list of tables and checks that bqlite understands the file.
+fn read_list(mut pager: Pager) -> Vec<Listed> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if std.bytes.load_u32_be(pager.read_page(1)?, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
     let list: Vec<Listed> = []
-    for i in 0..page.len() {
-        let row = decode_record(whole_record(pager, page, page.cell(i)?)?)?
+    let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX)?
+    while cursor.next(mut pager)? is .Some(raw) {
+        let row = decode_record(raw.record)?
         if row.len() != 5 { fail Refused { reason: "the file is damaged: the list of tables has a row without 5 values" } }
         list.push(Listed {
             kind: text_of(row[0]),
@@ -144,14 +144,14 @@ fn read_schema(pager: Pager) -> Schema needs { std.sys.Fs } fails { std.sys.IoEr
             sql: text_of(row[4]),
         })
     }
-    Schema { page, list }
+    list
 }
 
 /// The text of a value, or empty text. An index that sqlite3 made for itself has null as its SQL.
 fn text_of(v: Value) -> str { if v is .Text(text) { text.clone() } else { "" } }
 
-fn find_table(schema: Schema, name: str) -> Listed fails { Refused } {
-    for listed in schema.list {
+fn find_table(list: Vec<Listed>, name: str) -> Listed fails { Refused } {
+    for listed in list {
         if listed.kind == "table" && std.text.eq_ignore_ascii_case(listed.name, name) { return listed.clone() }
     }
     fail Refused { reason: "there is no table $name. To create it, run: table $name COLUMN COLUMN" }
@@ -177,8 +177,8 @@ fn columns_of(listed: Listed) -> Option<Vec<str>> {
 
 /// The column names of a table that bqlite may change.
 /// Any other table can have rules that bqlite does not know, and would break.
-fn writable_columns(schema: Schema, listed: Listed) -> Vec<str> fails { Refused } {
-    for other in schema.list {
+fn writable_columns(list: Vec<Listed>, listed: Listed) -> Vec<str> fails { Refused } {
+    for other in list {
         if (other.kind == "index" || other.kind == "trigger") && std.text.eq_ignore_ascii_case(other.table, listed.name) {
             fail Refused { reason: "${listed.name} has the ${other.kind} ${other.name}, which bqlite cannot keep up to date. Change this table with sqlite3." }
         }
@@ -189,22 +189,13 @@ fn writable_columns(schema: Schema, listed: Listed) -> Vec<str> fails { Refused 
     columns
 }
 
-fn next_rowid(leaf: Leaf) -> i64 fails { Refused } {
-    if leaf.len() == 0 { return 1 }
-    let largest = leaf.cell(leaf.len() - 1)?.rowid
+fn next_rowid(mut pager: Pager, tree: Tree) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(largest) = tree.largest_rowid(mut pager)? else { return 1 }
     if largest == std.i64.MAX { fail Refused { reason: "the largest possible rowid is used. Delete row $largest first." } }
     largest + 1
 }
 
-fn read_leaf(pager: Pager, page: i64) -> Leaf needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if page < 1 || page > pager.header.page_count.to_i64() { fail Refused { reason: "this table has no page in the file, so bqlite cannot read it" } }
-    Leaf.load(pager.read_page(page.to_u32())?, if page == 1 { HEADER_SIZE } else { 0 }, pager.header.reserved.to_u64())?
-}
-
-/// The record of a cell, with the part that is in overflow pages.
-fn whole_record(pager: Pager, leaf: Leaf, cell: Cell) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let record = std.bytes.Bytes.new()
-    record.push_bytes(leaf.record(cell))
-    record.push_bytes(pager.read_overflow(cell)?.bytes)
-    record
+fn tree_of(pager: Pager, listed: Listed) -> Tree fails { Refused } {
+    if listed.page < 1 || listed.page > pager.header.page_count.to_i64() { fail Refused { reason: "this table has no page in the file, so bqlite cannot read it" } }
+    Tree { root: listed.page.to_u32() }
 }

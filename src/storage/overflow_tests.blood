@@ -21,7 +21,7 @@ test "the part of a record that stays in its page follows SQLite's formula" {
 /// A database with this shape and the empty tables `a` and `b`, on pages 2 and 3.
 priv fn make_long(page_size: u32, reserved: u8) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     std.sys.Fs.make_dir_all("/data")?
-    let page = Leaf.empty(HEADER_SIZE, page_size.to_u64(), reserved.to_u64())
+    let page = Page.empty(HEADER_SIZE, page_size.to_u64(), reserved.to_u64())
     page.bytes.copy_from_slice(0, encode(Header { page_size, reserved, change_counter: 1, page_count: 1, first_trunk: 0, free_pages: 0 }), 0, HEADER_SIZE)
     std.sys.Fs.write(LONG, std.bytes.Bytes.into_vec(move page.bytes))?
     let db = Pager.open(LONG)?
@@ -35,8 +35,8 @@ priv fn make_long(page_size: u32, reserved: u8) needs { std.sys.Fs } fails { std
 priv fn insert_blob(mut db: Pager, table: str, size: u64) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let blob = std.rand.stream_bytes(size, size)
     let rowid = insert(mut db, table, [.Blob(blob.clone())])?
-    let rows = scan(db, table)?
-    assert rows[rows.len() - 1].values == [.Blob(blob)]
+    let rows = scan_range(mut db, table, rowid, rowid)?
+    assert rows.next(mut db)?.unwrap_or(Row { rowid: 0, values: [] }).values == [.Blob(blob)]
     rowid
 }
 
@@ -101,13 +101,13 @@ test "undo and rollback bring back pages that were freed and used again" {
         assert db.header != before
         db.undo()
         assert db.header == before
-        assert scan(db, "b")?[0].values == [.Blob(std.rand.stream_bytes(50000, 50000))]
+        assert all_rows(mut db, "b")?[0].values == [.Blob(std.rand.stream_bytes(50000, 50000))]
         let _ = insert_blob(mut db, "a", 40000)?
         assert db.header.page_count == before.page_count
         db.rollback()
         assert std.sys.Fs.read(LONG)? == old
         db.begin()?
-        assert scan(db, "a")?[0].values == [.Blob(std.rand.stream_bytes(100000, 100000))]
+        assert all_rows(mut db, "a")?[0].values == [.Blob(std.rand.stream_bytes(100000, 100000))]
     }
 }
 
@@ -139,7 +139,7 @@ priv fn try_on(bytes: std.bytes.Bytes, what: Try) -> str needs { std.sys.Fs } fa
     try {
         db.begin()?
         match what {
-            .Select => { let _ = scan(db, "a")? }
+            .Select => { let _ = all_rows(mut db, "a")? }
             .Delete => delete(mut db, "a", 1)?,
             .Insert => { let _ = insert(mut db, "b", [.Blob(Vec.filled<u8>(3 * 508, 7))])? }
         }
