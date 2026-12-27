@@ -46,3 +46,36 @@ Question: what is in a database file, and does it survive a power loss after the
 - `decode` also refuses pages with under 480 usable bytes, unknown read versions, and wrong fixed bytes, because `sqlite3` refuses them.
 - `create` returns only after the bytes and the name are both durable. It refuses to replace a file that exists.
 - Not covered: a power loss while `create` is still running can leave a partial file. Block 3 fixes this.
+
+## Block 2: one table
+
+Question: how does one row turn into bytes, and how does a page hold many rows?
+
+```text
+file:  | page 1: file header + the list of tables | page 2: rows of table 1 | page 3: rows of table 2 |
+page:  | page header | cell positions, growing right | free space | cells, growing left | reserved |
+cell:  | payload size (varint) | rowid (varint) | record |
+record:| header size (varint) | one type code per column (varints) | the values, one after another |
+```
+
+| File | Owns |
+|---|---|
+| `src/record/value.blood` | `Value`: null, integer, real, text, blob. How a value is printed |
+| `src/record/record.blood` | Varints, and turning a list of values into a record and back |
+| `src/storage/leaf.blood` | One table leaf page: insert a cell in rowid order, read cells, delete a cell. No file access |
+| `src/catalog/table.blood` | Tables in a file: create a table, insert a row, scan the rows, delete a row |
+| `src/main.blood` | Adds `shell PATH`, which reads one command per line |
+| `tests/compare_sqlite.py` | Compares bqlite with the real `sqlite3`, in both directions |
+
+- **Shell commands** are not SQL. SQL is block 5. They are: `table people name age`, `insert people 'Ann' 30`, `select people`, `delete people 2` (by rowid), `help`, `exit`. `select` prints `rowid|value|value`.
+- **Every table owns one page.** A new table's page is added at the end of the file. A full page, or a row too long for a page, is refused with a clear message, and nothing is written. Block 4 removes this limit.
+- **Page 1 is a leaf page too.** It starts at byte 100, and its rows are `type, name, tbl_name, rootpage, sql`. Creating a table inserts one such row. So the list of tables uses the same code as every table.
+- **The stored SQL quotes every name:** `CREATE TABLE "people"("name", "age")`, so that a keyword is safe as a name. Names that start with `sqlite_`, duplicate tables, and duplicate columns are refused, ignoring case.
+- **Any SQLite file can be read** if the table is one leaf page and has no overflow. Page size and reserved bytes come from the file header. Everything else is refused with a reason: a page with children, an overflowing row, a WAL file, text that is not UTF-8.
+- **Writing is allowed only into tables that bqlite could have made:** the stored SQL has the exact form above, and no index or trigger belongs to the table. Otherwise bqlite could break rules that it does not know yet.
+- **Every change** updates the header in place: change counter, the matching number at byte 92, the page count, and the schema cookie when a table is created. Other header bytes keep their values.
+- **Delete** rebuilds the page without the row. It uses no free-block list. `insert` rebuilds the page when free space is scattered. A page made by `sqlite3` can have free blocks, so the reader and the rebuild must accept them.
+- **Rowids** are the largest one plus 1. The first is 1.
+- **Durability:** a command answers only after a sync, so a finished change cannot be lost. A power loss during a command can still leave some pages old and some new. Block 3 fixes this.
+- **Not covered:** two programs on one file at the same time. Symptom: lost rows. A column declared `INTEGER PRIMARY KEY` by `sqlite3` reads as null, because its value is the rowid. For the same reason a `REAL` column that holds 3.0 reads as 3, and defaults from `ALTER TABLE ADD COLUMN` read as null. Block 5 reads the declaration.
+- **Not covered:** a `-journal` file that a crashed `sqlite3` left behind is ignored. Block 3 reads it.

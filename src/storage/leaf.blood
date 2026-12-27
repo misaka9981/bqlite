@@ -1,0 +1,165 @@
+namespace bqlite
+
+/// A page of table rows, kept as the exact bytes of the file.
+///
+///   page: | page header | cell positions, growing right | free space | cells, growing left | reserved |
+///   cell: | record size (varint) | rowid (varint) | record |
+///
+/// The page header, counted from `start`:
+///   0     the kind of page: 13 for table rows
+///   1..3  the first free block, a gap that a delete by sqlite3 left between cells. bqlite makes none.
+///   3..5  how many cells the page has
+///   5..7  where the cells begin
+///   7     how many bytes are lost in gaps under 4 bytes, too small for a free block
+pub struct Leaf {
+    bytes: std.bytes.Bytes,
+    /// Where the page header starts: 100 on page 1, because the file header comes first. Otherwise 0.
+    start: u64,
+    /// Where the reserved bytes start. Cells end here.
+    end: u64,
+}
+
+const PAGE_HEADER: u64 = 8
+
+/// Where one cell and its parts lie in the page.
+@derive(Copy, Eq, Show)
+pub struct Cell {
+    pub rowid: i64,
+    from: u64,
+    record: u64,
+    to: u64,
+}
+
+/// A page with no rows.
+pub fn Leaf.empty(start: u64, page_size: u64, reserved: u64) -> Leaf {
+    let leaf = Leaf { bytes: std.bytes.Bytes.zeroed(page_size), start, end: page_size - reserved }
+    leaf.bytes.set(start, 13)
+    leaf.set_header(0, leaf.end)
+    leaf
+}
+
+/// Takes the bytes of a whole page and checks all of it, so that later steps can trust it.
+pub fn Leaf.load(move bytes: std.bytes.Bytes, start: u64, reserved: u64) -> Leaf fails { Refused } {
+    let end = bytes.len() - reserved
+    let leaf = Leaf { bytes, start, end }
+    let kind = leaf.bytes.byte(start)
+    if kind == 5 { fail Refused { reason: "these rows take more than one page, and bqlite reads only one page per table" } }
+    if kind == 2 || kind == 10 { fail Refused { reason: "this table is stored as an index (WITHOUT ROWID), which bqlite cannot read" } }
+    if kind != 13 { fail Refused { reason: "the file is damaged: a page has the unknown kind $kind" } }
+    let begin = leaf.cells_begin()
+    if leaf.positions_end() > begin || begin > end { fail Refused { reason: "the file is damaged: the parts of a page overlap" } }
+    let room = end - begin
+    for i in 0..leaf.len() {
+        let cell = leaf.cell(i)?
+        if cell.from < begin || cell.to - cell.from > room { fail Refused { reason: "the file is damaged: the rows of a page overlap" } }
+        room -= cell.to - cell.from
+    }
+    leaf
+}
+
+/// How many cells the page has.
+pub fn Leaf.len(leaf: Leaf) -> u64 { std.bytes.load_u16_be(leaf.bytes, leaf.start + 3).to_u64() }
+
+/// Finds cell number `i`, counted from 0 in rowid order.
+pub fn Leaf.cell(leaf: Leaf, i: u64) -> Cell fails { Refused } {
+    let from = std.bytes.load_u16_be(leaf.bytes, leaf.position_at(i)).to_u64()
+    let cells = leaf.bytes.view_range(0, leaf.end)
+    let size = read_varint(cells, from)?
+    let rowid = read_varint(cells, size.next)?
+    if size.value > leaf.largest_record() {
+        fail Refused { reason: "row ${rowid.value.cast_signed()} is too long for one page, and bqlite cannot read the pages where it goes on" }
+    }
+    if size.value > leaf.end - rowid.next { fail Refused { reason: "the file is damaged: a row goes past the end of its page" } }
+    Cell { rowid: rowid.value.cast_signed(), from, record: rowid.next, to: rowid.next + size.value }
+}
+
+/// The record of a cell that `cell` returned.
+pub fn Leaf.record(leaf: Leaf, cell: Cell) -> [u8] { leaf.bytes.view_range(cell.record, cell.to) }
+
+/// Adds a row between its neighbors in rowid order. A refused row leaves the page as it was.
+pub fn Leaf.insert(mut leaf: Leaf, rowid: i64, record: [u8]) fails { Refused } {
+    if record.len() > leaf.largest_record() {
+        fail Refused { reason: "the row takes ${record.len()} bytes, but one page holds rows up to ${leaf.largest_record()} bytes. Insert shorter values." }
+    }
+    // Find the first cell with a larger rowid, and count the bytes that no cell uses.
+    let count = leaf.len()
+    let place = count
+    let free = leaf.end - leaf.positions_end()
+    for i in 0..count {
+        let cell = leaf.cell(i)?
+        if cell.rowid == rowid { fail Refused { reason: "row $rowid exists already" } }
+        if cell.rowid > rowid && place == count { place = i }
+        free -= cell.to - cell.from
+    }
+
+    let new = std.bytes.Bytes.new()
+    push_varint(mut new, record.len())
+    push_varint(mut new, rowid.cast_unsigned())
+    new.push_bytes(record)
+    // A row also needs two bytes for its position.
+    let needed = new.len() + 2
+    if needed > free {
+        fail Refused { reason: "the table is full: its page has $free free bytes, and the row needs $needed. Delete some rows first, or insert shorter values." }
+    }
+    // The free bytes can lie between cells. Packing the cells makes them one piece.
+    if needed > leaf.cells_begin() - leaf.positions_end() { leaf.pack(.None)? }
+
+    let from = leaf.cells_begin() - new.len()
+    leaf.bytes.copy_from_slice(from, new, 0, new.len())
+    // Move the later positions right by one, and put the new one in the gap.
+    let at = leaf.position_at(place)
+    leaf.bytes.copy_within(at + 2, at, 2 * (count - place))
+    leaf.bytes.put_u16_be(at, from.to_u16())
+    leaf.set_header(count + 1, from)
+}
+
+/// Removes a row. Returns false if the page does not have it.
+pub fn Leaf.delete(mut leaf: Leaf, rowid: i64) -> bool fails { Refused } {
+    for i in 0..leaf.len() {
+        if leaf.cell(i)?.rowid == rowid {
+            leaf.pack(.Some(i))?
+            return true
+        }
+    }
+    false
+}
+
+/// Rebuilds the page with its cells packed against the end, without cell number `skip`.
+fn Leaf.pack(mut leaf: Leaf, skip: Option<u64>) fails { Refused } {
+    let packed = Leaf.empty(leaf.start, leaf.bytes.len(), leaf.bytes.len() - leaf.end)
+    // Keep the file header on page 1, and the reserved bytes.
+    packed.bytes.copy_from_slice(0, leaf.bytes, 0, leaf.start)
+    packed.bytes.copy_from_slice(leaf.end, leaf.bytes, leaf.end, leaf.bytes.len() - leaf.end)
+    let count: u64 = 0
+    let begin = leaf.end
+    for i in 0..leaf.len() {
+        if skip == .Some(i) { continue }
+        let cell = leaf.cell(i)?
+        begin -= cell.to - cell.from
+        packed.bytes.copy_from_slice(begin, leaf.bytes, cell.from, cell.to - cell.from)
+        packed.bytes.put_u16_be(packed.position_at(count), begin.to_u16())
+        count += 1
+    }
+    packed.set_header(count, begin)
+    leaf = packed
+}
+
+/// Where the position of cell number `i` is stored.
+fn Leaf.position_at(leaf: Leaf, i: u64) -> u64 { leaf.start + PAGE_HEADER + 2 * i }
+
+fn Leaf.positions_end(leaf: Leaf) -> u64 { leaf.position_at(leaf.len()) }
+
+fn Leaf.cells_begin(leaf: Leaf) -> u64 {
+    let stored = std.bytes.load_u16_be(leaf.bytes, leaf.start + 5).to_u64()
+    // 65536 does not fit in two bytes, so the format stores it as 0.
+    if stored == 0 { 65536 } else { stored }
+}
+
+fn Leaf.set_header(mut leaf: Leaf, count: u64, begin: u64) {
+    leaf.bytes.put_u16_be(leaf.start + 3, count.to_u16())
+    // For 65536, `to_u16` keeps the low 16 bits, which gives the 0 that the format wants.
+    leaf.bytes.put_u16_be(leaf.start + 5, begin.to_u16())
+}
+
+/// SQLite moves the end of a longer record to other pages, even if this page has room.
+fn Leaf.largest_record(leaf: Leaf) -> u64 { leaf.end - 35 }

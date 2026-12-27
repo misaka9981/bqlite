@@ -1,0 +1,134 @@
+namespace bqlite
+
+/// Why bqlite did not do what it was asked. A refused change writes nothing to the file.
+@derive(Eq)
+pub struct Refused { pub reason: str }
+
+impl Show for Refused {
+    fn show(x: Self, mut s: str) { s.push(x.reason) }
+}
+
+/// A number read from bytes, and the position after it.
+@derive(Copy, Eq, Show)
+pub struct Varint { pub value: u64, pub next: u64 }
+
+/// Appends `n` as a varint: 1 to 9 bytes, fewer for a small number.
+/// Each byte holds 7 bits of the number, high bits first. Its top bit says "more bytes follow".
+pub fn push_varint(mut out: std.bytes.Bytes, n: u64) {
+    if n >> 56 != 0 {
+        // A 9th byte never needs a "more" bit, so it holds 8 bits: 8 * 7 + 8 = 64.
+        for i in 0..8 { out.push_byte((n >> (57 - 7 * i)).to_u8() | 0x80) }
+        out.push_byte(n.to_u8())
+        return
+    }
+    let shift: u64 = 49
+    while shift > 0 {
+        if n >> shift != 0 { out.push_byte((n >> shift).to_u8() | 0x80) }
+        shift -= 7
+    }
+    out.push_byte(n.to_u8() & 0x7F)
+}
+
+/// Reads the varint that starts at `at`.
+pub fn read_varint(bytes: [u8], at: u64) -> Varint fails { Refused } {
+    let value: u64 = 0
+    let next = at
+    loop {
+        if next >= bytes.len() { fail Refused { reason: "the file is damaged: a number is cut short" } }
+        let b = bytes[next]
+        next += 1
+        if next == at + 9 { return Varint { value: value << 8 | b.to_u64(), next } }
+        value = value << 7 | (b & 0x7F).to_u64()
+        if b < 0x80 { return Varint { value, next } }
+    }
+}
+
+/// How many bytes the value of type code 0 to 9 takes.
+/// 0 is null, 1 to 6 are integers, 7 is a real, 8 is the integer 0, and 9 is the integer 1.
+const SIZES: [u64; 10] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0]
+
+/// The type code that stores `n` in the fewest bytes.
+fn integer_code(n: i64) -> u64 {
+    if n == 0 { return 8 }
+    if n == 1 { return 9 }
+    for code in 1..6 {
+        // `n` fits if all bits above the sign bit of the shorter form are copies of it.
+        let above = n >> (8 * SIZES[code] - 1).to_i64()
+        if above == 0 || above == -1 { return code }
+    }
+    6
+}
+
+/// Turns the values of one row into a record:
+/// the header size, one type code per value, then the values one after another.
+pub fn encode_record(values: [Value]) -> std.bytes.Bytes {
+    let codes = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    for v in values {
+        match v {
+            .Null => push_varint(mut codes, 0),
+            .Integer(n) => {
+                let code = integer_code(n)
+                push_varint(mut codes, code)
+                let size = SIZES[code]
+                for i in 0..size { body.push_byte((n.cast_unsigned() >> (8 * (size - 1 - i))).to_u8()) }
+            }
+            .Real(r) => {
+                push_varint(mut codes, 7)
+                body.push_u64_be(r.to_bits())
+            }
+            // From 12 on, the code also gives the length: even for a blob, odd for text.
+            .Blob(bytes) => {
+                push_varint(mut codes, 12 + 2 * bytes.len())
+                body.push_bytes(bytes)
+            }
+            .Text(text) => {
+                push_varint(mut codes, 13 + 2 * text.len())
+                body.push_str(text)
+            }
+        }
+    }
+    let record = std.bytes.Bytes.new()
+    // The header size counts its own bytes, so it can need one more byte because of itself.
+    let own_size: u64 = 1
+    while codes.len() + own_size >= 1 << (7 * own_size) { own_size += 1 }
+    push_varint(mut record, codes.len() + own_size)
+    record.push_bytes(codes)
+    record.push_bytes(body)
+    record
+}
+
+/// Reads the values back from a record.
+pub fn decode_record(record: [u8]) -> Vec<Value> fails { Refused } {
+    let header = read_varint(record, 0)?
+    if header.value > record.len() || header.value < header.next { fail Refused { reason: "the file is damaged: a row has a wrong header size" } }
+    let values: Vec<Value> = []
+    let at = header.next
+    let body = header.value
+    while at < header.value {
+        let code = read_varint(record[..header.value], at)?
+        at = code.next
+        if code.value == 10 || code.value == 11 { fail Refused { reason: "the file is damaged: a row uses the unknown type code ${code.value}" } }
+        let size = if code.value < 10 { SIZES[code.value] } else { (code.value - 12) / 2 }
+        if size > record.len() - body { fail Refused { reason: "the file is damaged: a value is longer than its row" } }
+        values.push(decode_value(code.value, record[body..body + size])?)
+        body += size
+    }
+    values
+}
+
+fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {
+    if code == 0 { return .Null }
+    if code < 7 {
+        // The first bit is the sign. A negative number has only 1 bits above it.
+        let bits: u64 = if bytes[0] < 0x80 { 0 } else { std.u64.MAX }
+        for b in bytes { bits = bits << 8 | b.to_u64() }
+        return .Integer(bits.cast_signed())
+    }
+    if code == 7 { return .Real(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))) }
+    if code < 10 { return .Integer((code - 8).cast_signed()) }
+    if code % 2 == 0 { return .Blob(bytes.to_vec()) }
+    .Text(try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => fail Refused { reason: "a row holds text that is not UTF-8, so bqlite cannot read it" },
+    })
+}

@@ -1,0 +1,82 @@
+namespace bqlite
+
+priv fn varint(n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, n)
+    out.into_vec()
+}
+
+/// Whether `decode_record` refuses these bytes instead of stopping the program.
+priv fn refuses(record: [u8]) -> bool {
+    try { let _ = decode_record(record)?; false } catch { Refused { .. } => true }
+}
+
+test "varints have these exact bytes at the points where the length changes" {
+    assert varint(0) == [0x00]
+    assert varint(127) == [0x7F]
+    assert varint(128) == [0x81, 0x00]
+    assert varint(16383) == [0xFF, 0x7F]
+    assert varint(16384) == [0x81, 0x80, 0x00]
+    // The largest number in 8 bytes, and the smallest in 9.
+    assert varint((1 << 56) - 1) == [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]
+    assert varint(1 << 56) == [0x80, 0xC0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]
+    assert varint(std.i64.MAX.cast_unsigned()) == [0xBF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    assert varint((-1i64).cast_unsigned()) == [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+}
+
+test "read_varint gives back what push_varint wrote" {
+    for bit in 0..64 {
+        let power: u64 = 1 << bit
+        for n in [power - 1, power, power | 1] {
+            let bytes = varint(n)
+            assert read_varint(bytes, 0)? == Varint { value: n, next: bytes.len() }
+            let cut_short = try { let _ = read_varint(bytes[..bytes.len() - 1], 0)?; false } catch { Refused { .. } => true }
+            assert cut_short
+        }
+    }
+}
+
+test "every kind of value comes back unchanged" {
+    let values: Vec<Value> = [
+        .Null, .Integer(42), .Real(1.5), .Real(-0.1), .Real(3.0), .Text(""), .Text("it's 北京"), .Blob([]), .Blob([0, 255]),
+    ]
+    assert decode_record(encode_record(values))? == values
+    assert decode_record(encode_record([]))? == []
+}
+
+test "an integer uses the smallest type code" {
+    // (integer, type code, bytes of the value)
+    let cases: Vec<(i64, u8, u64)> = [
+        (0, 8, 0), (1, 9, 0), (-1, 1, 1), (2, 1, 1), (127, 1, 1), (-128, 1, 1),
+        (128, 2, 2), (-129, 2, 2), (32767, 2, 2), (-32768, 2, 2),
+        (32768, 3, 3), (-32769, 3, 3), (8388607, 3, 3), (-8388608, 3, 3),
+        (8388608, 4, 4), (-8388609, 4, 4), (2147483647, 4, 4), (-2147483648, 4, 4),
+        (2147483648, 5, 6), (-2147483649, 5, 6), (140737488355327, 5, 6), (-140737488355328, 5, 6),
+        (140737488355328, 6, 8), (-140737488355329, 6, 8), (std.i64.MAX, 6, 8), (std.i64.MIN, 6, 8),
+    ]
+    for (n, code, size) in cases {
+        let record = encode_record([.Integer(n)])
+        assert record.byte(1) == code
+        assert record.len() == 2 + size
+        assert decode_record(record)? == [.Integer(n)]
+    }
+}
+
+test "the header size counts its own bytes" {
+    // 126 codes and 1 size byte make 127, the last total that fits in one byte. 127 codes need 2 size bytes.
+    for (columns, first_bytes) in [(126u64, [0x7Fu8, 0]), (127u64, [0x81u8, 1])] {
+        let values = Vec.filled<Value>(columns, .Null)
+        let record = encode_record(values)
+        assert record.view_of()[..2] == first_bytes
+        assert decode_record(record)? == values
+    }
+}
+
+test "a damaged record is refused" {
+    let good = encode_record([.Integer(300), .Text("北京")])
+    for len in 0..good.len() { assert refuses(good.view_of()[..len]) }
+    // An unknown type code, a header that ends inside its own size, and text that is not UTF-8.
+    assert refuses([2, 10])
+    assert refuses([0])
+    assert refuses([2, 15, 0xFF])
+}

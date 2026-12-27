@@ -1,0 +1,118 @@
+namespace bqlite
+
+@derive(Eq)
+struct Expected { rowid: i64, record: Vec<u8> }
+
+/// The rows of a page, in the order the page gives them.
+priv fn rows_of(leaf: Leaf) -> Vec<Expected> fails { Refused } {
+    let rows: Vec<Expected> = []
+    for i in 0..leaf.len() {
+        let cell = leaf.cell(i)?
+        rows.push(Expected { rowid: cell.rowid, record: leaf.record(cell).to_vec() })
+    }
+    rows
+}
+
+/// Whether the page took the row. If not, checks that the page did not change.
+priv fn try_insert(mut leaf: Leaf, rowid: i64, record: [u8]) -> bool {
+    let before = leaf.bytes.clone()
+    let taken = try { leaf.insert(rowid, record)?; true } catch { Refused { .. } => false }
+    if !taken { assert leaf.bytes.view_of() == before.view_of() }
+    taken
+}
+
+/// Whether `load` refuses these bytes instead of stopping the program.
+priv fn refuses_page(bytes: std.bytes.Bytes) -> bool {
+    try { let _ = Leaf.load(bytes.clone(), 0, 0)?; false } catch { Refused { .. } => true }
+}
+
+test "random inserts and deletes keep a page equal to a sorted list" {
+    for start in [0u64, 100u64] {
+        for seed in 0..20 {
+            let rng = std.rand.seeded(seed)
+            let leaf = Leaf.empty(start, 512, 12)
+            // Bytes before the page header and in the reserved area must never change.
+            for i in 0..start { leaf.bytes.set(i, 0xAA) }
+            for i in 500..512 { leaf.bytes.set(i, 0xBB) }
+            let expected: Vec<Expected> = []
+            let refused: u64 = 0
+            for _ in 0..400 {
+                if rng.below(5) < 3 {
+                    // 2 to 41 bytes, and rowids of every size, negative ones too.
+                    let record = std.rand.stream_bytes(rng.next(), 2 + rng.below(40))
+                    let rowid = rng.next().cast_signed() >> rng.below(64).to_i64()
+                    let place = expected.len()
+                    let used: u64 = 0
+                    let exists = false
+                    for i in 0..expected.len() {
+                        let row = expected[i]
+                        exists = exists || row.rowid == rowid
+                        if row.rowid > rowid && place == expected.len() { place = i }
+                        used += cell_size(row) + 2
+                    }
+                    let row = Expected { rowid, record }
+                    let fits = used + cell_size(row) + 2 <= 500 - start - 8
+                    assert try_insert(mut leaf, rowid, row.record) == (fits && !exists)
+                    if fits && !exists { expected.insert(place, move row)? } else { refused += 1 }
+                } else if !expected.is_empty() {
+                    let gone = expected.remove(rng.below(expected.len()))?
+                    assert leaf.delete(gone.rowid)?
+                    assert !leaf.delete(gone.rowid)?
+                }
+                let copy = Leaf.load(leaf.bytes.clone(), start, 12)?
+                assert rows_of(copy)? == expected
+            }
+            assert refused > 0
+            for i in 0..start { assert leaf.bytes.byte(i) == 0xAA }
+            for i in 500..512 { assert leaf.bytes.byte(i) == 0xBB }
+        }
+    }
+}
+
+priv fn cell_size(row: Expected) -> u64 {
+    varint(row.record.len()).len() + varint(row.rowid.cast_unsigned()).len() + row.record.len()
+}
+
+test "a full page takes as many rows as were deleted" {
+    let record = Vec.filled<u8>(50, 7)
+    let leaf = Leaf.empty(0, 4096, 0)
+    let count: i64 = 0
+    while try_insert(mut leaf, count + 1, record) { count += 1 }
+    // Each row takes 50 bytes, 2 varints of one byte, and a position of 2 bytes.
+    assert count == (4096 - 8) / 54
+    for i in 1i64..=10 { assert leaf.delete(i * 7)? }
+    for i in 1i64..=10 { assert try_insert(mut leaf, i * 7, record) }
+    assert !try_insert(mut leaf, count + 1, record)
+}
+
+test "the longest record is 35 bytes shorter than the page" {
+    let leaf = Leaf.empty(0, 512, 12)
+    assert !try_insert(mut leaf, 1, Vec.filled<u8>(466, 7))
+    assert try_insert(mut leaf, 1, Vec.filled<u8>(465, 7))
+}
+
+test "an empty page of 65536 bytes stores its row start as 0" {
+    let leaf = Leaf.empty(0, 65536, 0)
+    assert leaf.bytes.view_of()[5..7] == [0, 0]
+    assert try_insert(mut leaf, 1, [2, 0])
+    assert leaf.cell(0)?.from == 65532
+}
+
+test "a damaged page is refused" {
+    let good = Leaf.empty(0, 512, 0)
+    for rowid in 1i64..=5 { good.insert(rowid, Vec.filled<u8>(60, 7))? }
+    // Damage every byte in turn. The page may still be readable, but nothing may stop the program.
+    let refused: u64 = 0
+    for at in 0..512 {
+        for value in [0u8, 1, 127, 128, 255] {
+            let bytes = good.bytes.clone()
+            bytes.set(at, value)
+            if refuses_page(bytes) { refused += 1 } else {
+                let leaf = Leaf.load(move bytes, 0, 0)?
+                let _ = try_insert(mut leaf, 9, [2, 0])
+                let _ = leaf.delete(2)?
+            }
+        }
+    }
+    assert refused > 0
+}

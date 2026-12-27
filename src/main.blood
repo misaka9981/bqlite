@@ -5,7 +5,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let args = std.os.args()
         if args.len() == 3 && args[0] == "create" { return run_create(args[1], args[2])? }
         if args.len() == 2 && args[0] == "info" { return run_info(args[1])? }
-        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH")
+        if args.len() == 2 && args[0] == "shell" { return run_shell(args[1])? }
+        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH | shell PATH")
         2
     }
 }
@@ -41,4 +42,107 @@ fn run_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
     }
     std.sys.Stdio.write_out("page size ${h.page_size}, reserved ${h.reserved}, change counter ${h.change_counter}, pages ${h.page_count}\n")?
     0
+}
+
+const HELP: str = r#"commands:
+  table NAME COLUMN COLUMN ...   create a table, as in: table people name age
+  insert NAME VALUE VALUE ...    add a row, as in: insert people 'Ann' 30
+  select NAME                    show all rows as rowid|value|value
+  delete NAME ROWID              remove one row, as in: delete people 2
+  help                           show this list
+  exit                           leave the shell
+A value is null, a number (30 or 1.5), text ('Ann' or 'it''s'), or bytes (X'00FF').
+"#
+
+/// Runs one command per line until `exit` or the end of the input. Returns the exit status.
+fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    // This says what the file is, and stops here if it is not a database.
+    let status = run_info(path)?
+    if status != 0 { return status }
+    let input = std.io.StdinLineReader.new(std.io.Options.default())
+    let typing = std.sys.Stdio.is_tty(0)
+    loop {
+        if typing { std.sys.Stdio.write_out("bqlite> ")? }
+        try {
+            let .Some(line) = input.next_line()? else { return 0 }
+            let words = split_words(line)?
+            if words.is_empty() { continue }
+            if words[0].text == "exit" { return 0 }
+            run_command(path, words)?
+        } catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: cannot use $path: $kind"),
+            std.Malformed { .. } => std.sys.Stdio.eprintln("error: that line is not UTF-8 text, so it was not run."),
+            std.io.TooLong { max } => {
+                std.sys.Stdio.eprintln("error: a line can have at most $max bytes. The shell stops here.")
+                return 1
+            },
+            Refused { reason } => std.sys.Stdio.eprintln("error: $reason"),
+        }
+    }
+}
+
+fn run_command(path: str, words: Vec<Word>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let command = words[0].text.clone()
+    if command == "help" { return std.sys.Stdio.write_out(HELP)? }
+    if command != "table" && command != "insert" && command != "select" && command != "delete" {
+        fail Refused { reason: "there is no command $command. To see all commands, run: help" }
+    }
+    if words.len() < 2 { fail Refused { reason: "$command needs the name of a table. To see an example, run: help" } }
+    let name = words[1].text.clone()
+    let rest = words.view_of()[2..]
+
+    if command == "table" {
+        create_table(path, name, [word.text.clone() for word in rest])?
+        std.sys.Stdio.write_out("created table $name\n")?
+    } else if command == "insert" {
+        let values: Vec<Value> = []
+        for word in rest { values.push(if word.quoted { .Text(word.text.clone()) } else { parse_value(word.text)? }) }
+        let rowid = insert(path, name, values)?
+        std.sys.Stdio.write_out("inserted row $rowid\n")?
+    } else if command == "select" {
+        if !rest.is_empty() { fail Refused { reason: "select shows all rows and takes only a table name. Run: select $name" } }
+        for row in scan(path, name)? {
+            let line = "${row.rowid}"
+            for value in row.values { line.push("|$value") }
+            std.sys.Stdio.write_out("$line\n")?
+        }
+    } else {
+        if rest.len() != 1 { fail Refused { reason: "delete needs one rowid, as in: delete $name 2" } }
+        let rowid = try { std.num.parse_i64(rest[0].text)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Refused { reason: "${rest[0].text} is not a rowid. Give the number that select shows first, as in: delete $name 2" },
+        }
+        delete(path, name, rowid)?
+        std.sys.Stdio.write_out("deleted row $rowid\n")?
+    }
+}
+
+struct Word {
+    text: str,
+    /// Whether it was in single quotes. `30` is a number, and `'30'` is text.
+    quoted: bool,
+}
+
+/// Splits a line at spaces. Spaces in single quotes stay, and '' in them stands for one quote.
+fn split_words(line: str) -> Vec<Word> fails { Refused } {
+    let words: Vec<Word> = []
+    let at: u64 = 0
+    while at < line.len() {
+        if std.text.is_ascii_space(line.byte(at)) { at += 1; continue }
+        if line.byte(at) == '"' { fail Refused { reason: "use single quotes, as in 'Ann', not double quotes" } }
+        if line.byte(at) == '\'' {
+            let .Some(word) = read_quoted(line, at, "'") else {
+                fail Refused { reason: "a quote is not closed. End the text with ', and write a quote inside it as ''." }
+            }
+            words.push(Word { text: word.text.clone(), quoted: true })
+            at = word.next
+            if at < line.len() && !std.text.is_ascii_space(line.byte(at)) {
+                fail Refused { reason: "put a space after the text '${word.text}'. Write a quote inside text as ''." }
+            }
+        } else {
+            let from = at
+            while at < line.len() && !std.text.is_ascii_space(line.byte(at)) { at += 1 }
+            words.push(Word { text: line[from..at].clone(), quoted: false })
+        }
+    }
+    words
 }

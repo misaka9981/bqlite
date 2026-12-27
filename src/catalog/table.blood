@@ -1,0 +1,232 @@
+namespace bqlite
+
+pub struct Row {
+    pub rowid: i64,
+    pub values: Vec<Value>,
+}
+
+/// One row of the list on page 1. Tables, indexes, triggers, and views are all listed there.
+struct Listed {
+    /// "table", "index", "trigger", or "view".
+    kind: str,
+    name: str,
+    /// The table that an index or a trigger belongs to.
+    table: str,
+    /// The page with the rows. 0 if the thing has none.
+    page: i64,
+    sql: str,
+}
+
+/// What page 1 says about the file.
+struct Schema {
+    header: Header,
+    page: Leaf,
+    list: Vec<Listed>,
+}
+
+/// Adds an empty table to the database file at `path`.
+pub fn create_table(path: str, name: str, columns: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    check_names(name, columns)?
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let schema = read_schema(file)?
+    for other in schema.list {
+        // A trigger may share its name with a table. An index or a view may not.
+        if other.kind != "trigger" && std.text.eq_ignore_ascii_case(other.name, name) {
+            fail Refused { reason: "the ${other.kind} ${other.name} exists already. Choose another name." }
+        }
+    }
+    if std.bytes.load_u32_be(schema.page.bytes, 52) != 0 {
+        fail Refused { reason: "the file uses auto-vacuum, and bqlite cannot add a page to such a file. Use a file without it." }
+    }
+
+    schema.header.page_count += 1
+    let page = schema.header.page_count
+    let list = [quoted(column, "\"") for column in columns]
+    let sql = "CREATE TABLE ${quoted(name, "\"")}(${std.text.join(list, ", ")})"
+    let record = encode_record([.Text("table"), .Text(name.clone()), .Text(name.clone()), .Integer(page.to_i64()), .Text(sql)])
+    let rowid = next_rowid(schema.page)?
+    try { schema.page.insert(rowid, record)? } catch {
+        Refused { .. } => fail Refused { reason: "page 1 lists all tables, and it has no room for the table $name. Use shorter names, or another file." },
+    }
+
+    // The schema cookie tells other programs that the list of tables changed.
+    let cookie = std.bytes.load_u32_be(schema.page.bytes, 40)
+    schema.page.bytes.put_u32_be(40, cookie.wrapping_add(1))
+    // A file from sqlite3 that never had a table has 0 for the schema format and the text encoding.
+    if std.bytes.load_u32_be(schema.page.bytes, 44) == 0 { schema.page.bytes.put_u32_be(44, 4) }
+    schema.page.bytes.put_u32_be(56, 1)
+    save(file, schema, page, Leaf.empty(0, schema.header.page_size.to_u64(), schema.header.reserved.to_u64()))?
+}
+
+/// Adds a row and returns its rowid. After this returns, a power loss cannot undo it.
+pub fn insert(path: str, table: str, values: Vec<Value>) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let schema = read_schema(file)?
+    let listed = find_table(schema, table)?
+    let columns = writable_columns(schema, listed)?
+    if values.len() != columns.len() {
+        fail Refused { reason: "${listed.name} has ${columns.len()} columns (${std.text.join(columns, ", ")}), but you gave ${values.len()} values. Give one value for each column." }
+    }
+    let leaf = read_leaf(file, schema.header, listed.page)?
+    let rowid = next_rowid(leaf)?
+    leaf.insert(rowid, encode_record(values))?
+    save(file, schema, listed.page.to_u32(), leaf)?
+    rowid
+}
+
+/// Reads all rows of a table in rowid order.
+pub fn scan(path: str, table: str) -> Vec<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let schema = read_schema(file)?
+    let listed = find_table(schema, table)?
+    let leaf = read_leaf(file, schema.header, listed.page)?
+    let rows: Vec<Row> = []
+    for i in 0..leaf.len() {
+        let cell = leaf.cell(i)?
+        let values = decode_record(leaf.record(cell))?
+        // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest is null.
+        if columns_of(listed) is .Some(columns) {
+            while values.len() < columns.len() { values.push(.Null) }
+        }
+        rows.push(Row { rowid: cell.rowid, values })
+    }
+    rows
+}
+
+/// Removes a row. After this returns, a power loss cannot bring it back.
+pub fn delete(path: str, table: str, rowid: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    let schema = read_schema(file)?
+    let listed = find_table(schema, table)?
+    let _ = writable_columns(schema, listed)?
+    let leaf = read_leaf(file, schema.header, listed.page)?
+    if !leaf.delete(rowid)? {
+        fail Refused { reason: "${listed.name} has no row $rowid. To see its rows, run: select ${listed.name}" }
+    }
+    save(file, schema, listed.page.to_u32(), leaf)?
+}
+
+/// Refuses names that would make `sqlite3` reject the stored SQL.
+fn check_names(table: str, columns: Vec<str>) fails { Refused } {
+    if table.len() >= 7 && std.text.eq_ignore_ascii_case(table[..table.floor_char_boundary(7)], "sqlite_") {
+        fail Refused { reason: "names that start with sqlite_ belong to SQLite. Choose another name." }
+    }
+    if columns.is_empty() || columns.len() > 2000 { fail Refused { reason: "a table needs 1 to 2000 columns, but you gave ${columns.len()}." } }
+    if table.is_empty() || table.contains("\0") { fail Refused { reason: "a table name cannot be empty or hold a zero byte." } }
+    let seen: Set<str> = Set.new<str>()
+    for column in columns {
+        if column.is_empty() || column.contains("\0") { fail Refused { reason: "a column name cannot be empty or hold a zero byte." } }
+        if !seen.insert(std.text.ascii_lower_str(column)) {
+            fail Refused { reason: "the column $column appears twice. Upper and lower case count as the same name." }
+        }
+    }
+}
+
+/// Reads page 1 and checks that bqlite understands the file.
+fn read_schema(file: std.os.Fd) -> Schema needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let start = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, HEADER_SIZE, mut start)?
+    let header = try { decode(start)? } catch {
+        reason => fail Refused { reason: "this is not a SQLite database: $reason" },
+    }
+    if start.byte(18) != 1 || start.byte(19) != 1 {
+        fail Refused { reason: "the file keeps its newest changes in a second file (WAL), which bqlite cannot read. In sqlite3, run: PRAGMA journal_mode=DELETE;" }
+    }
+    if std.bytes.load_u32_be(start, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
+
+    let pages_in_file = (std.sys.Fs.size(file)? / header.page_size.to_u64()).to_u32()
+    // An old program changes the file without updating the page count. Then bytes 92 to 95 do not match.
+    if header.page_count == 0 || std.bytes.load_u32_be(start, 92) != header.change_counter { header.page_count = pages_in_file }
+    if header.page_count > pages_in_file || pages_in_file == 0 {
+        fail Refused { reason: "the file is damaged: it should have ${header.page_count} pages, but it ends after $pages_in_file" }
+    }
+
+    let page = read_leaf(file, header, 1)?
+    let list: Vec<Listed> = []
+    for i in 0..page.len() {
+        let row = decode_record(page.record(page.cell(i)?))?
+        if row.len() != 5 { fail Refused { reason: "the file is damaged: the list of tables has a row without 5 values" } }
+        list.push(Listed {
+            kind: text_of(row[0]),
+            name: text_of(row[1]),
+            table: text_of(row[2]),
+            page: if row[3] is .Integer(n) { n } else { 0 },
+            sql: text_of(row[4]),
+        })
+    }
+    Schema { header, page, list }
+}
+
+/// The text of a value, or empty text. An index that sqlite3 made for itself has null as its SQL.
+fn text_of(v: Value) -> str { if v is .Text(text) { text.clone() } else { "" } }
+
+fn find_table(schema: Schema, name: str) -> Listed fails { Refused } {
+    for listed in schema.list {
+        if listed.kind == "table" && std.text.eq_ignore_ascii_case(listed.name, name) { return listed.clone() }
+    }
+    fail Refused { reason: "there is no table $name. To create it, run: table $name COLUMN COLUMN" }
+}
+
+/// The column names, if the stored SQL has exactly the form that `create_table` writes.
+fn columns_of(listed: Listed) -> Option<Vec<str>> {
+    let sql = listed.sql
+    let begin = "CREATE TABLE ${quoted(listed.name, "\"")}("
+    if !sql.starts_with(begin) { return .None }
+    let columns: Vec<str> = []
+    let at = begin.len()
+    while sql[at..].starts_with("\"") {
+        let .Some(column) = read_quoted(sql, at, "\"") else { return .None }
+        columns.push(column.text.clone())
+        at = column.next
+        if sql[at..] == ")" { return .Some(columns) }
+        if !sql[at..].starts_with(", ") { return .None }
+        at += 2
+    }
+    .None
+}
+
+/// The column names of a table that bqlite may change.
+/// Any other table can have rules that bqlite does not know, and would break.
+fn writable_columns(schema: Schema, listed: Listed) -> Vec<str> fails { Refused } {
+    for other in schema.list {
+        if (other.kind == "index" || other.kind == "trigger") && std.text.eq_ignore_ascii_case(other.table, listed.name) {
+            fail Refused { reason: "${listed.name} has the ${other.kind} ${other.name}, which bqlite cannot keep up to date. Change this table with sqlite3." }
+        }
+    }
+    let .Some(columns) = columns_of(listed) else {
+        fail Refused { reason: "${listed.name} was made with SQL that bqlite does not know, so bqlite only reads it. Change this table with sqlite3." }
+    }
+    columns
+}
+
+fn next_rowid(leaf: Leaf) -> i64 fails { Refused } {
+    if leaf.len() == 0 { return 1 }
+    let largest = leaf.cell(leaf.len() - 1)?.rowid
+    if largest == std.i64.MAX { fail Refused { reason: "the largest possible rowid is used. Delete row $largest first." } }
+    largest + 1
+}
+
+fn read_leaf(file: std.os.Fd, header: Header, page: i64) -> Leaf needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if page < 1 || page > header.page_count.to_i64() { fail Refused { reason: "this table has no page in the file, so bqlite cannot read it" } }
+    let size = header.page_size.to_u64()
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, (page.to_u64() - 1) * size, size, mut bytes)?
+    Leaf.load(move bytes, if page == 1 { HEADER_SIZE } else { 0 }, header.reserved.to_u64())?
+}
+
+/// Writes one changed page, then page 1 with the new file header. Returns when both are durable.
+fn save(file: std.os.Fd, schema: Schema, page: u32, leaf: Leaf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = schema.page.bytes.clone()
+    // Other programs see from the change counter that the file changed. After the largest number comes 0.
+    let changes = schema.header.change_counter.wrapping_add(1)
+    first.put_u32_be(24, changes)
+    first.put_u32_be(28, schema.header.page_count)
+    first.put_u32_be(92, changes)
+    let _ = std.sys.Fs.write_at(file, (page - 1).to_u64() * schema.header.page_size.to_u64(), leaf.bytes.view_of())?
+    let _ = std.sys.Fs.write_at(file, 0, first.view_of())?
+    std.sys.Fs.sync(file, std.os.SyncMode.Stable)?
+}
