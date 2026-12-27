@@ -227,3 +227,46 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **Subqueries** as a value, in `IN`, in `EXISTS`, and in `FROM`. One that uses columns of the outer query runs again for each outer row. One that does not runs once.
 - **`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`.**
 - **Not covered:** views, window functions, `WITH`. A sort and a group keep all rows in memory.
+
+## Block 6: types and constraints
+
+Question: how does a database keep wrong data out?
+
+| File | Owns |
+|---|---|
+| `src/catalog/schema.blood` | Also: defaults, strict types, checks, and foreign keys of a table |
+| `src/exec/constraint.blood` | Whether one new row is allowed, and what happens if it is not |
+| `src/exec/foreign_key.blood` | Rules between two tables |
+
+- **`NOT NULL`, `DEFAULT`, `CHECK`, `STRICT`, `INTEGER PRIMARY KEY`, and foreign keys.** `UNIQUE` and other primary keys need an index to be checked fast, so they come in block 7. Until then a table that has them stays read-only.
+- **`STRICT` tables** accept only values of the declared type, by SQLite's rules. A normal table keeps SQLite's loose rules.
+- **When a row is not allowed,** the statement ends as `ABORT`, `FAIL`, `IGNORE`, `REPLACE`, or `ROLLBACK` say. Without a word it is `ABORT`: the statement changes nothing, and the transaction stays open.
+- **Foreign keys are always checked.** sqlite3 checks them only after `PRAGMA foreign_keys = ON`, to protect old programs. bqlite has no old programs.
+- **A foreign key** may point to an `INTEGER PRIMARY KEY` now, and to unique columns after block 7. The actions `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, and `NO ACTION` follow SQLite. A `DEFERRED` key is checked at the commit, and a commit that breaks one is refused while the transaction stays open.
+- **Without an index on the child column,** each change of a parent scans the child table. Symptom: deletes get slow. Block 7 uses an index if there is one.
+- **Not covered:** `AUTOINCREMENT`, generated columns, `ALTER TABLE`. They are refused by name.
+
+## Block 7: secondary indexes
+
+Question: can a search be fast without the primary key?
+
+```text
+index on people(age):   ... | 29, rowid 7 | 30, rowid 2 | 30, rowid 9 | 31, rowid 4 | ...    sorted by age
+                                              |
+                                              v  then find rowid 2 in the table
+```
+
+### 7a: an index that is always right
+
+- **An index is a B-tree too,** with SQLite's index pages (kinds 2 and 10). Its key is a record: the indexed values and then the rowid. Unlike a table, its interior pages hold keys that are not repeated in a leaf.
+- **Every change of a row changes all indexes of its table** in the same transaction. `integrity_check` of sqlite3 compares tables and indexes, so it is the judge.
+- **`CREATE INDEX` and `CREATE UNIQUE INDEX`,** with `DESC`, collations, and a `WHERE` condition. `DROP INDEX`. `UNIQUE` and `PRIMARY KEY` make an index by themselves, with SQLite's names, such as `sqlite_autoindex_people_1`.
+- **A unique index allows many NULLs.** Foreign keys may now point to unique columns.
+
+### 7b: queries that use an index
+
+- **The scan gets its rows from an index** if a condition compares its first columns: `=`, `IS`, `IN`, `<`, `BETWEEN`. A join uses an index of the inner table in the same way.
+- **An index gives an order,** so a sort can go away. If the index has all the columns that a query needs, the table is not read.
+- **The choice is a fixed rule** without statistics: the rowid first, then a unique index with all columns equal, then the most equal columns. Block 10 replaces the rule by costs. Symptom until then: a query that finds half of the table gets slower with an index.
+- **A query gives the same rows with and without an index.** The tests run both.
+- **Not covered:** `WITHOUT ROWID` tables, indexes on expressions, `REINDEX`.
