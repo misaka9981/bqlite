@@ -6,7 +6,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if args.len() == 3 && args[0] == "create" { return run_create(args[1], args[2])? }
         if args.len() == 2 && args[0] == "info" { return run_info(args[1])? }
         if args.len() == 2 && args[0] == "shell" { return run_shell(args[1])? }
-        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH | shell PATH")
+        if args.len() == 2 && args[0] == "parse" { return run_parse(args[1])? }
+        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH | shell PATH | parse PATH")
         2
     }
 }
@@ -50,6 +51,43 @@ fn run_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
     }
     std.sys.Stdio.write_out("page size ${h.page_size}, reserved ${h.reserved}, change counter ${h.change_counter}, pages ${h.page_count}\n")?
     0
+}
+
+/// Prints how bqlite reads each statement of a file with SQL, with every parenthesis written out. Nothing runs.
+/// Zero bytes in the file separate texts that have nothing to do with each other. They are printed too.
+fn run_parse(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot read $path: $kind")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("cannot read $path: it is not UTF-8 text")
+            return 1
+        },
+    }
+    let texts = [describe_statements(text) for text in std.text.split_views(file, "\0")]
+    std.sys.Stdio.write_out(std.text.join(texts, "\0"))?
+    0
+}
+
+fn describe_statements(sql: str) -> str {
+    let answer = ""
+    let from: u64 = 0
+    while from < sql.len() {
+        let end = statement_end(sql, from) ?? sql.len()
+        let text = std.text.trim_start(sql[from..end]).clone()
+        try {
+            let statement = parse(text)?
+            if statement is .Some(statement) { answer.push("$statement;\n") }
+            if statement is .Some(.CreateTable(create)) { answer.push("-- stored as: ${create.sql}\n") }
+            if statement is .Some(.CreateIndex(create)) { answer.push("-- stored as: ${create.sql}\n") }
+        } catch {
+            Refused { reason } => answer.push("error: $reason\n"),
+        }
+        from = end
+    }
+    answer
 }
 
 const HELP: str = r#"commands:

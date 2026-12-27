@@ -1,0 +1,60 @@
+namespace bqlite
+
+/// All tokens of a text, each as its kind and its bytes.
+priv fn tokens_of(sql: str) -> str {
+    let words: Vec<str> = []
+    let token = next_token(sql, 0)
+    while token.kind != .End {
+        let kind = match token.kind {
+            .Word => "word", .QuotedName => "name", .Text => "text", .Blob => "blob", .Number => "number",
+            .Symbol => "symbol", .Wrong => "wrong", .Unclosed => "unclosed", .End => "end",
+        }
+        words.push("$kind:${sql[token.from..token.to]}")
+        token = next_token(sql, token.to)
+    }
+    std.text.join(words, " ")
+}
+
+test "a text splits into tokens" {
+    let cases = [
+        ("age>=30", "word:age symbol:>= number:30"),
+        ("a==b<>c!=d||e<<f>>g", "word:a symbol:== word:b symbol:<> word:c symbol:!= word:d symbol:|| word:e symbol:<< word:f symbol:>> word:g"),
+        ("'it''s' \"a\"\"b\" [c d] `e`", "text:'it''s' name:\"a\"\"b\" name:[c d] name:`e`"),
+        ("X'00fF' x'' X'0' X'zz'", "blob:X'00fF' blob:x'' wrong:X'0' wrong:X'zz'"),
+        ("1 1.5 .5 5. 1e3 1E-3 0xFf 1_000", "number:1 number:1.5 number:.5 number:5. number:1e3 number:1E-3 number:0xFf number:1_000"),
+        ("12ab 0x 1__0 1e !", "wrong:12ab wrong:0x wrong:1__0 wrong:1e wrong:!"),
+        ("a-- b\nc/* d */e/* f", "word:a word:c word:e"),
+        ("名前 a$1 _x", "word:名前 word:a$$1 word:_x"),
+        ("'abc", "unclosed:'abc"),
+        ("a[b", "word:a unclosed:[b"),
+        ("", ""),
+    ]
+    for (sql, expected) in cases { std.test.assert_eq(sql, tokens_of(sql), expected) }
+}
+
+test "a statement ends at a semicolon that is not inside something else" {
+    let cases = [
+        ("SELECT 1; SELECT 2;", "SELECT 1;"),
+        ("SELECT ';', \";\" /* ; */ -- ;\n;", "SELECT ';', \";\" /* ; */ -- ;\n;"),
+        (";", ";"),
+        // The body of a trigger has statements of its own. They must not run alone.
+        ("CREATE TRIGGER r INSERT ON t BEGIN DELETE FROM a; DELETE FROM b; END; SELECT 1;", "CREATE TRIGGER r INSERT ON t BEGIN DELETE FROM a; DELETE FROM b; END;"),
+        ("create temp trigger r insert on t begin select 1; end ;", "create temp trigger r insert on t begin select 1; end ;"),
+        ("BEGIN; SELECT 1; END;", "BEGIN;"),
+    ]
+    for (sql, expected) in cases {
+        let end = statement_end(sql, 0) ?? 0
+        std.test.assert_eq(sql, sql[..end], expected)
+    }
+    // More lines must come before these end.
+    for sql in ["", "SELECT 1", "SELECT 'a;", "SELECT 1 /* ;", "SELECT 1 -- ;", "CREATE TRIGGER r INSERT ON t BEGIN SELECT 1;"] {
+        assert statement_end(sql, 0).is_none()
+    }
+    assert statement_end("SELECT 1; SELECT 2;", 9) == .Some(19)
+}
+
+test "a place counts lines and characters from 1" {
+    assert place_of("SELECT", 0) == "line 1, column 1"
+    assert place_of("é文x", 5) == "line 1, column 3"
+    assert place_of("a\nbc", 3) == "line 2, column 2"
+}

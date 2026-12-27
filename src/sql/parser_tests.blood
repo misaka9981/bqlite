@@ -1,0 +1,115 @@
+namespace bqlite
+
+/// The statement as bqlite understands it, with every parenthesis, or the reason why bqlite refuses it.
+priv fn read(sql: str) -> str {
+    try {
+        if parse(sql)? is .Some(statement) { "$statement" } else { "nothing" }
+    } catch {
+        Refused { reason } => reason,
+    }
+}
+
+priv fn check_all(cases: [(str, str)]) needs { std.test.Asserts } {
+    for (sql, expected) in cases { std.test.assert_eq(sql, read(sql), expected) }
+}
+
+test "stronger operators take their operands first" {
+    check_all([
+        ("SELECT 1 + 2 * 3 - 4", "SELECT ((1 + (2 * 3)) - 4)"),
+        ("SELECT (1 + 2) * 3", "SELECT ((1 + 2) * 3)"),
+        ("SELECT 10 - 4 - 3", "SELECT ((10 - 4) - 3)"),
+        ("SELECT a OR b AND NOT c = d", "SELECT (a OR (b AND (NOT (c = d))))"),
+        ("SELECT a = b < c | d + e * f || g COLLATE h", "SELECT (a = (b < (c | (d + (e * (f || (g COLLATE h)))))))"),
+        ("SELECT -a || ~b", "SELECT ((- a) || (~ b))"),
+        ("SELECT a BETWEEN 1 AND 2 AND b", "SELECT ((a BETWEEN 1 AND 2) AND b)"),
+        ("SELECT 1 = 2 IS NULL", "SELECT ((1 = 2) IS NULL)"),
+        ("SELECT a LIKE b || '%' ESCAPE '!' OR c", "SELECT ((a LIKE (b || '%') ESCAPE '!') OR c)"),
+    ])
+}
+
+test "different spellings give the same tree" {
+    check_all([
+        ("SELECT a NOTNULL, a IS NOT NULL, a NOT NULL, a ISNULL", "SELECT (NOT (a IS NULL)), (NOT (a IS NULL)), (NOT (a IS NULL)), (a IS NULL)"),
+        ("SELECT a NOT IN (), a IN t, a IN ((SELECT 1))", "SELECT (NOT (a IN ())), (a IN (SELECT * FROM t)), (a IN (SELECT 1))"),
+        ("SELECT a == 1, a != 1, a IS NOT DISTINCT FROM 1", "SELECT (a = 1), (a <> 1), (a IS 1)"),
+        ("SELECT a x FROM t, u y LEFT OUTER JOIN v ON 1 LIMIT 1, 2", "SELECT a AS x FROM t JOIN u AS y LEFT JOIN v ON 1 LIMIT 2 OFFSET 1"),
+        ("REPLACE INTO t VALUES (1)", "INSERT OR REPLACE INTO t VALUES (1)"),
+        ("END TRANSACTION", "COMMIT"),
+        ("EXPLAIN DELETE FROM t", "EXPLAIN QUERY PLAN DELETE FROM t"),
+        (" ; -- nothing\n;", "nothing"),
+    ])
+}
+
+test "numbers follow the limits of 64 bits" {
+    check_all([
+        ("SELECT 9223372036854775807, 9223372036854775808", "SELECT 9223372036854775807, 9.223372036854776e18"),
+        // Only the sign makes this number fit.
+        ("SELECT -9223372036854775808, -9223372036854775809", "SELECT -9223372036854775808, (- 9.223372036854776e18)"),
+        ("SELECT 0xFF, 0xFFFFFFFFFFFFFFFF, 1_000", "SELECT 255, -1, 1000"),
+        ("SELECT 0x10000000000000000", "line 1, column 8: 0x10000000000000000 does not fit in 64 bits"),
+    ])
+}
+
+test "names keep their quotes and their position" {
+    let sql = "SELECT a,\n \"b\"\"c\", [d e] FROM t"
+    let .Some(.Select(select)) = parse(sql)? else { assert false; return }
+    let .Query(query) = select.first else { assert false; return }
+    let found = ""
+    for column in query.columns {
+        if column is .One { value: .Column { name, .. }, .. } {
+            let quotes = match name.quotes { .None => "none", .Double => "double", .Other => "other" }
+            found.push("${name.text}, $quotes, ${place_of(sql, name.at)}; ")
+        }
+    }
+    assert found == "a, none, line 1, column 8; b\"c, double, line 2, column 2; d e, other, line 2, column 10; "
+}
+
+test "CREATE TABLE keeps the text that sqlite3 stores" {
+    let cases = [
+        ("create table  if not exists  T ( a  int ) ; ", "CREATE TABLE T ( a  int )"),
+        ("CREATE TABLE \"a b\"(x /* y */, z) -- end\n;", "CREATE TABLE \"a b\"(x /* y */, z)"),
+        // After an option, sqlite3 stores everything up to the semicolon.
+        ("CREATE TABLE t(a INT) STRICT /* c */ ;", "CREATE TABLE t(a INT) STRICT /* c */ "),
+        ("CREATE  unique INDEX i ON t ( a ) ;", "CREATE UNIQUE INDEX i ON t ( a ) "),
+    ]
+    for (sql, expected) in cases {
+        let stored = match parse(sql)? { .Some(.CreateTable(t)) => t.sql.clone(), .Some(.CreateIndex(i)) => i.sql.clone(), _ => "" }
+        std.test.assert_eq(sql, stored, expected)
+    }
+}
+
+test "constraints of a table" {
+    check_all([
+        (
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b VARCHAR(10) NOT NULL DEFAULT -1 CHECK (b > 0), c DEFAULT true, UNIQUE (b, c DESC)) WITHOUT ROWID",
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b VARCHAR(10) NOT NULL DEFAULT ((- 1)) CONSTRAINT \"b > 0\" CHECK ((b > 0)), c DEFAULT (1), UNIQUE (b, c DESC)) WITHOUT ROWID",
+        ),
+        (
+            "CREATE TABLE t(a REFERENCES u(x) ON DELETE CASCADE, CONSTRAINT positive CHECK (a > 0), FOREIGN KEY (a) REFERENCES v DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TABLE t(a REFERENCES u(x) ON DELETE CASCADE ON UPDATE NO ACTION, CONSTRAINT \"positive\" CHECK ((a > 0)), FOREIGN KEY (a) REFERENCES v ON DELETE NO ACTION ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED)",
+        ),
+    ])
+}
+
+test "an error says what was found, what was expected, and where" {
+    check_all([
+        ("SELECT a FROM people whre\nage > 30", "line 2, column 1: expected the end of the statement, but found age"),
+        ("SELECT a FROM", "line 1, column 14: expected a name, but found the end of the text"),
+        ("SELECT (1 + ) FROM t", "line 1, column 13: expected a value, but found )"),
+        ("UPDATE t SET a 1", "line 1, column 16: expected =, but found 1"),
+        ("SELECT 'abc", "line 1, column 8: 'abc is not closed. Add its closing mark"),
+        ("SELECT 12ab", "line 1, column 8: 12ab has no meaning in SQL"),
+        ("SELECT 1; SELECT 2", "line 1, column 11: expected only one statement, but found SELECT"),
+        ("SELECT a, sum(b) OVER () FROM t", "line 1, column 18: bqlite does not support window functions"),
+        ("CREATE VIEW v AS SELECT 1", "line 1, column 8: bqlite does not support views and triggers"),
+    ])
+}
+
+test "a deep statement is refused before the stack is full" {
+    let parentheses = std.text.repeat("(", 100000)
+    assert read("SELECT $parentheses").ends_with("more than 250 parts are nested inside each other. Split the statement")
+    // A long chain has no parentheses, but its tree is as high as the chain is long.
+    let sum = std.text.repeat("1 + ", 999)
+    assert read("SELECT ${sum}1").starts_with("SELECT ((((")
+    assert read("SELECT 1 + ${sum}1").ends_with("more than 1000 parts are nested inside each other. Split the statement")
+}

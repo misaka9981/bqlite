@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 4.
+Done: blocks 1 to 4, and 5a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -195,6 +195,7 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **Operator precedence** follows SQLite's table. The proof: bqlite prints each query with every parenthesis written out, and sqlite3 gives the same rows for both texts.
 - **Errors** say what was found, what was expected, and where.
 - **Depth is limited,** as in SQLite, so that a deep expression is refused and does not overflow the stack.
+- **Known differences from SQLite:** `WITH`, window functions, row values, `RETURNING`, upsert, `PRAGMA`, and others are refused by name. `tests/compare_parser.py` lists what it accepts as a difference. At most 250 parentheses can be open at once.
 
 ### 5b: queries on one table
 

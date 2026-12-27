@@ -1,0 +1,494 @@
+namespace bqlite
+
+// The syntax tree: what a line of SQL says, without what it means. Whether a table or a column exists is not checked here.
+// Different spellings of the same thing give the same tree. `a NOT IN (1)` is `NOT (a IN (1))`, as in SQLite.
+
+pub enum Statement {
+    Select(Select),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
+    CreateTable(CreateTable),
+    CreateIndex(CreateIndex),
+    DropTable { name: Name, if_exists: bool },
+    DropIndex { name: Name, if_exists: bool },
+    Begin(BeginMode),
+    Commit,
+    Rollback,
+    /// `EXPLAIN` and `EXPLAIN QUERY PLAN` both ask for the plan of a statement.
+    Explain(Statement),
+}
+
+/// The name of a table, a column, or anything else.
+pub struct Name {
+    /// Without quotes. Upper and lower case count as the same name.
+    pub text: str,
+    pub quotes: Quotes,
+    /// The position in the SQL text, for error messages. See `place_of`.
+    pub at: u64,
+}
+
+/// SQLite gives names a second meaning if no column has them, and that depends on the quotes.
+@derive(Copy, Eq)
+pub enum Quotes {
+    /// `true` and `false` are then 1 and 0.
+    None,
+    /// "abc" is then the text 'abc'.
+    Double,
+    /// [abc], `abc`, or 'abc'. No second meaning.
+    Other,
+}
+
+// --- Expressions ---
+
+/// Something with a value.
+pub enum Expr {
+    Literal(Value),
+    /// `age` or `people.age`.
+    Column { table: Option<Name>, name: Name },
+    Unary { op: UnaryOp, operand: Expr },
+    Binary { op: BinaryOp, left: Expr, right: Expr },
+    /// `value LIKE pattern ESCAPE escape`
+    Like { value: Expr, pattern: Expr, escape: Option<Expr> },
+    Glob { value: Expr, pattern: Expr },
+    Between { value: Expr, low: Expr, high: Expr },
+    InList { value: Expr, list: Vec<Expr> },
+    /// `value IN people` is here too, as `value IN (SELECT * FROM people)`.
+    InSelect { value: Expr, select: Select },
+    Exists(Select),
+    /// A query used as a value: its first row.
+    Subquery(Select),
+    /// With a base, each `when` is compared with it. Without one, each `when` is a condition.
+    Case { base: Option<Expr>, branches: Vec<Branch>, otherwise: Option<Expr> },
+    /// The type is the text after `AS`, such as `VARCHAR(10)`.
+    Cast { value: Expr, type_name: str },
+    /// Compares text by the rule with this name.
+    Collate { value: Expr, collation: Name },
+    /// `count(*)` has no arguments, like `count()`. `CURRENT_DATE` and its two relatives are functions too.
+    Function { name: Name, distinct: bool, arguments: Vec<Expr> },
+}
+
+pub struct Branch { pub when: Expr, pub then: Expr }
+
+@derive(Copy, Eq)
+pub enum UnaryOp {
+    Not,
+    Negate,
+    /// `+x` has the value of x, but it is no longer a column. That changes how it is compared.
+    Plus,
+    BitNot,
+}
+
+@derive(Copy, Eq)
+pub enum BinaryOp {
+    Or, And,
+    /// `Is` is like `Equal`, but it treats NULL as a value. `x ISNULL` is `x IS NULL`.
+    Is, Equal, NotEqual,
+    Less, LessOrEqual, Greater, GreaterOrEqual,
+    BitAnd, BitOr, ShiftLeft, ShiftRight,
+    Add, Subtract,
+    Multiply, Divide, Remainder,
+    Concat,
+}
+
+// --- Queries ---
+
+/// A whole query: one part, or several with `UNION` and the like between them.
+pub struct Select {
+    pub first: SelectPart,
+    /// The rows so far are combined with each part in turn, from left to right.
+    pub rest: Vec<Compound>,
+    pub order_by: Vec<OrderTerm>,
+    pub limit: Option<Limit>,
+}
+
+pub struct Compound { pub op: CompoundOp, pub part: SelectPart }
+
+@derive(Copy, Eq)
+pub enum CompoundOp { Union, UnionAll, Intersect, Except }
+
+pub enum SelectPart {
+    Query(Query),
+    /// `VALUES (1, 2), (3, 4)`. All rows have the same length.
+    Values(Vec<Vec<Expr>>),
+}
+
+/// From `SELECT` up to, but without, `ORDER BY`.
+pub struct Query {
+    pub distinct: bool,
+    pub columns: Vec<ResultColumn>,
+    pub from: Option<From>,
+    pub where: Option<Expr>,
+    pub group_by: Vec<Expr>,
+    pub having: Option<Expr>,
+}
+
+pub enum ResultColumn {
+    /// `*`
+    All,
+    /// `people.*`
+    AllOf(Name),
+    One { value: Expr, alias: Option<Name> },
+}
+
+/// Tables joined from left to right.
+pub struct From { pub first: Source, pub joins: Vec<Join> }
+
+pub struct Join { pub kind: JoinKind, pub source: Source, pub condition: JoinCondition }
+
+/// A comma is an inner join. `Cross` gives the same rows, and asks to keep the order of the tables.
+@derive(Copy, Eq)
+pub enum JoinKind { Inner, Cross, Left, Right, Full }
+
+pub enum JoinCondition {
+    None,
+    On(Expr),
+    /// The columns that must be equal on both sides.
+    Using(Vec<Name>),
+    /// All columns with the same name on both sides must be equal.
+    Natural,
+}
+
+/// Where rows come from.
+pub enum Source {
+    Table { name: Name, alias: Option<Name> },
+    Select { select: Select, alias: Option<Name> },
+    /// A join in parentheses.
+    Joined(From),
+}
+
+pub struct OrderTerm { pub value: Expr, pub descending: bool, pub nulls_first: bool }
+
+pub struct Limit { pub count: Expr, pub offset: Option<Expr> }
+
+// --- Changes ---
+
+pub struct Insert {
+    /// From `INSERT OR REPLACE`. `REPLACE INTO` means the same.
+    pub on_conflict: Option<OnConflict>,
+    pub table: Name,
+    /// Empty if the statement names no columns.
+    pub columns: Vec<Name>,
+    /// `None` is `DEFAULT VALUES`. `VALUES (...)` is a query too.
+    pub rows: Option<Select>,
+}
+
+pub struct Update {
+    pub on_conflict: Option<OnConflict>,
+    pub table: Name,
+    pub alias: Option<Name>,
+    pub set: Vec<Assignment>,
+    pub where: Option<Expr>,
+}
+
+pub struct Assignment { pub column: Name, pub value: Expr }
+
+pub struct Delete { pub table: Name, pub alias: Option<Name>, pub where: Option<Expr> }
+
+/// What to do with a row that breaks a constraint.
+@derive(Copy, Eq)
+pub enum OnConflict { Rollback, Abort, Fail, Ignore, Replace }
+
+@derive(Copy, Eq)
+pub enum BeginMode { Deferred, Immediate, Exclusive }
+
+// --- Tables and indexes ---
+
+pub struct CreateTable {
+    pub name: Name,
+    pub if_not_exists: bool,
+    pub columns: Vec<ColumnDef>,
+    pub constraints: Vec<TableConstraint>,
+    pub without_rowid: bool,
+    pub strict: bool,
+    /// The text to store in the list of tables, byte for byte as sqlite3 stores it.
+    pub sql: str,
+}
+
+pub struct ColumnDef {
+    pub name: Name,
+    /// The words of the type as written, such as `VARCHAR(10)`. Empty if there are none.
+    pub type_name: str,
+    pub constraints: Vec<ColumnConstraint>,
+}
+
+pub enum ColumnConstraint {
+    PrimaryKey { descending: bool, autoincrement: bool, on_conflict: Option<OnConflict> },
+    NotNull(Option<OnConflict>),
+    Unique(Option<OnConflict>),
+    Check(Check),
+    Default(Expr),
+    Collate(Name),
+    References(References),
+    /// A column that is computed from others. Only a stored one is in the file.
+    Generated { value: Expr, stored: bool },
+}
+
+pub enum TableConstraint {
+    PrimaryKey { columns: Vec<IndexedColumn>, autoincrement: bool, on_conflict: Option<OnConflict> },
+    Unique { columns: Vec<IndexedColumn>, on_conflict: Option<OnConflict> },
+    Check(Check),
+    ForeignKey { columns: Vec<Name>, references: References },
+}
+
+pub struct Check {
+    /// What an error message calls it: the name after `CONSTRAINT`, or else the text of the condition.
+    pub name: str,
+    pub condition: Expr,
+}
+
+/// The other side of a foreign key.
+pub struct References {
+    pub table: Name,
+    /// Empty if the primary key is meant.
+    pub columns: Vec<Name>,
+    pub on_delete: ForeignAction,
+    pub on_update: ForeignAction,
+    /// Checked at the commit, not after each statement.
+    pub deferred: bool,
+}
+
+@derive(Copy, Eq)
+pub enum ForeignAction { NoAction, Restrict, SetNull, SetDefault, Cascade }
+
+pub struct IndexedColumn { pub column: Name, pub collation: Option<Name>, pub descending: bool }
+
+pub struct CreateIndex {
+    pub name: Name,
+    pub table: Name,
+    pub unique: bool,
+    pub if_not_exists: bool,
+    pub columns: Vec<IndexedColumn>,
+    /// Only rows for which this is true are in the index.
+    pub where: Option<Expr>,
+    /// The text to store in the list of tables, byte for byte as sqlite3 stores it.
+    pub sql: str,
+}
+
+// --- A tree back into SQL text, with every parenthesis written out ---
+
+impl Show for Name {
+    fn show(x: Self, mut s: str) {
+        s.push(match x.quotes {
+            .None => x.text.clone(),
+            .Double => quoted(x.text, "\""),
+            .Other => quoted(x.text, "`"),
+        })
+    }
+}
+
+impl Show for Expr {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Literal(value) => "$value",
+            .Column { table: .Some(table), name } => "$table.$name",
+            .Column { table: .None, name } => "$name",
+            // The space keeps `- -1` apart from the start of a comment.
+            .Unary { op, operand } => "(${op.symbol()} $operand)",
+            .Binary { op, left, right } => "($left ${op.symbol()} $right)",
+            .Like { value, pattern, escape } => "($value LIKE $pattern${after(" ESCAPE ", escape)})",
+            .Glob { value, pattern } => "($value GLOB $pattern)",
+            .Between { value, low, high } => "($value BETWEEN $low AND $high)",
+            .InList { value, list } => "($value IN (${commas(list)}))",
+            .InSelect { value, select } => "($value IN ($select))",
+            .Exists(select) => "EXISTS ($select)",
+            .Subquery(select) => "($select)",
+            .Case { base, branches, otherwise } => "CASE${after(" ", base)}${std.text.join([" WHEN ${b.when} THEN ${b.then}" for b in branches], "")}${after(" ELSE ", otherwise)} END",
+            .Cast { value, type_name } => "CAST($value AS $type_name)",
+            .Collate { value, collation } => "($value COLLATE $collation)",
+            .Function { name, distinct, arguments } => {
+                if is_clock(name) { "$name" } else { "$name(${flag("DISTINCT ", distinct)}${commas(arguments)})" }
+            }
+        })
+    }
+}
+
+/// The three functions that are written without parentheses.
+fn is_clock(name: Name) -> bool {
+    let word = std.text.ascii_upper_str(name.text)
+    name.quotes == .None && (word == "CURRENT_DATE" || word == "CURRENT_TIME" || word == "CURRENT_TIMESTAMP")
+}
+
+pub fn UnaryOp.symbol(op: UnaryOp) -> str {
+    match op { .Not => "NOT", .Negate => "-", .Plus => "+", .BitNot => "~" }
+}
+
+pub fn BinaryOp.symbol(op: BinaryOp) -> str {
+    match op {
+        .Or => "OR", .And => "AND",
+        .Is => "IS", .Equal => "=", .NotEqual => "<>",
+        .Less => "<", .LessOrEqual => "<=", .Greater => ">", .GreaterOrEqual => ">=",
+        .BitAnd => "&", .BitOr => "|", .ShiftLeft => "<<", .ShiftRight => ">>",
+        .Add => "+", .Subtract => "-",
+        .Multiply => "*", .Divide => "/", .Remainder => "%",
+        .Concat => "||",
+    }
+}
+
+impl Show for Select {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.first}")
+        for compound in x.rest {
+            let op = match compound.op { .Union => "UNION", .UnionAll => "UNION ALL", .Intersect => "INTERSECT", .Except => "EXCEPT" }
+            s.push(" $op ${compound.part}")
+        }
+        if !x.order_by.is_empty() { s.push(" ORDER BY ${commas(x.order_by)}") }
+        if x.limit is .Some(limit) { s.push(" LIMIT ${limit.count}${after(" OFFSET ", limit.offset)}") }
+    }
+}
+
+impl Show for SelectPart {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Values(rows) => "VALUES ${std.text.join(["(${commas(row)})" for row in rows], ", ")}",
+            .Query(q) => {
+                let group_by = if q.group_by.is_empty() { "" } else { " GROUP BY ${commas(q.group_by)}" }
+                "SELECT ${flag("DISTINCT ", q.distinct)}${commas(q.columns)}${after(" FROM ", q.from)}${after(" WHERE ", q.where)}$group_by${after(" HAVING ", q.having)}"
+            }
+        })
+    }
+}
+
+impl Show for ResultColumn {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .All => "*",
+            .AllOf(table) => "$table.*",
+            .One { value, alias } => "$value${after(" AS ", alias)}",
+        })
+    }
+}
+
+impl Show for From {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.first}")
+        for join in x.joins {
+            if join.condition is .Natural { s.push(" NATURAL") }
+            let kind = match join.kind { .Inner => "", .Cross => "CROSS ", .Left => "LEFT ", .Right => "RIGHT ", .Full => "FULL " }
+            s.push(" ${kind}JOIN ${join.source}")
+            s.push(match join.condition { .On(condition) => " ON $condition", .Using(columns) => " USING (${commas(columns)})", .None | .Natural => "" })
+        }
+    }
+}
+
+impl Show for Source {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Table { name, alias } => "$name${after(" AS ", alias)}",
+            .Select { select, alias } => "($select)${after(" AS ", alias)}",
+            .Joined(from) => "($from)",
+        })
+    }
+}
+
+impl Show for OrderTerm {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.value}${flag(" DESC", x.descending)}")
+        // NULL is the smallest value, so it comes first, or last with DESC.
+        if x.nulls_first == x.descending { s.push(if x.nulls_first { " NULLS FIRST" } else { " NULLS LAST" }) }
+    }
+}
+
+impl Show for Statement {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .Select(select) => "$select",
+            .Insert(i) => {
+                let columns = if i.columns.is_empty() { "" } else { "(${commas(i.columns)})" }
+                let rows = if i.rows is .Some(select) { "$select" } else { "DEFAULT VALUES" }
+                "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}$columns $rows"
+            }
+            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)} SET ${commas(u.set)}${after(" WHERE ", u.where)}",
+            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${after(" WHERE ", d.where)}",
+            .CreateTable(t) => "$t",
+            .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
+            .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
+            .DropIndex { name, if_exists } => "DROP INDEX ${flag("IF EXISTS ", if_exists)}$name",
+            .Begin(mode) => match mode { .Deferred => "BEGIN", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE" },
+            .Commit => "COMMIT",
+            .Rollback => "ROLLBACK",
+            .Explain(statement) => "EXPLAIN QUERY PLAN $statement",
+        })
+    }
+}
+
+impl Show for Assignment {
+    fn show(x: Self, mut s: str) { s.push("${x.column} = ${x.value}") }
+}
+
+impl Show for OnConflict {
+    fn show(x: Self, mut s: str) {
+        s.push(match x { .Rollback => "ROLLBACK", .Abort => "ABORT", .Fail => "FAIL", .Ignore => "IGNORE", .Replace => "REPLACE" })
+    }
+}
+
+impl Show for CreateTable {
+    fn show(x: Self, mut s: str) {
+        s.push("CREATE TABLE ${flag("IF NOT EXISTS ", x.if_not_exists)}${x.name}(${commas(x.columns)}")
+        for constraint in x.constraints { s.push(", $constraint") }
+        s.push(")${flag(" WITHOUT ROWID", x.without_rowid)}${flag(",", x.without_rowid && x.strict)}${flag(" STRICT", x.strict)}")
+    }
+}
+
+impl Show for ColumnDef {
+    fn show(x: Self, mut s: str) {
+        s.push("${x.name}")
+        if !x.type_name.is_empty() { s.push(" ${x.type_name}") }
+        for constraint in x.constraints { s.push(" $constraint") }
+    }
+}
+
+impl Show for ColumnConstraint {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .PrimaryKey { descending, autoincrement, on_conflict } => "PRIMARY KEY${flag(" DESC", descending)}${after(" ON CONFLICT ", on_conflict)}${flag(" AUTOINCREMENT", autoincrement)}",
+            .NotNull(on_conflict) => "NOT NULL${after(" ON CONFLICT ", on_conflict)}",
+            .Unique(on_conflict) => "UNIQUE${after(" ON CONFLICT ", on_conflict)}",
+            .Check(check) => "$check",
+            .Default(value) => "DEFAULT ($value)",
+            .Collate(collation) => "COLLATE $collation",
+            .References(references) => "$references",
+            .Generated { value, stored } => "AS ($value)${flag(" STORED", stored)}",
+        })
+    }
+}
+
+impl Show for TableConstraint {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .PrimaryKey { columns, autoincrement, on_conflict } => "PRIMARY KEY (${commas(columns)}${flag(" AUTOINCREMENT", autoincrement)})${after(" ON CONFLICT ", on_conflict)}",
+            .Unique { columns, on_conflict } => "UNIQUE (${commas(columns)})${after(" ON CONFLICT ", on_conflict)}",
+            .Check(check) => "$check",
+            .ForeignKey { columns, references } => "FOREIGN KEY (${commas(columns)}) $references",
+        })
+    }
+}
+
+impl Show for Check {
+    fn show(x: Self, mut s: str) { s.push("CONSTRAINT ${quoted(x.name, "\"")} CHECK (${x.condition})") }
+}
+
+impl Show for References {
+    fn show(x: Self, mut s: str) {
+        s.push("REFERENCES ${x.table}")
+        if !x.columns.is_empty() { s.push("(${commas(x.columns)})") }
+        s.push(" ON DELETE ${x.on_delete} ON UPDATE ${x.on_update}${flag(" DEFERRABLE INITIALLY DEFERRED", x.deferred)}")
+    }
+}
+
+impl Show for ForeignAction {
+    fn show(x: Self, mut s: str) {
+        s.push(match x { .NoAction => "NO ACTION", .Restrict => "RESTRICT", .SetNull => "SET NULL", .SetDefault => "SET DEFAULT", .Cascade => "CASCADE" })
+    }
+}
+
+impl Show for IndexedColumn {
+    fn show(x: Self, mut s: str) { s.push("${x.column}${after(" COLLATE ", x.collation)}${flag(" DESC", x.descending)}") }
+}
+
+fn commas<T: Show>(items: Vec<T>) -> str { std.text.join(["$item" for item in items], ", ") }
+
+/// The words and the thing after them, or nothing.
+fn after<T: Show>(words: str, thing: Option<T>) -> str { if thing is .Some(x) { "$words$x" } else { "" } }
+
+fn flag(words: str, on: bool) -> str { if on { words.clone() } else { "" } }

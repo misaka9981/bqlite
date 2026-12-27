@@ -1,0 +1,995 @@
+namespace bqlite
+
+/// Reads tokens from left to right and builds the syntax tree. Each function reads one part of SQL and leaves `at` behind it.
+struct Parser {
+    sql: view str,
+    /// The last one is always `End`.
+    tokens: Vec<Token>,
+    /// The token to read next.
+    at: u64,
+    /// How many expressions and queries are being read now, one inside the other.
+    open: u64,
+    /// How many levels the expression or query that is being read has so far.
+    height: u64,
+}
+
+// Functions that call themselves for each level fill the stack if a tree is too deep, so both of these are limited.
+
+/// How high an expression can get. `1 + 1 + 1` has three levels. SQLite has the same limit.
+const HIGHEST: u64 = 1000
+
+/// How many parentheses, queries, and the like can be open at once. Reading one takes more of the stack than a level of the tree.
+/// SQLite allows more.
+const MOST_OPEN: u64 = 250
+
+/// Keywords that cannot be names without quotes. The other keywords can.
+const NEVER_NAMES: [str; 58] = [
+    "ADD", "ALL", "ALTER", "AND", "AS", "AUTOINCREMENT", "BETWEEN", "CASE", "CHECK", "COLLATE", "COMMIT", "CONSTRAINT", "CREATE", "DEFAULT",
+    "DEFERRABLE", "DELETE", "DISTINCT", "DROP", "ELSE", "ESCAPE", "EXCEPT", "EXISTS", "FOREIGN", "FROM", "GROUP", "HAVING", "IN",
+    "INDEX", "INSERT", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "LIMIT", "NOT", "NOTHING", "NOTNULL", "NULL", "ON", "OR",
+    "ORDER", "PRIMARY", "REFERENCES", "RETURNING", "SELECT", "SET", "TABLE", "THEN", "TO", "TRANSACTION", "UNION", "UNIQUE",
+    "UPDATE", "USING", "VALUES", "WHEN", "WHERE",
+]
+
+struct Infix { symbol: str, op: BinaryOp, strength: u64 }
+
+/// How strongly the operators hold their operands. In `1 + 2 * 3`, the stronger `*` gets the 2.
+/// Between operators of the same strength, the left one gets it: `5 - 2 - 1` is `(5 - 2) - 1`.
+/// NOT is weaker than a comparison, so `NOT a = b` is `NOT (a = b)`. The signs before a value are stronger than all others.
+/// EQUALITY is also the strength of IS, IN, LIKE, GLOB, and BETWEEN.
+const NOT: u64 = 3
+const EQUALITY: u64 = 4
+const COLLATE: u64 = 10
+const SIGN: u64 = 11
+const INFIX: [Infix; 20] = [
+    Infix { symbol: "OR", op: .Or, strength: 1 },
+    Infix { symbol: "AND", op: .And, strength: 2 },
+    Infix { symbol: "=", op: .Equal, strength: 4 },
+    Infix { symbol: "==", op: .Equal, strength: 4 },
+    Infix { symbol: "<>", op: .NotEqual, strength: 4 },
+    Infix { symbol: "!=", op: .NotEqual, strength: 4 },
+    Infix { symbol: "<", op: .Less, strength: 5 },
+    Infix { symbol: "<=", op: .LessOrEqual, strength: 5 },
+    Infix { symbol: ">", op: .Greater, strength: 5 },
+    Infix { symbol: ">=", op: .GreaterOrEqual, strength: 5 },
+    Infix { symbol: "&", op: .BitAnd, strength: 6 },
+    Infix { symbol: "|", op: .BitOr, strength: 6 },
+    Infix { symbol: "<<", op: .ShiftLeft, strength: 6 },
+    Infix { symbol: ">>", op: .ShiftRight, strength: 6 },
+    Infix { symbol: "+", op: .Add, strength: 7 },
+    Infix { symbol: "-", op: .Subtract, strength: 7 },
+    Infix { symbol: "*", op: .Multiply, strength: 8 },
+    Infix { symbol: "/", op: .Divide, strength: 8 },
+    Infix { symbol: "%", op: .Remainder, strength: 8 },
+    Infix { symbol: "||", op: .Concat, strength: 9 },
+]
+
+/// Reads one statement. `None` if the text holds only spaces and comments.
+/// To split a text with several statements, use `statement_end`.
+pub fn parse(sql: str) -> Option<Statement> fails { Refused } {
+    let tokens: Vec<Token> = []
+    loop {
+        let token = next_token(sql, if tokens.is_empty() { 0 } else { tokens[tokens.len() - 1].to })
+        if token.kind == .Wrong || token.kind == .Unclosed { fail token.wrong(sql) }
+        tokens.push(token)
+        if token.kind == .End { break }
+    }
+    let p = Parser { sql, tokens: move tokens, at: 0, open: 0, height: 0 }
+    while p.take(";") {}
+    if p.next().kind == .End { return .None }
+    let statement = p.statement()?
+    if p.next().kind != .End && !p.take(";") { fail p.expected("the end of the statement") }
+    while p.take(";") {}
+    if p.next().kind != .End { fail p.expected("only one statement") }
+    .Some(statement)
+}
+
+// --- Tokens ---
+
+fn Parser.next(p: Parser) -> Token { p.tokens[p.at] }
+
+/// Whether the next token is this keyword or symbol.
+fn Parser.sees(p: Parser, word: str) -> bool { p.next().reads(p.sql, word) }
+
+/// Whether the token after the next one is this keyword or symbol.
+fn Parser.sees_second(p: Parser, word: str) -> bool { p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].reads(p.sql, word) }
+
+/// Steps over the next token if it is this keyword or symbol.
+fn Parser.take(mut p: Parser, word: str) -> bool {
+    let found = p.sees(word)
+    if found { p.at += 1 }
+    found
+}
+
+fn Parser.expect(mut p: Parser, word: str) fails { Refused } {
+    if !p.take(word) { fail p.expected(word) }
+}
+
+fn Parser.expected(p: Parser, what: str) -> Refused {
+    let token = p.next()
+    Refused { reason: "${place_of(p.sql, token.from)}: expected $what, but found ${token.shown(p.sql)}" }
+}
+
+/// The error for SQL that is correct, but that bqlite does not know.
+fn Parser.unsupported(p: Parser, what: str) -> Refused {
+    Refused { reason: "${place_of(p.sql, p.next().from)}: bqlite does not support $what" }
+}
+
+/// Whether the token can be a name. In a few places SQLite also takes a 'text' as a name.
+fn Parser.is_name(p: Parser, token: Token) -> bool {
+    if token.kind == .QuotedName || token.kind == .Text { return true }
+    if token.kind != .Word { return false }
+    for word in NEVER_NAMES { if token.reads(p.sql, word) { return false } }
+    true
+}
+
+fn Parser.name(mut p: Parser) -> Name fails { Refused } {
+    let token = p.next()
+    if !p.is_name(token) { fail p.expected("a name") }
+    p.at += 1
+    let written = p.sql[token.from..token.to]
+    if token.kind == .Word { return Name { text: written.clone(), quotes: .None, at: token.from } }
+    let mark = written[..1]
+    let inside = written[1..written.len() - 1].clone()
+    let text = if mark == "[" { inside } else { inside.replace("$mark$mark", mark) }
+    Name { text, quotes: if mark == "\"" { .Double } else { .Other }, at: token.from }
+}
+
+/// Whether the next token can be a name in a place where the words of a join cannot: an alias without AS, or a type.
+fn Parser.sees_plain_name(p: Parser) -> bool {
+    for word in ["CROSS", "FULL", "INDEXED", "INNER", "LEFT", "NATURAL", "OUTER", "RIGHT"] { if p.sees(word) { return false } }
+    p.is_name(p.next())
+}
+
+/// The name of a table or an index.
+fn Parser.table_name(mut p: Parser) -> Name fails { Refused } {
+    let name = p.name()?
+    if p.sees(".") { fail p.unsupported("a database name before a table name") }
+    name
+}
+
+/// `AS name`, or only `name`.
+fn Parser.alias(mut p: Parser) -> Option<Name> fails { Refused } {
+    if p.take("AS") || p.sees_plain_name() { .Some(p.name()?) } else { .None }
+}
+
+/// Reads the name after COLLATE.
+fn Parser.collation(mut p: Parser) -> Name fails { Refused } {
+    if !p.sees_plain_name() { fail p.expected("a name") }
+    p.name()?
+}
+
+/// `(name, name, ...)`, or nothing.
+fn Parser.names(mut p: Parser) -> Vec<Name> fails { Refused } {
+    let names: Vec<Name> = []
+    if !p.take("(") { return names }
+    names.push(p.name()?)
+    while p.take(",") { names.push(p.name()?) }
+    p.expect(")")?
+    names
+}
+
+// --- Depth ---
+
+/// Starts an expression or a query inside the present one. Give the result to `leave`.
+fn Parser.enter(mut p: Parser) -> u64 fails { Refused } {
+    p.open += 1
+    if p.open > MOST_OPEN { fail p.too_deep(MOST_OPEN) }
+    std.mem.replace(mut p.height, 0)
+}
+
+fn Parser.leave(mut p: Parser, height_outside: u64) fails { Refused } {
+    p.open -= 1
+    p.grow()?
+    p.height = std.num.max(p.height, height_outside)
+}
+
+/// Puts one more level above what was read so far.
+fn Parser.grow(mut p: Parser) fails { Refused } {
+    p.height += 1
+    // The query around the expression is one level more.
+    if p.height > HIGHEST + 1 { fail p.too_deep(HIGHEST) }
+}
+
+fn Parser.too_deep(p: Parser, limit: u64) -> Refused {
+    Refused { reason: "${place_of(p.sql, p.next().from)}: more than $limit parts are nested inside each other. Split the statement" }
+}
+
+// --- Expressions ---
+
+fn Parser.expression(mut p: Parser) -> Expr fails { Refused } { p.operand(0)? }
+
+/// Reads an expression up to the first operator that is weaker than `weakest`. That operator belongs to someone outside.
+fn Parser.operand(mut p: Parser, weakest: u64) -> Expr fails { Refused } {
+    let outside = p.enter()?
+    let left = p.start_of_operand()?
+    loop {
+        if p.infix() is .Some(infix) {
+            if infix.strength < weakest { break }
+            p.at += 1
+            p.grow()?
+            // The right side takes only stronger operators. An equal one comes after this one.
+            left = .Binary { op: infix.op, left: move left, right: p.operand(infix.strength + 1)? }
+        } else if weakest <= COLLATE && p.take("COLLATE") {
+            p.grow()?
+            left = .Collate { value: move left, collation: p.collation()? }
+        } else if weakest <= EQUALITY && p.sees_comparison() {
+            left = p.comparison(move left)?
+        } else if p.sees("->") {
+            fail p.unsupported("-> and ->>")
+        } else {
+            break
+        }
+    }
+    p.leave(outside)?
+    left
+}
+
+/// The operator between two operands, if one comes next.
+fn Parser.infix(p: Parser) -> Option<Infix> {
+    for infix in INFIX { if p.sees(infix.symbol) { return .Some(infix.clone()) } }
+    .None
+}
+
+/// Whether one of the operators that are more than one symbol comes next.
+fn Parser.sees_comparison(p: Parser) -> bool {
+    for word in ["IS", "ISNULL", "NOTNULL"] { if p.sees(word) { return true } }
+    let token = if p.sees("NOT") { p.tokens[p.at + 1] } else { p.next() }
+    for word in ["BETWEEN", "IN", "LIKE", "GLOB", "REGEXP", "MATCH"] { if token.reads(p.sql, word) { return true } }
+    p.sees("NOT") && token.reads(p.sql, "NULL")
+}
+
+/// Reads the rest of `value IS ...`, `value IN ...`, and so on.
+fn Parser.comparison(mut p: Parser, move value: Expr) -> Expr fails { Refused } {
+    p.grow()?
+    let negated = p.take("NOT")
+    let result: Expr = if p.take("ISNULL") || negated && p.take("NULL") {
+        .Binary { op: .Is, left: move value, right: .Literal(.Null) }
+    } else if p.take("NOTNULL") {
+        negated = true
+        .Binary { op: .Is, left: move value, right: .Literal(.Null) }
+    } else if p.take("IS") {
+        negated = p.take("NOT")
+        if p.take("DISTINCT") {
+            p.expect("FROM")?
+            negated = !negated
+        }
+        .Binary { op: .Is, left: move value, right: p.operand(EQUALITY + 1)? }
+    } else if p.take("BETWEEN") {
+        // This AND belongs to BETWEEN, so the low value ends before it.
+        let low = p.operand(NOT)?
+        p.expect("AND")?
+        .Between { value: move value, low, high: p.operand(EQUALITY + 1)? }
+    } else if p.take("IN") {
+        p.members(move value)?
+    } else if p.take("LIKE") {
+        let pattern = p.operand(EQUALITY + 1)?
+        .Like { value: move value, pattern, escape: if p.take("ESCAPE") { .Some(p.operand(EQUALITY + 1)?) } else { .None } }
+    } else if p.take("GLOB") {
+        .Glob { value: move value, pattern: p.operand(EQUALITY + 1)? }
+    } else {
+        fail p.unsupported("REGEXP and MATCH")
+    }
+    if !negated { return result }
+    p.grow()?
+    .Unary { op: .Not, operand: move result }
+}
+
+/// Reads what comes after `value IN`.
+fn Parser.members(mut p: Parser, move value: Expr) -> Expr fails { Refused } {
+    if !p.sees("(") {
+        let name = p.table_name()?
+        if p.sees("(") { fail p.unsupported("functions that give a table") }
+        let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None }, joins: [] }), where: .None, group_by: [], having: .None }
+        return .InSelect { value: move value, select: Select { first: .Query(all), rest: [], order_by: [], limit: .None } }
+    }
+    p.at += 1
+    if p.sees_select() {
+        let select = p.select()?
+        p.expect(")")?
+        return .InSelect { value: move value, select }
+    }
+    let list = if p.sees(")") { [] } else { p.expressions()? }
+    p.expect(")")?
+    // SQLite ignores the second parentheses in `IN ((SELECT ...))`.
+    if list.len() == 1 && list[0] is .Subquery(select) { return .InSelect { value: move value, select: select.clone() } }
+    .InList { value: move value, list }
+}
+
+fn Parser.expressions(mut p: Parser) -> Vec<Expr> fails { Refused } {
+    let list: Vec<Expr> = [p.expression()?]
+    while p.take(",") { list.push(p.expression()?) }
+    list
+}
+
+/// Reads an operand up to the first operator after it.
+fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
+    let token = p.next()
+    if p.take("NOT") { return .Unary { op: .Not, operand: p.operand(NOT)? } }
+    if p.take("-") { return p.negative()? }
+    if p.take("+") { return .Unary { op: .Plus, operand: p.operand(SIGN)? } }
+    if p.take("~") { return .Unary { op: .BitNot, operand: p.operand(SIGN)? } }
+    if p.take("(") {
+        if p.sees_select() {
+            let select = p.select()?
+            p.expect(")")?
+            return .Subquery(select)
+        }
+        let inside = p.expression()?
+        // Parentheses are not a part of the tree.
+        p.height -= 1
+        if p.sees(",") { fail p.unsupported("several values in parentheses as one value") }
+        p.expect(")")?
+        return inside
+    }
+    if p.take("NULL") { return .Literal(.Null) }
+    if p.take("CASE") { return p.case()? }
+    if p.take("CAST") {
+        p.expect("(")?
+        let value = p.expression()?
+        p.expect("AS")?
+        let type_name = p.type_name()?
+        p.expect(")")?
+        return .Cast { value, type_name }
+    }
+    if p.take("EXISTS") {
+        p.expect("(")?
+        if !p.sees_select() { fail p.expected("SELECT") }
+        let select = p.select()?
+        p.expect(")")?
+        return .Exists(select)
+    }
+    if p.sees("RAISE") { fail p.unsupported("RAISE") }
+    for clock in ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"] {
+        if p.sees(clock) { return .Function { name: p.name()?, distinct: false, arguments: [] } }
+    }
+    for mark in ["?", ":", "@", "$$", "#"] { if p.sees(mark) { fail p.unsupported("parameters such as ?") } }
+    if token.kind == .Number || token.kind == .Blob || token.kind == .Text && !p.sees_second(".") {
+        p.at += 1
+        return .Literal(token.value(p.sql)?)
+    }
+    if !p.is_name(token) { fail p.expected("a value") }
+    let name = p.name()?
+    if p.sees("(") { return p.function(move name)? }
+    if !p.take(".") { return .Column { table: .None, name } }
+    let column = p.name()?
+    if p.sees(".") { fail p.unsupported("a database name before a table name") }
+    .Column { table: .Some(name), name: column }
+}
+
+/// Reads what comes after a minus sign.
+fn Parser.negative(mut p: Parser) -> Expr fails { Refused } {
+    let operand = p.operand(SIGN)?
+    // 9223372036854775808 does not fit in 64 bits, but with its sign it is the smallest integer.
+    if operand is .Literal(.Real(r)) && r == 9223372036854775808.0 {
+        let token = p.tokens[p.at - 1]
+        let back = p.at - 1
+        while token.reads(p.sql, ")") {
+            back -= 1
+            token = p.tokens[back]
+        }
+        let digits = p.sql[token.from..token.to].clone()
+        let smallest: Option<i64> = try std.num.parse_i64("-${digits.replace("_", "")}")
+        if smallest is .Some(n) { return .Literal(.Integer(n)) }
+    }
+    .Unary { op: .Negate, operand }
+}
+
+fn Parser.case(mut p: Parser) -> Expr fails { Refused } {
+    let base: Option<Expr> = if p.sees("WHEN") { .None } else { .Some(p.expression()?) }
+    let branches: Vec<Branch> = []
+    while p.take("WHEN") {
+        let when = p.expression()?
+        p.expect("THEN")?
+        branches.push(Branch { when, then: p.expression()? })
+    }
+    if branches.is_empty() { fail p.expected("WHEN") }
+    let otherwise: Option<Expr> = if p.take("ELSE") { .Some(p.expression()?) } else { .None }
+    p.expect("END")?
+    .Case { base, branches, otherwise }
+}
+
+/// Reads a call from its opening parenthesis.
+fn Parser.function(mut p: Parser, move name: Name) -> Expr fails { Refused } {
+    p.expect("(")?
+    if p.take("*") {
+        p.expect(")")?
+        p.refuse_window()?
+        return .Function { name: move name, distinct: false, arguments: [] }
+    }
+    let distinct = p.take("DISTINCT")
+    let _ = !distinct && p.take("ALL")
+    let arguments = if p.sees(")") || p.sees("ORDER") { [] } else { p.expressions()? }
+    if p.sees("ORDER") { fail p.unsupported("ORDER BY inside a function") }
+    p.expect(")")?
+    p.refuse_window()?
+    .Function { name: move name, distinct, arguments }
+}
+
+fn Parser.refuse_window(p: Parser) fails { Refused } {
+    if p.sees("FILTER") && p.sees_second("(") { fail p.unsupported("FILTER") }
+    if p.sees("OVER") && (p.sees_second("(") || p.is_name(p.tokens[p.at + 1])) { fail p.unsupported("window functions") }
+}
+
+/// Reads a type, such as `INTEGER` or `DOUBLE PRECISION` or `VARCHAR(10)`, and returns it as written. It can be empty.
+fn Parser.type_name(mut p: Parser) -> str fails { Refused } {
+    let first = p.at
+    while p.sees_plain_name() && !(p.sees("GENERATED") && p.sees_second("ALWAYS") && p.tokens[p.at + 2].reads(p.sql, "AS")) { p.at += 1 }
+    if p.at > first && p.take("(") {
+        p.size()?
+        if p.take(",") { p.size()? }
+        p.expect(")")?
+    }
+    p.text_since(first)
+}
+
+fn Parser.size(mut p: Parser) fails { Refused } {
+    let _ = p.take("-") || p.take("+")
+    if p.next().kind != .Number { fail p.expected("a number") }
+    p.at += 1
+}
+
+/// The SQL text from this token up to the last one that was read.
+fn Parser.text_since(p: Parser, first: u64) -> str {
+    if p.at == first { "" } else { p.sql[p.tokens[first].from..p.tokens[p.at - 1].to].clone() }
+}
+
+// --- Queries ---
+
+fn Parser.sees_select(p: Parser) -> bool { p.sees("SELECT") || p.sees("VALUES") || p.sees("WITH") }
+
+fn Parser.select(mut p: Parser) -> Select fails { Refused } {
+    let outside = p.enter()?
+    let first = p.select_part()?
+    let ends_with_values = first is .Values(_)
+    let rest: Vec<Compound> = []
+    loop {
+        let op: CompoundOp = if p.take("UNION") {
+            if p.take("ALL") { .UnionAll } else { .Union }
+        } else if p.take("INTERSECT") {
+            .Intersect
+        } else if p.take("EXCEPT") {
+            .Except
+        } else {
+            break
+        }
+        let part = p.select_part()?
+        ends_with_values = part is .Values(_)
+        rest.push(Compound { op, part })
+    }
+    // SQLite reads ORDER BY and LIMIT as a part of the last SELECT, so VALUES cannot have them.
+    let order_by: Vec<OrderTerm> = []
+    if !ends_with_values && p.take("ORDER") {
+        p.expect("BY")?
+        order_by.push(p.order_term()?)
+        while p.take(",") { order_by.push(p.order_term()?) }
+    }
+    let limit: Option<Limit> = if !ends_with_values && p.take("LIMIT") { .Some(p.limit()?) } else { .None }
+    p.leave(outside)?
+    Select { first, rest, order_by, limit }
+}
+
+fn Parser.select_part(mut p: Parser) -> SelectPart fails { Refused } {
+    if p.sees("WITH") { fail p.unsupported("WITH") }
+    if p.take("VALUES") {
+        let rows: Vec<Vec<Expr>> = []
+        loop {
+            p.expect("(")?
+            let row = p.expressions()?
+            if !rows.is_empty() && row.len() != rows[0].len() { fail p.expected("as many values as in the first row") }
+            rows.push(row)
+            p.expect(")")?
+            if !p.take(",") { return .Values(rows) }
+        }
+    }
+    p.expect("SELECT")?
+    let distinct = p.take("DISTINCT")
+    let _ = !distinct && p.take("ALL")
+    let columns: Vec<ResultColumn> = [p.result_column()?]
+    while p.take(",") { columns.push(p.result_column()?) }
+    let from: Option<From> = if p.take("FROM") { .Some(p.from()?) } else { .None }
+    let where = p.where()?
+    let group_by: Vec<Expr> = []
+    if p.take("GROUP") {
+        p.expect("BY")?
+        group_by = p.expressions()?
+    }
+    let having: Option<Expr> = if p.take("HAVING") { .Some(p.expression()?) } else { .None }
+    .Query(Query { distinct, columns, from, where, group_by, having })
+}
+
+fn Parser.where(mut p: Parser) -> Option<Expr> fails { Refused } {
+    if p.take("WHERE") { .Some(p.expression()?) } else { .None }
+}
+
+fn Parser.result_column(mut p: Parser) -> ResultColumn fails { Refused } {
+    if p.take("*") { return .All }
+    if p.sees_second(".") && p.tokens[p.at + 2].reads(p.sql, "*") {
+        let table = p.name()?
+        p.at += 2
+        return .AllOf(table)
+    }
+    let value = p.expression()?
+    .One { value, alias: p.alias()? }
+}
+
+fn Parser.order_term(mut p: Parser) -> OrderTerm fails { Refused } {
+    let value = p.expression()?
+    let descending = p.descending()
+    let nulls_first = !descending
+    if p.take("NULLS") {
+        nulls_first = p.take("FIRST")
+        if !nulls_first { p.expect("LAST")? }
+    }
+    OrderTerm { value, descending, nulls_first }
+}
+
+fn Parser.descending(mut p: Parser) -> bool {
+    let descending = p.take("DESC")
+    let _ = !descending && p.take("ASC")
+    descending
+}
+
+fn Parser.limit(mut p: Parser) -> Limit fails { Refused } {
+    let count = p.expression()?
+    if p.take("OFFSET") { return Limit { count, offset: .Some(p.expression()?) } }
+    // `LIMIT 5, 10` means `LIMIT 10 OFFSET 5`.
+    if p.take(",") { return Limit { count: p.expression()?, offset: .Some(count) } }
+    Limit { count, offset: .None }
+}
+
+fn Parser.from(mut p: Parser) -> From fails { Refused } {
+    let first = p.source()?
+    let joins: Vec<Join> = []
+    while p.join()? is .Some(join) { joins.push(move join) }
+    From { first, joins }
+}
+
+/// Reads one join with the table on its right side, if one comes next.
+fn Parser.join(mut p: Parser) -> Option<Join> fails { Refused } {
+    let (natural, left, right, inner, cross, outer) = (false, false, false, false, false, false)
+    if !p.take(",") {
+        // SQLite takes these words in any order.
+        let first = p.at
+        loop {
+            if p.take("NATURAL") { natural = true }
+            else if p.take("LEFT") { left = true }
+            else if p.take("RIGHT") { right = true }
+            else if p.take("FULL") { left = true; right = true }
+            else if p.take("INNER") { inner = true }
+            else if p.take("CROSS") { cross = true }
+            else if p.take("OUTER") { outer = true }
+            else { break }
+        }
+        if p.at == first && !p.sees("JOIN") { return .None }
+        if (left || right || outer) && (inner || cross) || outer && !left && !right || p.at > first + 3 {
+            fail Refused { reason: "${place_of(p.sql, p.tokens[first].from)}: there is no ${p.text_since(first)} JOIN" }
+        }
+        p.expect("JOIN")?
+    }
+    let kind: JoinKind = if left && right { .Full } else if left { .Left } else if right { .Right } else if cross { .Cross } else { .Inner }
+    let source = p.source()?
+    let condition: JoinCondition = if natural {
+        .Natural
+    } else if p.take("ON") {
+        .On(p.expression()?)
+    } else if p.take("USING") {
+        if !p.sees("(") { fail p.expected("(") }
+        .Using(p.names()?)
+    } else {
+        .None
+    }
+    .Some(Join { kind, source, condition })
+}
+
+fn Parser.source(mut p: Parser) -> Source fails { Refused } {
+    if p.take("(") {
+        if p.sees_select() {
+            let select = p.select()?
+            p.expect(")")?
+            return .Select { select, alias: p.alias()? }
+        }
+        let outside = p.enter()?
+        let from = p.from()?
+        p.leave(outside)?
+        p.expect(")")?
+        if p.sees("AS") || p.sees_plain_name() { fail p.unsupported("a name for a join in parentheses") }
+        return .Joined(from)
+    }
+    let name = p.table_name()?
+    if p.sees("(") { fail p.unsupported("functions that give a table") }
+    let alias = p.alias()?
+    p.skip_not_indexed()?
+    .Table { name, alias }
+}
+
+/// `NOT INDEXED` after a table asks SQLite to use no index. The rows are the same, so it is not in the tree.
+fn Parser.skip_not_indexed(mut p: Parser) fails { Refused } {
+    if p.sees("INDEXED") { fail p.unsupported("INDEXED BY") }
+    if p.take("NOT") { p.expect("INDEXED")? }
+}
+
+// --- Statements ---
+
+fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
+    if p.sees_select() { return .Select(p.select()?) }
+    if p.take("INSERT") {
+        let on_conflict = p.or_action()?
+        return .Insert(p.insert(on_conflict)?)
+    }
+    if p.take("REPLACE") { return .Insert(p.insert(.Some(.Replace))?) }
+    if p.take("UPDATE") { return .Update(p.update()?) }
+    if p.take("DELETE") { return .Delete(p.delete()?) }
+    if p.take("CREATE") { return p.create()? }
+    if p.take("DROP") { return p.drop()? }
+    if p.take("BEGIN") {
+        let mode: BeginMode = if p.take("IMMEDIATE") {
+            .Immediate
+        } else if p.take("EXCLUSIVE") {
+            .Exclusive
+        } else {
+            let _ = p.take("DEFERRED")
+            .Deferred
+        }
+        p.skip_transaction()
+        return .Begin(mode)
+    }
+    if p.take("COMMIT") || p.take("END") {
+        p.skip_transaction()
+        return .Commit
+    }
+    if p.take("ROLLBACK") {
+        p.skip_transaction()
+        if p.sees("TO") { fail p.unsupported("SAVEPOINT") }
+        return .Rollback
+    }
+    if p.take("EXPLAIN") {
+        if p.take("QUERY") { p.expect("PLAN")? }
+        if p.sees("EXPLAIN") { fail p.expected("the statement to explain") }
+        return .Explain(p.statement()?)
+    }
+    for word in ["ALTER", "ANALYZE", "ATTACH", "DETACH", "PRAGMA", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
+        if p.sees(word) { fail p.unsupported(word) }
+    }
+    fail p.expected("a statement such as SELECT")
+}
+
+/// Steps over the word TRANSACTION and a name after it. They mean nothing, not even in `BEGIN TRANSACTION IMMEDIATE`.
+fn Parser.skip_transaction(mut p: Parser) {
+    if p.take("TRANSACTION") && p.is_name(p.next()) { p.at += 1 }
+}
+
+/// `OR REPLACE` and the like, after INSERT or UPDATE.
+fn Parser.or_action(mut p: Parser) -> Option<OnConflict> fails { Refused } {
+    if p.take("OR") { .Some(p.action()?) } else { .None }
+}
+
+/// `ON CONFLICT REPLACE` and the like, after a constraint.
+fn Parser.on_conflict(mut p: Parser) -> Option<OnConflict> fails { Refused } {
+    if !p.take("ON") { return .None }
+    p.expect("CONFLICT")?
+    .Some(p.action()?)
+}
+
+fn Parser.action(mut p: Parser) -> OnConflict fails { Refused } {
+    if p.take("ROLLBACK") { return .Rollback }
+    if p.take("ABORT") { return .Abort }
+    if p.take("FAIL") { return .Fail }
+    if p.take("IGNORE") { return .Ignore }
+    if p.take("REPLACE") { return .Replace }
+    fail p.expected("ROLLBACK, ABORT, FAIL, IGNORE, or REPLACE")
+}
+
+/// Reads an insert from INTO.
+fn Parser.insert(mut p: Parser, on_conflict: Option<OnConflict>) -> Insert fails { Refused } {
+    p.expect("INTO")?
+    let table = p.table_name()?
+    if p.sees("AS") { fail p.unsupported("another name for the table of an INSERT") }
+    let columns = p.names()?
+    let rows: Option<Select> = if p.take("DEFAULT") {
+        p.expect("VALUES")?
+        .None
+    } else if p.sees_select() {
+        .Some(p.select()?)
+    } else {
+        fail p.expected("VALUES or SELECT")
+    }
+    if p.sees("ON") { fail p.unsupported("ON CONFLICT after an INSERT") }
+    p.refuse_returning()?
+    Insert { on_conflict, table, columns, rows }
+}
+
+fn Parser.update(mut p: Parser) -> Update fails { Refused } {
+    let on_conflict = p.or_action()?
+    let (table, alias) = p.changed_table()?
+    p.expect("SET")?
+    let set: Vec<Assignment> = [p.assignment()?]
+    while p.take(",") { set.push(p.assignment()?) }
+    if p.sees("FROM") { fail p.unsupported("FROM in an UPDATE") }
+    let where = p.where()?
+    p.refuse_returning()?
+    Update { on_conflict, table, alias, set, where }
+}
+
+fn Parser.assignment(mut p: Parser) -> Assignment fails { Refused } {
+    if p.sees("(") { fail p.unsupported("several columns in one assignment") }
+    let column = p.name()?
+    if !p.take("=") && !p.take("==") { fail p.expected("=") }
+    Assignment { column, value: p.expression()? }
+}
+
+fn Parser.delete(mut p: Parser) -> Delete fails { Refused } {
+    p.expect("FROM")?
+    let (table, alias) = p.changed_table()?
+    let where = p.where()?
+    p.refuse_returning()?
+    Delete { table, alias, where }
+}
+
+/// The table that an UPDATE or a DELETE changes. Here another name needs AS.
+fn Parser.changed_table(mut p: Parser) -> (Name, Option<Name>) fails { Refused } {
+    let table = p.table_name()?
+    let alias: Option<Name> = if p.take("AS") { .Some(p.name()?) } else { .None }
+    p.skip_not_indexed()?
+    (table, alias)
+}
+
+fn Parser.refuse_returning(p: Parser) fails { Refused } {
+    if p.sees("RETURNING") { fail p.unsupported("RETURNING") }
+    if p.sees("ORDER") || p.sees("LIMIT") { fail p.unsupported("ORDER BY and LIMIT in a change") }
+}
+
+fn Parser.drop(mut p: Parser) -> Statement fails { Refused } {
+    let table = p.take("TABLE")
+    if !table && !p.take("INDEX") {
+        if p.sees("VIEW") || p.sees("TRIGGER") { fail p.unsupported("views and triggers") }
+        fail p.expected("TABLE or INDEX")
+    }
+    let if_exists = p.take("IF")
+    if if_exists { p.expect("EXISTS")? }
+    let name = p.table_name()?
+    if table { .DropTable { name, if_exists } } else { .DropIndex { name, if_exists } }
+}
+
+fn Parser.create(mut p: Parser) -> Statement fails { Refused } {
+    if p.sees("TEMP") || p.sees("TEMPORARY") { fail p.unsupported("temporary tables and views") }
+    if p.sees("VIEW") || p.sees("TRIGGER") { fail p.unsupported("views and triggers") }
+    if p.sees("VIRTUAL") { fail p.unsupported("virtual tables") }
+    if p.take("TABLE") { return .CreateTable(p.create_table()?) }
+    let unique = p.take("UNIQUE")
+    if p.take("INDEX") { return .CreateIndex(p.create_index(unique)?) }
+    fail p.expected(if unique { "INDEX" } else { "TABLE or INDEX" })
+}
+
+fn Parser.if_not_exists(mut p: Parser) -> bool fails { Refused } {
+    if !p.take("IF") { return false }
+    p.expect("NOT")?
+    p.expect("EXISTS")?
+    true
+}
+
+fn Parser.create_table(mut p: Parser) -> CreateTable fails { Refused } {
+    let if_not_exists = p.if_not_exists()?
+    let first = p.at
+    let name = p.table_name()?
+    if p.sees("AS") { fail p.unsupported("CREATE TABLE AS") }
+    p.expect("(")?
+    let columns: Vec<ColumnDef> = [p.column_def()?]
+    let constraints: Vec<TableConstraint> = []
+    while p.take(",") {
+        if p.sees_table_constraint() {
+            p.table_constraints(mut constraints)?
+            break
+        }
+        columns.push(p.column_def()?)
+    }
+    p.expect(")")?
+    let sql = "CREATE TABLE ${p.text_since(first)}"
+
+    let (without_rowid, strict) = (false, false)
+    while p.take(",") || p.sees_plain_name() && !without_rowid && !strict {
+        if p.take("STRICT") {
+            strict = true
+        } else {
+            p.expect("WITHOUT")?
+            p.expect("ROWID")?
+            without_rowid = true
+        }
+        sql = "CREATE TABLE ${p.text_up_to_next(first)}"
+    }
+    CreateTable { name, if_not_exists, columns, constraints, without_rowid, strict, sql }
+}
+
+/// The SQL text from this token up to the one that comes next. SQLite stores the spaces and comments in between.
+fn Parser.text_up_to_next(p: Parser, first: u64) -> view str { p.sql[p.tokens[first].from..p.next().from] }
+
+fn Parser.column_def(mut p: Parser) -> ColumnDef fails { Refused } {
+    let name = p.name()?
+    let type_name = p.type_name()?
+    let constraints: Vec<ColumnConstraint> = []
+    let label: Option<str> = .None
+    loop {
+        if p.take("CONSTRAINT") {
+            label = .Some(p.name()?.text.clone())
+        } else if p.take("PRIMARY") {
+            p.expect("KEY")?
+            let descending = p.descending()
+            let on_conflict = p.on_conflict()?
+            constraints.push(.PrimaryKey { descending, autoincrement: p.take("AUTOINCREMENT"), on_conflict })
+        } else if p.sees("DEFERRABLE") || p.sees("NOT") && p.sees_second("DEFERRABLE") {
+            fail p.unsupported("DEFERRABLE that does not come right after REFERENCES")
+        } else if p.take("NOT") {
+            p.expect("NULL")?
+            constraints.push(.NotNull(p.on_conflict()?))
+        } else if p.take("NULL") {
+            // It has no effect.
+            let _ = p.on_conflict()?
+        } else if p.take("UNIQUE") {
+            constraints.push(.Unique(p.on_conflict()?))
+        } else if p.take("CHECK") {
+            constraints.push(.Check(p.check(label)?))
+        } else if p.take("DEFAULT") {
+            constraints.push(.Default(p.default_value()?))
+        } else if p.take("COLLATE") {
+            constraints.push(.Collate(p.collation()?))
+        } else if p.take("REFERENCES") {
+            constraints.push(.References(p.references()?))
+        } else if p.sees("GENERATED") || p.sees("AS") {
+            if p.take("GENERATED") { p.expect("ALWAYS")? }
+            p.expect("AS")?
+            p.expect("(")?
+            let value = p.expression()?
+            p.expect(")")?
+            let stored = p.take("STORED")
+            let _ = !stored && p.take("VIRTUAL")
+            constraints.push(.Generated { value, stored })
+        } else {
+            return ColumnDef { name, type_name, constraints }
+        }
+    }
+}
+
+/// Reads the condition of a CHECK, from its opening parenthesis.
+fn Parser.check(mut p: Parser, label: Option<str>) -> Check fails { Refused } {
+    p.expect("(")?
+    let first = p.at
+    let condition = p.expression()?
+    let name = if label is .Some(name) { name.clone() } else { p.text_since(first) }
+    p.expect(")")?
+    Check { name, condition }
+}
+
+/// Reads what comes after DEFAULT: an expression in parentheses, one value, or a word, which is then a text.
+fn Parser.default_value(mut p: Parser) -> Expr fails { Refused } {
+    if p.take("(") {
+        let value = p.expression()?
+        p.expect(")")?
+        return value
+    }
+    let signed = p.sees("-") || p.sees("+")
+    let token = if signed { p.tokens[p.at + 1] } else { p.next() }
+    let is_value = token.kind == .Number || token.kind == .Text || token.kind == .Blob
+    for word in ["NULL", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"] { is_value = is_value || token.reads(p.sql, word) }
+    if is_value { return p.start_of_operand()? }
+    if signed || !p.sees_plain_name() { fail p.expected("a value") }
+
+    let word = p.name()?
+    let truth = if word.quotes == .None { std.text.ascii_lower_str(word.text) } else { "" }
+    if truth == "true" { return .Literal(.Integer(1)) }
+    if truth == "false" { return .Literal(.Integer(0)) }
+    .Literal(.Text(word.text.clone()))
+}
+
+/// Reads the other side of a foreign key, after REFERENCES.
+fn Parser.references(mut p: Parser) -> References fails { Refused } {
+    let table = p.name()?
+    let columns = p.names()?
+    let (on_delete, on_update): (ForeignAction, ForeignAction) = (.NoAction, .NoAction)
+    loop {
+        if p.take("MATCH") {
+            // SQLite reads MATCH and ignores it.
+            let _ = p.name()?
+        } else if p.take("ON") {
+            if p.take("DELETE") {
+                on_delete = p.foreign_action()?
+            } else if p.take("INSERT") {
+                // This too is read and ignored.
+                let _ = p.foreign_action()?
+            } else {
+                p.expect("UPDATE")?
+                on_update = p.foreign_action()?
+            }
+        } else {
+            break
+        }
+    }
+    let never = p.sees("NOT") && p.sees_second("DEFERRABLE")
+    if never { p.at += 1 }
+    let deferred = false
+    if p.take("DEFERRABLE") && p.take("INITIALLY") {
+        deferred = p.take("DEFERRED") && !never
+        if !deferred && !never { p.expect("IMMEDIATE")? }
+    }
+    References { table, columns, on_delete, on_update, deferred }
+}
+
+fn Parser.foreign_action(mut p: Parser) -> ForeignAction fails { Refused } {
+    if p.take("CASCADE") { return .Cascade }
+    if p.take("RESTRICT") { return .Restrict }
+    if p.take("NO") {
+        p.expect("ACTION")?
+        return .NoAction
+    }
+    p.expect("SET")?
+    if p.take("NULL") { return .SetNull }
+    p.expect("DEFAULT")?
+    .SetDefault
+}
+
+fn Parser.sees_table_constraint(p: Parser) -> bool {
+    for word in ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"] { if p.sees(word) { return true } }
+    false
+}
+
+/// Reads the constraints at the end of a table. The commas between them may be missing, as in SQLite.
+fn Parser.table_constraints(mut p: Parser, mut constraints: Vec<TableConstraint>) fails { Refused } {
+    let label: Option<str> = .None
+    loop {
+        if p.take("CONSTRAINT") {
+            label = .Some(p.name()?.text.clone())
+        } else if p.take("PRIMARY") {
+            p.expect("KEY")?
+            p.expect("(")?
+            let columns = p.indexed_columns()?
+            let autoincrement = p.take("AUTOINCREMENT")
+            p.expect(")")?
+            constraints.push(.PrimaryKey { columns, autoincrement, on_conflict: p.on_conflict()? })
+        } else if p.take("UNIQUE") {
+            p.expect("(")?
+            let columns = p.indexed_columns()?
+            p.expect(")")?
+            constraints.push(.Unique { columns, on_conflict: p.on_conflict()? })
+        } else if p.take("CHECK") {
+            constraints.push(.Check(p.check(label)?))
+            let _ = p.on_conflict()?
+        } else if p.take("FOREIGN") {
+            p.expect("KEY")?
+            if !p.sees("(") { fail p.expected("(") }
+            let columns = p.names()?
+            p.expect("REFERENCES")?
+            constraints.push(.ForeignKey { columns, references: p.references()? })
+        } else {
+            fail p.expected("a constraint")
+        }
+        if p.take(",") { label = .None } else if !p.sees_table_constraint() { return }
+    }
+}
+
+fn Parser.indexed_columns(mut p: Parser) -> Vec<IndexedColumn> fails { Refused } {
+    let columns: Vec<IndexedColumn> = []
+    loop {
+        // SQLite takes an expression here, and 'a' stands for the column a.
+        let value: Expr = if p.next().kind == .Text { .Column { table: .None, name: p.name()? } } else { p.expression()? }
+        let (column, collation): (Name, Option<Name>) = match value {
+            .Column { table: .None, name } => (name.clone(), .None),
+            .Collate { value: .Column { table: .None, name }, collation } => (name.clone(), .Some(collation.clone())),
+            _ => fail p.unsupported("an index on an expression"),
+        }
+        columns.push(IndexedColumn { column, collation, descending: p.descending() })
+        if !p.take(",") { return columns }
+    }
+}
+
+fn Parser.create_index(mut p: Parser, unique: bool) -> CreateIndex fails { Refused } {
+    let if_not_exists = p.if_not_exists()?
+    let first = p.at
+    let name = p.table_name()?
+    p.expect("ON")?
+    let table = p.name()?
+    p.expect("(")?
+    let columns = p.indexed_columns()?
+    p.expect(")")?
+    let where = p.where()?
+    let sql = "CREATE ${if unique { "UNIQUE " } else { "" }}INDEX ${p.text_up_to_next(first)}"
+    CreateIndex { name, table, unique, if_not_exists, columns, where, sql }
+}

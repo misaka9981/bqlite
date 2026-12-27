@@ -1,0 +1,219 @@
+namespace bqlite
+
+/// The smallest piece of SQL that has a meaning. `age >= 30` has three.
+@derive(Copy)
+pub struct Token {
+    pub kind: TokenKind,
+    /// The first byte of the token in the text, and the byte after the last one.
+    pub from: u64,
+    pub to: u64,
+}
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    /// A keyword or a name. Only the parser can tell which: `replace` is both.
+    Word,
+    /// A name in "double quotes", [brackets], or `backticks`. Never a keyword.
+    QuotedName,
+    /// 'text'
+    Text,
+    /// X'00FF'
+    Blob,
+    /// 30, 1.5, 0xFF, or 1_000
+    Number,
+    /// An operator, or a mark such as `(`.
+    Symbol,
+    /// The text ends here. The token is empty.
+    End,
+    /// Something that no SQL can contain, such as `12ab`.
+    Wrong,
+    /// A quote without its closing mark. More text could still close it.
+    Unclosed,
+}
+
+/// Whether the token is this keyword or symbol. Upper and lower case mean the same.
+pub fn Token.reads(token: Token, sql: str, word: str) -> bool {
+    (token.kind == .Word || token.kind == .Symbol) && std.text.eq_ignore_ascii_case(sql[token.from..token.to], word)
+}
+
+/// Finds the first token at `start` or after it. Spaces and comments only separate tokens.
+pub fn next_token(sql: str, start: u64) -> Token {
+    let from = skip_spaces(sql, start)
+    if from == sql.len() { return Token { kind: .End, from, to: from } }
+    let first = sql.byte(from)
+    if first == '\'' { return quoted_token(sql, from, .Text) }
+    if first == '"' || first == '`' || first == '[' { return quoted_token(sql, from, .QuotedName) }
+    if (first == 'x' || first == 'X') && byte_at(sql, from + 1) == '\'' { return blob_token(sql, from) }
+    if std.text.is_ascii_digit(first) || first == '.' && std.text.is_ascii_digit(byte_at(sql, from + 1)) { return number_token(sql, from) }
+    if is_name_byte(first) && first != '$' { return Token { kind: .Word, from, to: skip_name(sql, from) } }
+
+    for symbol in ["||", "<<", ">>", "<=", ">=", "<>", "!=", "==", "->"] {
+        if sql[from..].starts_with(symbol) { return Token { kind: .Symbol, from, to: from + 2 } }
+    }
+    let known = "+-*/%&|~<>=(),;.?:@$#".contains(sql[from..from + 1])
+    Token { kind: if known { .Symbol } else { .Wrong }, from, to: from + 1 }
+}
+
+/// Returns the position after the `;` that ends the statement at `from`. `None` if the text ends before.
+/// A shell reads more lines until it gets a position.
+pub fn statement_end(sql: str, from: u64) -> Option<u64> {
+    let in_trigger = starts_trigger(sql, from)
+    let token = next_token(sql, from)
+    loop {
+        if token.kind == .End || token.kind == .Unclosed { return .None }
+        if token.reads(sql, ";") {
+            if !in_trigger { return .Some(token.to) }
+            // The body of a trigger holds whole statements, so only `; END;` ends it.
+            let last = next_token(sql, token.to)
+            let end = next_token(sql, last.to)
+            if last.reads(sql, "END") && end.reads(sql, ";") { return .Some(end.to) }
+        }
+        token = next_token(sql, token.to)
+    }
+}
+
+/// Says where a byte is, for a person: `line 2, column 5`.
+pub fn place_of(sql: str, at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 1
+    for c in sql[..at].chars() {
+        column += 1
+        if c == 10 {
+            line += 1
+            column = 1
+        }
+    }
+    "line $line, column $column"
+}
+
+/// The value of a number, a text, or a blob.
+fn Token.value(token: Token, sql: str) -> Value fails { Refused } {
+    let text = sql[token.from..token.to].clone()
+    if token.kind == .Text {
+        let inside = text[1..text.len() - 1].clone()
+        return .Text(inside.replace("''", "'"))
+    }
+    if token.kind == .Blob {
+        return .Blob(try { std.enc.hex_decode_vec(text[2..text.len() - 1])? } catch {
+            std.Malformed { .. } => fail token.wrong(sql),
+        })
+    }
+
+    let digits = text.replace("_", "")
+    if digits.starts_with("0x") || digits.starts_with("0X") {
+        // Hex digits are the 64 bits themselves, so 0xFFFFFFFFFFFFFFFF is -1.
+        return .Integer(try { std.num.parse_u64_radix(digits[2..], 16)?.to_i64() } catch {
+            std.Overflow { .. } => fail Refused { reason: "${place_of(sql, token.from)}: $text does not fit in 64 bits" },
+            std.Malformed { .. } => fail token.wrong(sql),
+        })
+    }
+    // An integer that does not fit in 64 bits becomes a real number, as in SQLite.
+    try { .Integer(std.num.parse_i64(digits)?) } catch {
+        std.Overflow { .. } | std.Malformed { .. } => .Real(try { std.num.parse_f64(digits)? } catch {
+            std.Malformed { .. } => fail token.wrong(sql),
+        }),
+    }
+}
+
+/// The error for a token that no SQL can contain.
+fn Token.wrong(token: Token, sql: str) -> Refused {
+    let problem = if token.kind == .Unclosed { "is not closed. Add its closing mark" } else { "has no meaning in SQL" }
+    Refused { reason: "${place_of(sql, token.from)}: ${token.shown(sql)} $problem" }
+}
+
+/// The token as an error message shows it. A long text is cut.
+fn Token.shown(token: Token, sql: str) -> str {
+    if token.kind == .End { return "the end of the text" }
+    let text = sql[token.from..token.to]
+    if text.len() > 40 { "${text[..text.floor_char_boundary(40)]}..." } else { "$text" }
+}
+
+fn skip_spaces(sql: str, start: u64) -> u64 {
+    let at = start
+    loop {
+        let rest = sql[at..]
+        if rest.starts_with("--") {
+            at = try { sql.find_from("\n", at)? + 1 } catch { NotFound { .. } => return sql.len() }
+        } else if rest.starts_with("/*") && rest.len() > 2 {
+            // Like SQLite, a comment without its end goes to the end of the text.
+            at = try { sql.find_from("*/", at + 2)? + 2 } catch { NotFound { .. } => return sql.len() }
+        } else if !rest.is_empty() && std.text.is_ascii_space(rest.byte(0)) {
+            at += 1
+        } else {
+            return at
+        }
+    }
+}
+
+/// Reads up to the mark that closes the one at `from`. A doubled mark inside stands for one mark.
+fn quoted_token(sql: str, from: u64, kind: TokenKind) -> Token {
+    let bracket = sql.byte(from) == '['
+    let mark = if bracket { ']' } else { sql.byte(from) }
+    let at = from + 1
+    while at < sql.len() {
+        if sql.byte(at) == mark {
+            if bracket || byte_at(sql, at + 1) != mark { return Token { kind, from, to: at + 1 } }
+            at += 1
+        }
+        at += 1
+    }
+    Token { kind: .Unclosed, from, to: sql.len() }
+}
+
+fn blob_token(sql: str, from: u64) -> Token {
+    let at = from + 2
+    while std.text.is_ascii_hexdigit(byte_at(sql, at)) { at += 1 }
+    if byte_at(sql, at) == '\'' && (at - from) % 2 == 0 { return Token { kind: .Blob, from, to: at + 1 } }
+    let end = try { sql.find_from("'", at)? } catch { NotFound { .. } => return Token { kind: .Unclosed, from, to: sql.len() } }
+    Token { kind: .Wrong, from, to: end + 1 }
+}
+
+fn number_token(sql: str, from: u64) -> Token {
+    let hex = sql.byte(from) == '0' && (byte_at(sql, from + 1) == 'x' || byte_at(sql, from + 1) == 'X')
+    let at = from
+    if hex {
+        at = skip_digits(sql, from + 2, true)
+    } else {
+        at = skip_digits(sql, at, false)
+        if byte_at(sql, at) == '.' { at = skip_digits(sql, at + 1, false) }
+        if byte_at(sql, at) == 'e' || byte_at(sql, at) == 'E' {
+            let sign: u64 = if byte_at(sql, at + 1) == '+' || byte_at(sql, at + 1) == '-' { 1 } else { 0 }
+            if std.text.is_ascii_digit(byte_at(sql, at + 1 + sign)) { at = skip_digits(sql, at + 1 + sign, false) }
+        }
+    }
+    let to = skip_name(sql, at)
+    let whole = to == at && !(hex && at == from + 2)
+    Token { kind: if whole { .Number } else { .Wrong }, from, to }
+}
+
+/// Skips digits. A `_` may stand between two of them.
+fn skip_digits(sql: str, start: u64, hex: bool) -> u64 {
+    let at = start
+    loop {
+        let next = if at > start && byte_at(sql, at) == '_' { at + 1 } else { at }
+        let digit = byte_at(sql, next)
+        if !(if hex { std.text.is_ascii_hexdigit(digit) } else { std.text.is_ascii_digit(digit) }) { return at }
+        at = next + 1
+    }
+}
+
+fn skip_name(sql: str, start: u64) -> u64 {
+    let at = start
+    while at < sql.len() && is_name_byte(sql.byte(at)) { at += 1 }
+    at
+}
+
+/// Every byte of a character outside ASCII is 128 or more, so names can use all languages.
+fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128 }
+
+/// The byte at a position, or 0 after the end.
+fn byte_at(sql: str, at: u64) -> u8 { if at < sql.len() { sql.byte(at) } else { 0 } }
+
+fn starts_trigger(sql: str, from: u64) -> bool {
+    let token = next_token(sql, from)
+    for word in ["EXPLAIN", "QUERY", "PLAN"] { if token.reads(sql, word) { token = next_token(sql, token.to) } }
+    if !token.reads(sql, "CREATE") { return false }
+    token = next_token(sql, token.to)
+    if token.reads(sql, "TEMP") || token.reads(sql, "TEMPORARY") { token = next_token(sql, token.to) }
+    token.reads(sql, "TRIGGER")
+}
