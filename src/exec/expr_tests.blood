@@ -1,59 +1,61 @@
 namespace bqlite
 
 /// The value of an expression that uses no column, as quote() shows it, or the reason why it has none.
-priv fn value_of(sql: str) -> str {
-    try {
-        let .Some(.Select(select)) = parse("SELECT quote($sql)")? else { return "not a query" }
-        let .Query(query) = select.first else { return "not an expression" }
-        let .One { value, .. } = query.columns[0] else { return "not an expression" }
-        std.bytes.to_str(bytes_of(Scope.none().bind(value)?.formula.value([])?).into_vec()) ?? "not a text"
-    } catch {
+priv fn value_of(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.text.join(run(mut db, "SELECT quote($sql)")?, " ") } catch {
         Refused { reason } => "error: $reason",
+        _ => ?
     }
 }
 
-priv fn check_values(cases: Vec<(str, str)>) {
+priv fn check_values(cases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let db = new_database()?
+    defer db.close()
     for (sql, wanted) in cases {
-        let found = value_of(sql)
+        let found = value_of(mut db, sql)?
         if found != wanted { dbg("$sql is $found, not $wanted") }
         assert found == wanted
     }
 }
 
 test "NULL means unknown" {
-    check_values([
+    provide { std.sys.MemFs } { check_values([
         ("NULL = NULL", "NULL"), ("NULL <> 1", "NULL"), ("NULL IS NULL", "1"), ("1 IS NOT NULL", "1"), ("NULL + 1", "NULL"), ("NOT NULL", "NULL"), ("NULL || 'a'", "NULL"),
         // The other side decides these.
         ("NULL AND 0", "0"), ("NULL AND 1", "NULL"), ("NULL OR 1", "1"), ("NULL OR 0", "NULL"),
         ("1 IN (2, NULL)", "NULL"), ("1 IN (1, NULL)", "1"), ("1 NOT IN (2, NULL)", "NULL"), ("NULL IN ()", "0"), ("5 BETWEEN 9 AND NULL", "0"), ("5 BETWEEN 1 AND NULL", "NULL"),
         ("CASE NULL WHEN NULL THEN 1 ELSE 2 END", "2"), ("CASE WHEN 0 THEN 1 END", "NULL"), ("coalesce(NULL, NULL, 3)", "3"), ("NULL LIKE 'a'", "NULL"),
-    ])
+    ])? }
 }
 
 test "numbers and texts mix as in SQLite" {
-    check_values([
+    provide { std.sys.MemFs } { check_values([
         ("1 = '1'", "0"), ("1 < 'a'", "1"), ("'a' < x'00'", "1"), ("CAST('1' AS INTEGER) = '1'", "1"), ("CAST(1 AS TEXT) = 1", "1"), ("1 = 1.0", "1"),
         ("'12abc' + 1", "13"), ("'1.5' * 2", "3.0"), ("7 / 2", "3"), ("-7 / 2", "-3"), ("-7 % 3", "-1"), ("7 / 2.0", "3.5"), ("1 / 0", "NULL"), ("1 % 0", "NULL"),
         ("9223372036854775807 + 1", "9.2233720368547758e+18"), ("-9223372036854775808 / -1", "9.2233720368547758e+18"), ("1 << 64", "0"), ("-1 >> 70", "-1"), ("1 << -1", "0"), ("~5", "-6"),
         ("1 || 2.0", "'12.0'"), ("NOT 'abc'", "1"), ("'1x' AND 1", "1"), ("-'5'", "-5"), ("CAST('12.9' AS INTEGER)", "12"), ("CAST(1e99 AS INTEGER)", "9223372036854775807"),
         ("'a' = 'A' COLLATE NOCASE", "1"), ("'a ' = 'a' COLLATE RTRIM", "1"), ("2 IS TRUE", "1"), ("NULL IS NOT FALSE", "1"),
-    ])
+    ])? }
 }
 
 test "functions give what SQLite gives" {
-    check_values([
+    provide { std.sys.MemFs } { check_values([
         ("length('北京')", "2"), ("octet_length('北京')", "6"), ("length(12.0)", "4"), ("substr('hello', -3, 2)", "'ll'"), ("substr('hello', 0, 3)", "'he'"), ("substr('hello', 4, -2)", "'el'"),
         ("upper('aé')", "'Aé'"), ("trim('  a ')", "'a'"), ("rtrim('abcc', 'cb')", "'a'"), ("replace('aXbX', 'X', '--')", "'a--b--'"), ("instr('hello', 'l')", "3"),
         ("min(3, 1.5, 2)", "1.5"), ("max(1, 'a', 2)", "'a'"), ("max(1, NULL)", "NULL"), ("abs(-5)", "5"), ("abs('-5.5')", "5.5"), ("sign(-2)", "-1"), ("round(2.5)", "3.0"),
         ("typeof(1.0)", "'real'"), ("hex('ab')", "'6162'"), ("unhex('6162')", "X'6162'"), ("quote('it''s')", "'''it''''s'''"), ("char(65, 21271)", "'A北'"), ("nullif(1, 1)", "NULL"),
         ("'Hello' LIKE 'h%O'", "1"), ("'a_b' LIKE 'a!_b' ESCAPE '!'", "1"), ("'Hello' GLOB 'H*[l-p]'", "1"), ("'É' LIKE 'é'", "0"),
         ("abs(-9223372036854775808)", "error: integer overflow: the absolute value of -9223372036854775808 does not fit in 64 bits"), ("'a' LIKE 'a' ESCAPE 'xx'", "error: the text after ESCAPE must be one character"),
-    ])
+    ])? }
 }
 
 test "what bqlite does not know has a name" {
-    for (sql, part) in [("count(*)", "count"), ("(SELECT 1)", "a query inside an expression"), ("nothing(1)", "nothing"), ("a + 1", "a"), ("'a' COLLATE other", "other"), ("abs(1, 2)", "abs")] {
-        let answer = value_of(sql)
-        assert answer.starts_with("error: ") && answer.contains(part)
+    for (sql, part) in [("sum(count(*))", "count"), ("(SELECT 1, 2)", "2"), ("nothing(1)", "nothing"), ("a + 1", "a"), ("'a' COLLATE other", "other"), ("abs(1, 2)", "abs")] {
+        provide { std.sys.MemFs } {
+            let db = new_database()?
+            defer db.close()
+            let answer = value_of(mut db, sql)?
+            assert answer.starts_with("error: ") && answer.contains(part)
+        }
     }
 }

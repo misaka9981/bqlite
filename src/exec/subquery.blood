@@ -1,0 +1,87 @@
+namespace bqlite
+
+// Queries inside an expression. The outer row is an input of the inner query, like the values of its own tables.
+// If the inner query uses a value of the outer row, it is correlated: it runs again for each outer row.
+// If not, the first answer is right for all rows, so it runs once.
+
+pub struct Subquery {
+    /// `None` only while it runs.
+    plan: Option<Operator>,
+    question: Question,
+    correlated: bool,
+    /// The position of the first value of its own rows. All values before it come from outer rows.
+    first: u64,
+    /// The SQL text, for EXPLAIN.
+    text: str,
+    answer: Option<Answer>,
+}
+
+/// What the outer query wants to know.
+@derive(Copy)
+pub enum Question {
+    /// The value in the first row, or NULL if there is no row.
+    Value,
+    /// Whether there is a row.
+    Exists,
+    /// Whether a given value is in one of the rows.
+    In(Rule),
+}
+
+enum Answer {
+    One(Value),
+    /// The keys of all values that are not NULL, and whether there was a NULL.
+    Many { keys: Set<Vec<u8>>, has_null: bool },
+}
+
+/// Answers query `number` for the outer row `here`. `wanted` is the value before IN.
+fn answer_of(number: u64, wanted: Option<Value>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if queries[number].correlated || queries[number].answer.is_none() {
+        let outer = here.outer.to_vec()
+        for v in here.row { outer.push(v.clone()) }
+        // A condition can run before all outer tables have a row. It uses only the values that are there already.
+        while outer.len() < queries[number].first { outer.push(.Null) }
+        if std.mem.take(mut queries[number].plan) is .Some(plan) {
+            plan.restart(true)
+            let question = queries[number].question
+            let answer = run_query(mut plan, question, outer, mut pager, mut queries)?
+            queries[number].answer = .Some(answer)
+            queries[number].plan = .Some(move plan)
+        }
+    }
+    match queries[number].answer {
+        .Some(.One(v)) => v.clone(),
+        .Some(.Many { keys, has_null }) => {
+            let v = wanted ?? .Null
+            // Nothing is in an empty list, not even NULL.
+            if keys.is_empty() && !has_null { return .Integer(0) }
+            if v is .Null { return .Null }
+            let .In(rule) = queries[number].question else { return .Null }
+            // Next to a NULL, a value that was not found is unknown and not false.
+            if keys.contains(key_for(rule, v)) { .Integer(1) } else if has_null { .Null } else { .Integer(0) }
+        }
+        .None => .Null,
+    }
+}
+
+fn run_query(mut plan: Operator, question: Question, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Answer needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match question {
+        .Value => .One(if plan.next(mut pager, mut queries, outer)? is .Some(row) { row[0].clone() } else { .Null }),
+        .Exists => .One(.Integer(if plan.next(mut pager, mut queries, outer)?.is_some() { 1 } else { 0 })),
+        .In(rule) => {
+            let keys: Set<Vec<u8>> = Set.new()
+            let has_null = false
+            while plan.next(mut pager, mut queries, outer)? is .Some(row) {
+                if row[0] is .Null { has_null = true } else { let _ = keys.insert(key_for(rule, row[0])) }
+            }
+            .Many { keys, has_null }
+        }
+    }
+}
+
+/// Two values have the same key if the rule says that they are equal.
+fn key_for(rule: Rule, v: Value) -> Vec<u8> {
+    let same = if rule.affinity.is_number() { number_if_whole(v.clone()) } else if rule.affinity == .Text { Affinity.Text.convert(v.clone()) } else { v.clone() }
+    let key = std.bytes.Bytes.new()
+    push_key(mut key, same, rule.collation)
+    key.into_vec()
+}

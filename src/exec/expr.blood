@@ -2,9 +2,10 @@ namespace bqlite
 
 /// An expression that is ready to run. The plan has found the column of each name and the rule for each comparison,
 /// so only the values of the row are missing.
+@derive(Eq)
 pub enum Formula {
     Constant(Value),
-    /// The value at this position of the row.
+    /// The value at this position. See `Here`.
     Column(u64),
     Unary { op: UnaryOp, operand: Formula },
     /// AND, OR, arithmetic, and `||`.
@@ -18,22 +19,33 @@ pub enum Formula {
     Cast { value: Formula, affinity: Affinity },
     /// The collation is for the functions that compare their arguments.
     Call { function: Function, arguments: Vec<Formula>, collation: Collation },
+    /// The answer of the query with this number.
+    Subquery { number: u64, correlated: bool },
+    /// Whether the query with this number gives a row with this value.
+    InSubquery { value: Formula, number: u64, correlated: bool },
 }
 
 /// The rule compares the base of the CASE with `when`.
+@derive(Eq)
 pub struct CaseBranch { when: Formula, rule: Rule, then: Formula }
 
 /// How to compare two values: what to convert them to before, and how to compare texts.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Rule { pub affinity: Affinity, pub collation: Collation }
 
-/// The value of an expression for one row.
-pub fn Formula.value(formula: Formula, row: [Value]) -> Value fails { Refused } {
+/// The values that a formula can use: those of the outer queries, and those of its own row. Positions count through both.
+@derive(Copy)
+pub struct Here { pub outer: [Value], pub row: [Value] }
+
+fn Here.at(here: Here, i: u64) -> Value { if i < here.outer.len() { here.outer[i].clone() } else { here.row[i - here.outer.len()].clone() } }
+
+/// The value of an expression for one row. Only a query inside the expression needs the pager.
+pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     match formula {
         .Constant(v) => v.clone(),
-        .Column(i) => row[i].clone(),
+        .Column(i) => here.at(i),
         .Unary { op, operand } => {
-            let v = operand.value(row)?
+            let v = operand.value(here, mut pager, mut queries)?
             match op {
                 .Plus => v,
                 .Not => if truth_of(v) is .Some(truth) { truth_value(!truth) } else { .Null },
@@ -42,41 +54,41 @@ pub fn Formula.value(formula: Formula, row: [Value]) -> Value fails { Refused } 
             }
         }
         .Binary { op: .And, left, right } => {
-            let a = truth_of(left.value(row)?)
+            let a = truth_of(left.value(here, mut pager, mut queries)?)
             if a is .Some(false) { return .Integer(0) }
             // `NULL AND x` is unknown, unless x is false.
-            let b = truth_of(right.value(row)?)
+            let b = truth_of(right.value(here, mut pager, mut queries)?)
             if b is .Some(false) { .Integer(0) } else if a.is_none() || b.is_none() { .Null } else { .Integer(1) }
         }
         .Binary { op: .Or, left, right } => {
-            let a = truth_of(left.value(row)?)
+            let a = truth_of(left.value(here, mut pager, mut queries)?)
             if a is .Some(true) { return .Integer(1) }
-            let b = truth_of(right.value(row)?)
+            let b = truth_of(right.value(here, mut pager, mut queries)?)
             if b is .Some(true) { .Integer(1) } else if a.is_none() || b.is_none() { .Null } else { .Integer(0) }
         }
         .Binary { op: .Concat, left, right } => {
-            let (a, b) = (left.value(row)?, right.value(row)?)
+            let (a, b) = (left.value(here, mut pager, mut queries)?, right.value(here, mut pager, mut queries)?)
             if a is .Null || b is .Null { return .Null }
             let bytes = bytes_of(a)
             bytes.push_bytes(bytes_of(b))
             text_value(move bytes)?
         }
-        .Binary { op, left, right } => arithmetic(op, left.value(row)?, right.value(row)?),
-        .Compare { op, left, right, rule } => compare(op, left.value(row)?, right.value(row)?, rule),
-        .IsTruth { value, truth } => truth_value(truth_of(value.value(row)?) == .Some(truth)),
+        .Binary { op, left, right } => arithmetic(op, left.value(here, mut pager, mut queries)?, right.value(here, mut pager, mut queries)?),
+        .Compare { op, left, right, rule } => compare(op, left.value(here, mut pager, mut queries)?, right.value(here, mut pager, mut queries)?, rule),
+        .IsTruth { value, truth } => truth_value(truth_of(value.value(here, mut pager, mut queries)?) == .Some(truth)),
         .Between { value, low, high, low_rule, high_rule } => {
-            let v = value.value(row)?
-            let above = truth_of(compare(.GreaterOrEqual, v.clone(), low.value(row)?, low_rule))
-            let below = truth_of(compare(.LessOrEqual, v, high.value(row)?, high_rule))
+            let v = value.value(here, mut pager, mut queries)?
+            let above = truth_of(compare(.GreaterOrEqual, v.clone(), low.value(here, mut pager, mut queries)?, low_rule))
+            let below = truth_of(compare(.LessOrEqual, v, high.value(here, mut pager, mut queries)?, high_rule))
             if above is .Some(false) || below is .Some(false) { .Integer(0) } else if above.is_none() || below.is_none() { .Null } else { .Integer(1) }
         }
         .InList { value, list, rule } => {
             if list.is_empty() { return .Integer(0) }
-            let v = value.value(row)?
+            let v = value.value(here, mut pager, mut queries)?
             if v is .Null { return .Null }
             let unknown = false
             for item in list {
-                match truth_of(compare(.Equal, v.clone(), item.value(row)?, rule)) {
+                match truth_of(compare(.Equal, v.clone(), item.value(here, mut pager, mut queries)?, rule)) {
                     .Some(true) => return .Integer(1),
                     .Some(false) => {}
                     .None => unknown = true,
@@ -85,44 +97,54 @@ pub fn Formula.value(formula: Formula, row: [Value]) -> Value fails { Refused } 
             if unknown { .Null } else { .Integer(0) }
         }
         .Case { base, branches, otherwise } => {
-            let wanted: Option<Value> = if base is .Some(f) { .Some(f.value(row)?) } else { .None }
+            let wanted: Option<Value> = if base is .Some(f) { .Some(f.value(here, mut pager, mut queries)?) } else { .None }
             for branch in branches {
-                let when = branch.when.value(row)?
+                let when = branch.when.value(here, mut pager, mut queries)?
                 let found = if wanted is .Some(v) { compare(.Equal, v.clone(), when, branch.rule) } else { when }
-                if truth_of(found) is .Some(true) { return branch.then.value(row)? }
+                if truth_of(found) is .Some(true) { return branch.then.value(here, mut pager, mut queries)? }
             }
-            if otherwise is .Some(f) { f.value(row)? } else { .Null }
+            if otherwise is .Some(f) { f.value(here, mut pager, mut queries)? } else { .Null }
         }
-        .Cast { value, affinity } => cast(value.value(row)?, affinity)?,
+        .Cast { value, affinity } => cast(value.value(here, mut pager, mut queries)?, affinity)?,
         // These stop at the first argument that is enough.
         .Call { function: .Coalesce, arguments, .. } => {
             for argument in arguments {
-                let v = argument.value(row)?
+                let v = argument.value(here, mut pager, mut queries)?
                 if !(v is .Null) { return v }
             }
             .Null
         }
-        .Call { function, arguments, collation } => call(function, [argument.value(row)? for argument in arguments], collation)?,
+        .Call { function, arguments, collation } => call(function, [argument.value(here, mut pager, mut queries)? for argument in arguments], collation)?,
+        .Subquery { number, .. } => answer_of(number, .None, here, mut pager, mut queries)?,
+        .InSubquery { value, number, .. } => {
+            let v = value.value(here, mut pager, mut queries)?
+            answer_of(number, .Some(v), here, mut pager, mut queries)?
+        }
     }
 }
 
-/// Whether the value is the same for every row.
-pub fn Formula.is_constant(formula: Formula) -> bool {
+/// Whether the formula uses only values before position `end`. `may_ask` allows queries that use nothing from outside.
+pub fn Formula.known_before(formula: Formula, end: u64, may_ask: bool) -> bool {
     match formula {
         .Constant(_) => true,
-        .Column(_) => false,
-        .Unary { operand, .. } => operand.is_constant(),
-        .Binary { left, right, .. } | .Compare { left, right, .. } => left.is_constant() && right.is_constant(),
-        .IsTruth { value, .. } | .Cast { value, .. } => value.is_constant(),
-        .Between { value, low, high, .. } => value.is_constant() && low.is_constant() && high.is_constant(),
-        .InList { value, list, .. } => value.is_constant() && list.view_of().all { f => f.is_constant() },
+        .Column(i) => i < end,
+        .Unary { operand, .. } => operand.known_before(end, may_ask),
+        .Binary { left, right, .. } | .Compare { left, right, .. } => left.known_before(end, may_ask) && right.known_before(end, may_ask),
+        .IsTruth { value, .. } | .Cast { value, .. } => value.known_before(end, may_ask),
+        .Between { value, low, high, .. } => value.known_before(end, may_ask) && low.known_before(end, may_ask) && high.known_before(end, may_ask),
+        .InList { value, list, .. } => value.known_before(end, may_ask) && list.view_of().all { f => f.known_before(end, may_ask) },
         .Case { base, branches, otherwise } => {
-            for branch in branches { if !branch.when.is_constant() || !branch.then.is_constant() { return false } }
-            (if base is .Some(f) { f.is_constant() } else { true }) && (if otherwise is .Some(f) { f.is_constant() } else { true })
+            for branch in branches { if !branch.when.known_before(end, may_ask) || !branch.then.known_before(end, may_ask) { return false } }
+            (if base is .Some(f) { f.known_before(end, may_ask) } else { true }) && (if otherwise is .Some(f) { f.known_before(end, may_ask) } else { true })
         }
-        .Call { arguments, .. } => arguments.view_of().all { f => f.is_constant() },
+        .Call { arguments, .. } => arguments.view_of().all { f => f.known_before(end, may_ask) },
+        .Subquery { correlated, .. } => may_ask && !correlated,
+        .InSubquery { value, correlated, .. } => may_ask && !correlated && value.known_before(end, may_ask),
     }
 }
+
+/// Whether the value is the same for every row, and known before the statement runs.
+pub fn Formula.is_constant(formula: Formula) -> bool { formula.known_before(0, false) }
 
 // --- Three-valued logic ---
 

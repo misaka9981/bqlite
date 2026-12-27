@@ -7,13 +7,13 @@ pub fn run_change(mut pager: Pager, move change: ChangePlan) needs { std.sys.Fs 
     // The rows are collected before the first change. A scan that runs while its table changes could miss a row,
     // or find one twice.
     let rows: Vec<Vec<Value>> = []
-    if std.mem.take(mut change.source) is .Some(source) { while source.next(mut pager)? is .Some(row) { rows.push(row) } }
+    while change.source.next(mut pager)? is .Some(row) { rows.push(row) }
     pager.start_writing()?
     errdefer pager.undo()
     match change.kind {
         .Nothing => {}
         .Insert { table, targets } => for row in rows { insert_row(mut pager, table, targets, row)? },
-        .Update { table, set } => for row in rows { update_row(mut pager, table, set, last_integer(row))? },
+        .Update { table, set } => for row in rows { update_row(mut pager, table, set, last_integer(row), mut change.source.queries)? },
         .Delete(table) => for row in rows { let _ = table.delete(mut pager, last_integer(row))? },
         .Create(create) => create_table(mut pager, create)?,
         .Drop(table) => table.drop(mut pager)?,
@@ -24,13 +24,16 @@ pub fn run_change(mut pager: Pager, move change: ChangePlan) needs { std.sys.Fs 
 pub struct ChangePlan {
     label: str,
     kind: ChangeKind,
-    /// The rows to insert, or the rows to change with their rowid as the last value.
-    source: Option<Operator>,
+    /// The rows to insert, or the rows to change with their rowid as the last value. Empty for other statements.
+    source: Plan,
 }
 
 /// What EXPLAIN shows.
-pub fn ChangePlan.tree(change: ChangePlan) -> str {
-    if change.source is .Some(source) { "${change.label}\n`-- ${source.tree("    ")}" } else { "${change.label}\n" }
+pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match change.kind {
+        .Insert { .. } | .Update { .. } | .Delete(_) => "${change.label}\n`-- ${change.source.tree(mut pager, "    ")?}",
+        .Nothing | .Create(_) | .Drop(_) => "${change.label}\n",
+    }
 }
 
 enum ChangeKind {
@@ -43,32 +46,34 @@ enum ChangeKind {
     Drop(Table),
 }
 
-pub fn plan_change(mut pager: Pager, statement: Statement) -> ChangePlan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn plan_change(move catalog: Catalog, statement: Statement) -> ChangePlan fails { Refused } {
     match statement {
-        .Insert(insert) => plan_insert(mut pager, insert)?,
+        .Insert(insert) => plan_insert(move catalog, insert)?,
         .Update(update) => {
             refuse_conflict_action(update.on_conflict)?
-            let table = open_table(mut pager, update.table.text)?
+            let table = catalog.open(update.table.text)?
             table.check_writable()?
-            let scope = scope_of(table, update.table, update.alias)
-            let set = [(target(table, assignment.column)?, scope.bind(assignment.value)?.formula) for assignment in update.set]
-            ChangePlan { label: "update ${table.schema.name}", source: .Some(plan_rows(table, scope, update.where)?), kind: .Update { table, set } }
+            let p = Planner.new(move catalog)
+            let rows = p.rows_to_change(update.table, update.alias, update.where)?
+            let set = [(target(table, assignment.column)?, p.bind(assignment.value)?.formula) for assignment in update.set]
+            ChangePlan { label: "update ${table.schema.name}", source: p.finish(rows), kind: .Update { table, set } }
         }
         .Delete(delete) => {
-            let table = open_table(mut pager, delete.table.text)?
+            let table = catalog.open(delete.table.text)?
             table.check_writable()?
-            let source = plan_rows(table, scope_of(table, delete.table, delete.alias), delete.where)?
-            ChangePlan { label: "delete from ${table.schema.name}", source: .Some(source), kind: .Delete(table) }
+            let p = Planner.new(move catalog)
+            let rows = p.rows_to_change(delete.table, delete.alias, delete.where)?
+            ChangePlan { label: "delete from ${table.schema.name}", source: p.finish(rows), kind: .Delete(table) }
         }
-        .CreateTable(create) => ChangePlan { label: "create the table ${create.name.text}", source: .None, kind: .Create(create.clone()) },
+        .CreateTable(create) => without_rows("create the table ${create.name.text}", .Create(create.clone())),
         .DropTable { name, if_exists } => {
-            let found = find_table(mut pager, name.text)?
+            let found = catalog.find(name.text)?
             if found is .Some(table) {
                 table.check_writable()?
-                return ChangePlan { label: "drop the table ${table.schema.name}", source: .None, kind: .Drop(table) }
+                return without_rows("drop the table ${table.schema.name}", .Drop(table))
             }
             if !if_exists { fail Refused { reason: "there is no table ${name.text}" } }
-            ChangePlan { label: "nothing to drop", source: .None, kind: .Nothing }
+            without_rows("nothing to drop", .Nothing)
         }
         .CreateIndex(_) => fail not_yet("CREATE INDEX"),
         .DropIndex { .. } => fail not_yet("DROP INDEX"),
@@ -76,25 +81,28 @@ pub fn plan_change(mut pager: Pager, statement: Statement) -> ChangePlan needs {
     }
 }
 
-fn plan_insert(mut pager: Pager, insert: Insert) -> ChangePlan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values([]), queries: [] }, kind } }
+
+fn plan_insert(move catalog: Catalog, insert: Insert) -> ChangePlan fails { Refused } {
     refuse_conflict_action(insert.on_conflict)?
-    let table = open_table(mut pager, insert.table.text)?
+    let table = catalog.open(insert.table.text)?
     table.check_writable()?
     let name = table.schema.name.clone()
     let targets = if insert.columns.is_empty() { [if table.schema.rowid_column == .Some(i) { table.schema.columns.len() } else { i } for i in 0..table.schema.columns.len()] } else { [target(table, column)? for column in insert.columns] }
-    let source = if insert.rows is .Some(select) {
-        let plan = plan_select(mut pager, select)?
-        let width = plan.width()
+    let p = Planner.new(move catalog)
+    let rows = if insert.rows is .Some(select) {
+        let query = p.query(select)?
+        let width = query.names.len()
         if width != targets.len() {
             fail Refused { reason: if insert.columns.is_empty() { "table $name has ${targets.len()} columns but $width values were supplied" } else { "$width values for ${targets.len()} columns" } }
         }
-        plan
+        query.plan
     } else {
         // DEFAULT VALUES gives no column a value.
         targets = []
         Operator.values([[]])
     }
-    ChangePlan { label: "insert into $name", source: .Some(source), kind: .Insert { table, targets } }
+    ChangePlan { label: "insert into $name", source: p.finish(rows), kind: .Insert { table, targets } }
 }
 
 fn refuse_conflict_action(given: Option<OnConflict>) fails { Refused } {
@@ -128,13 +136,14 @@ fn insert_row(mut pager: Pager, table: Table, targets: Vec<u64>, row: Vec<Value>
     table.insert(mut pager, rowid, values)?
 }
 
-fn update_row(mut pager: Pager, table: Table, set: Vec<(u64, Formula)>, rowid: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+fn update_row(mut pager: Pager, table: Table, set: Vec<(u64, Formula)>, rowid: i64, mut queries: Vec<Subquery>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     let rows = table.rows(mut pager, rowid, rowid)?
     let .Some(row) = rows.next(mut pager, table.schema)? else { return }
     row.values.push(.Integer(rowid))
     let old = row.values.clone()
-    // All new values are computed from the old row, so `SET a = b, b = a` swaps them.
-    for change in set { row.values[change.0] = change.1.value(old)? }
+    // All new values are computed from the old row, so `SET a = b, b = a` swaps them. As in SQLite, a correlated query
+    // that reads this table sees the rows that were changed before this one.
+    for change in set { row.values[change.0] = change.1.value(Here { outer: [], row: old }, mut pager, mut queries)? }
     let new_rowid = rowid_from(row.values.pop() ?? .Null)?
     let _ = table.delete(mut pager, rowid)?
     table.insert(mut pager, .Some(new_rowid), row.values)?

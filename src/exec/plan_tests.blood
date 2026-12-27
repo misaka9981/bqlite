@@ -30,7 +30,7 @@ test "EXPLAIN shows the steps and the rowids that they read" {
         defer db.close()
         let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY, name, age)")?
         assert run(mut db, "EXPLAIN SELECT DISTINCT name AS n FROM people WHERE id > 3 AND age = 4 ORDER BY n, age LIMIT 5 OFFSET 2")? == [
-            "limit 5, offset 2", "`-- sort by n, age", "    `-- distinct", "        `-- project name", "            `-- filter ((id > 3) AND (age = 4))", "                `-- scan people: rowids from 4",
+            "limit 5, offset 2", "`-- sort by n, age", "    `-- distinct", "        `-- project name", "            `-- filter (id > 3) AND (age = 4)", "                `-- scan people: rowids from 4",
         ]
         let cases = [
             ("id = 7", "only rowid 7"), ("7 = rowid", "only rowid 7"), ("id = '7'", "only rowid 7"), ("id BETWEEN 2 AND 5", "rowids from 2 to 5"), ("5 > id", "rowids up to 4"), ("id >= 2.5 AND id < 9", "rowids from 2 to 8"),

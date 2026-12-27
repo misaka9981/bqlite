@@ -39,6 +39,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
 | `tests/compare_sql.py` | Random statements on random tables print the same and leave the same rows |
+| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |

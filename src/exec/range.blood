@@ -1,0 +1,94 @@
+namespace bqlite
+
+// Which rows of a table a scan has to read. A condition on the rowid makes the range smaller, so that the tree of the
+// table can go straight to the first row.
+
+/// Rowids from `from` to `to`, both included. Empty if `from` is larger.
+@derive(Copy)
+pub struct Range { pub from: i64, pub to: i64 }
+
+/// A condition `rowid op value`. The value can come from an outer row, or from a table to the left in a join.
+/// Then the range is another one for each of these rows.
+pub struct RowidLimit {
+    op: BinaryOp,
+    value: Formula,
+    /// The SQL text, for EXPLAIN.
+    text: str,
+}
+
+/// Finds the limits that a condition sets. The filter stays, so the range may be too wide.
+/// `rowid` is the position of the rowid, and `first` is where the values of the table start.
+fn Formula.push_limits(condition: Formula, mut limits: Vec<RowidLimit>, rowid: u64, first: u64, text: str) {
+    match condition {
+        .Binary { op: .And, left, right } => {
+            left.push_limits(mut limits, rowid, first, text)
+            right.push_limits(mut limits, rowid, first, text)
+        }
+        .Compare { op, left: .Column(i), right, .. } if i == rowid && op != .NotEqual && right.known_before(first, true) =>
+            limits.push(RowidLimit { op, value: right.clone(), text: text.clone() }),
+        .Compare { op, left, right: .Column(i), .. } if i == rowid && op != .NotEqual && left.known_before(first, true) =>
+            limits.push(RowidLimit { op: match op {
+                .Less => .Greater, .LessOrEqual => .GreaterOrEqual, .Greater => .Less, .GreaterOrEqual => .LessOrEqual, _ => op,
+            }, value: left.clone(), text: text.clone() }),
+        .Between { value: .Column(i), low, high, .. } if i == rowid => {
+            if low.known_before(first, true) { limits.push(RowidLimit { op: .GreaterOrEqual, value: low.clone(), text: text.clone() }) }
+            if high.known_before(first, true) { limits.push(RowidLimit { op: .LessOrEqual, value: high.clone(), text: text.clone() }) }
+        }
+        _ => {}
+    }
+}
+
+/// Computes the range for one row of the outer tables. With `only_constant`, it leaves out what needs such a row.
+fn range_of(limits: Vec<RowidLimit>, only_constant: bool, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Range needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let range = Range { from: std.i64.MIN, to: std.i64.MAX }
+    for limit in limits {
+        if only_constant && !limit.value.is_constant() { continue }
+        let v = limit.value.value(Here { outer, row: [] }, mut pager, mut queries)?
+        range.narrow(limit.op, v)
+    }
+    range
+}
+
+/// Applies `rowid op value`.
+fn Range.narrow(mut range: Range, op: BinaryOp, move v: Value) {
+    let (from, to) = (range.from, range.to)
+    match number_if_whole(move v) {
+        .Integer(n) => match op {
+            .Equal | .Is => { from = n; to = n }
+            // Without a rowid on this side, the range becomes empty.
+            .Less => if n == std.i64.MIN { from = 1; to = 0 } else { to = n - 1 },
+            .LessOrEqual => to = n,
+            .Greater => if n == std.i64.MAX { from = 1; to = 0 } else { from = n + 1 },
+            _ => from = n,
+        },
+        .Real(r) => match op {
+            .Equal | .Is => if exact_integer(r) is .Some(n) { from = n; to = n } else { from = 1; to = 0 },
+            .Less | .LessOrEqual => to = r.ceil().to_i64(),
+            _ => from = r.floor().to_i64(),
+        },
+        // A comparison with NULL is never true.
+        .Null => { from = 1; to = 0 }
+        // Every text and every blob is larger than every number.
+        .Text(_) | .Blob(_) => if op != .Less && op != .LessOrEqual { from = 1; to = 0 },
+    }
+    range.from = std.num.max(range.from, from)
+    range.to = std.num.min(range.to, to)
+}
+
+impl Show for Range {
+    fn show(x: Self, mut s: str) {
+        s.push(if x.from > x.to {
+            "no rows"
+        } else if x.from == x.to {
+            "only rowid ${x.from}"
+        } else if x.from == std.i64.MIN && x.to == std.i64.MAX {
+            "all rows"
+        } else if x.from == std.i64.MIN {
+            "rowids up to ${x.to}"
+        } else if x.to == std.i64.MAX {
+            "rowids from ${x.from}"
+        } else {
+            "rowids from ${x.from} to ${x.to}"
+        })
+    }
+}

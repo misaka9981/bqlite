@@ -1,0 +1,100 @@
+namespace bqlite
+
+/// Two small tables with values in common, and with NULLs.
+priv fn make_people_and_pets(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for sql in [
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, city, name)", "INSERT INTO people VALUES (1, 'Oslo', 'Ann'), (2, 'Rome', 'Bob'), (3, NULL, 'Cy')",
+        "CREATE TABLE pets(owner, city, pet)", "INSERT INTO pets VALUES (1, 'Oslo', 'cat'), (1, 'Rome', 'dog'), (NULL, NULL, 'fox'), (9, 'Bern', 'owl')",
+    ] { let _ = run(mut db, sql)? }
+}
+
+/// Runs each query after SELECT. Its rows stand in one text, with a space between them.
+priv fn check_queries(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for (query, wanted) in cases {
+        let found = std.text.join(run(mut db, "SELECT $query")?, " ")
+        if found != wanted { dbg("$query gives $found, not $wanted") }
+        assert found == wanted
+    }
+}
+
+test "each kind of join keeps the right rows" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_queries(mut db, [
+            ("name, pet FROM people JOIN pets ON owner = id", "Ann|cat Ann|dog"),
+            ("name, pet FROM people, pets WHERE owner = id", "Ann|cat Ann|dog"),
+            ("count(*) FROM people CROSS JOIN pets", "12"),
+            ("name, pet FROM people LEFT JOIN pets ON owner = id", "Ann|cat Ann|dog Bob|NULL Cy|NULL"),
+            ("name, pet FROM people RIGHT JOIN pets ON owner = id", "Ann|cat Ann|dog NULL|fox NULL|owl"),
+            ("name, pet FROM people FULL JOIN pets ON owner = id", "Ann|cat Ann|dog Bob|NULL Cy|NULL NULL|fox NULL|owl"),
+            // ON decides which rows match, and WHERE removes rows after that.
+            ("name, pet FROM people LEFT JOIN pets ON owner = id AND pet = 'dog'", "Ann|dog Bob|NULL Cy|NULL"),
+            ("name, pet FROM people LEFT JOIN pets ON owner = id WHERE pet = 'dog'", "Ann|dog"),
+            ("name, pet FROM people LEFT JOIN pets ON owner = id AND name = 'Bob'", "Ann|NULL Bob|NULL Cy|NULL"),
+            ("name FROM people LEFT JOIN pets ON owner = id WHERE pet IS NULL", "Bob Cy"),
+            ("people.name, pet FROM people LEFT JOIN (pets JOIN people AS other ON owner = other.id) ON people.id = other.id + 1", "Ann|NULL Bob|cat Bob|dog Cy|NULL"),
+        ])?
+    }
+}
+
+test "USING and NATURAL show a shared column once" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_queries(mut db, [
+            ("* FROM people JOIN pets USING (city)", "1|Oslo|Ann|1|cat 2|Rome|Bob|1|dog"),
+            ("* FROM people NATURAL JOIN pets", "1|Oslo|Ann|1|cat 2|Rome|Bob|1|dog"),
+            ("pets.* FROM people JOIN pets USING (city)", "1|Oslo|cat 1|Rome|dog"),
+            // The name means the side that has a value.
+            ("city FROM people LEFT JOIN pets USING (city)", "Oslo Rome NULL"),
+            ("city FROM people RIGHT JOIN pets USING (city)", "Oslo Rome NULL Bern"),
+            ("city, people.city, pets.city FROM people FULL JOIN pets USING (city)", "Oslo|Oslo|Oslo Rome|Rome|Rome NULL|NULL|NULL NULL|NULL|NULL Bern|NULL|Bern"),
+        ])?
+        for (query, part) in [
+            ("city FROM people, pets", "ambiguous column name: city"), ("rowid FROM people, pets", "ambiguous column name: rowid"), ("1 FROM people a JOIN people b USING (city) JOIN pets ON owner = b.town", "b.town"),
+            ("1 FROM people JOIN pets USING (name)", "name"), ("x.* FROM people", "x"),
+        ] { assert why_not(mut db, "SELECT $query")?.contains(part) }
+    }
+}
+
+test "a join on the rowid does not read the inner table again and again" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        let _ = run(mut db, "CREATE TABLE few(number)")?
+        let _ = run(mut db, "INSERT INTO few VALUES (3), (700), (5000)")?
+        for (sql, rows) in [
+            ("few JOIN numbers ON id = number", 2u64), ("few, numbers WHERE number = id", 2), ("few LEFT JOIN numbers ON numbers.rowid = number", 3),
+            ("few JOIN numbers ON id BETWEEN number AND number + 1", 4), ("few JOIN numbers AS a ON a.id = number JOIN numbers AS b ON b.id = a.id + 1", 2),
+        ] {
+            db.pages_used = 0
+            assert run(mut db, "SELECT number FROM $sql")?.len() == rows
+            // A search uses 3 pages, and one scan of the table uses more than 50.
+            assert db.pages_used <= 30
+        }
+    }
+}
+
+test "EXPLAIN shows where each condition of a join runs" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        assert run(mut db, "EXPLAIN SELECT pet FROM pets JOIN people ON id = owner AND pet <> 'cat' WHERE name = 'Ann'")? == [
+            "project pet", "`-- join: for each row of the first input, run the second one",
+            "    |-- filter (pet <> 'cat')", "    |   `-- scan pets: all rows",
+            "    `-- filter (id = owner) AND (name = 'Ann')", "        `-- scan people: all rows, only where (id = owner)",
+        ]
+        // The conditions of LEFT JOIN stay on its right side, and WHERE stays above for that side.
+        assert run(mut db, "EXPLAIN SELECT pet FROM people LEFT JOIN pets ON owner = id AND name = 'Ann' AND pet = 'cat' WHERE id = 1 AND pets.city IS NULL")? == [
+            "project pet", "`-- filter (pets.city IS NULL)",
+            "    `-- left join: for each row of the first input, run the second one. Without a match, use NULLs",
+            "        |-- filter (id = 1)", "        |   `-- scan people: only rowid 1",
+            "        `-- filter (owner = id) AND (name = 'Ann')", "            `-- keep the rows in memory", "                `-- filter (pet = 'cat')", "                    `-- scan pets: all rows",
+        ]
+    }
+}

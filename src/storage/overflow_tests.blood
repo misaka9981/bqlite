@@ -35,7 +35,7 @@ priv fn make_long(page_size: u32, reserved: u8) needs { std.sys.Fs } fails { std
 priv fn insert_blob(mut db: Pager, table: str, size: u64) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let blob = std.rand.stream_bytes(size, size)
     let rowid = insert(mut db, table, [.Blob(blob.clone())])?
-    let opened = open_table(mut db, table)?
+    let opened = read_catalog(mut db)?.open(table)?
     let rows = opened.rows(mut db, rowid, rowid)?
     assert rows.next(mut db, opened.schema)?.unwrap_or(Row { rowid: 0, values: [] }).values == [.Blob(blob)]
     rowid

@@ -509,8 +509,10 @@ fn Parser.result_column(mut p: Parser) -> ResultColumn fails { Refused } {
         p.at += 2
         return .AllOf(table)
     }
+    let first = p.at
     let value = p.expression()?
-    .One { value, alias: p.alias()? }
+    let text = p.text_since(first)
+    .One { value, alias: p.alias()?, text }
 }
 
 fn Parser.order_term(mut p: Parser) -> OrderTerm fails { Refused } {

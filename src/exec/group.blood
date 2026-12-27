@@ -1,0 +1,186 @@
+namespace bqlite
+
+// GROUP BY and the aggregate functions: one row from many.
+
+@derive(Copy)
+pub struct GroupKey { pub position: u64, pub collation: Collation }
+
+@derive(Copy, Eq)
+pub enum AggregateFunction { Count, Sum, Total, Avg, Min, Max, GroupConcat }
+
+/// One call of an aggregate function in the query.
+pub struct Aggregate {
+    pub function: AggregateFunction,
+    pub arguments: Vec<Formula>,
+    /// Each value counts only once.
+    pub distinct: bool,
+    pub collation: Collation,
+}
+
+pub fn aggregate_named(name: str, arguments: u64) -> AggregateFunction fails { Refused } {
+    let (function, least, most): (AggregateFunction, u64, u64) = match name {
+        "count" => (.Count, 0, 1),
+        "sum" => (.Sum, 1, 1),
+        "total" => (.Total, 1, 1),
+        "avg" => (.Avg, 1, 1),
+        "min" => (.Min, 1, 1),
+        "max" => (.Max, 1, 1),
+        "string_agg" => (.GroupConcat, 2, 2),
+        _ => (.GroupConcat, 1, 2),
+    }
+    if arguments < least || arguments > most { fail Refused { reason: "wrong number of arguments: the function $name does not take $arguments" } }
+    function
+}
+
+/// The next group. Its row is a row of the group, and then the result of each call.
+/// So a column that is not in GROUP BY has the value of this row: the first one, or the one with the result of min or max.
+fn next_group(keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, mut input: Operator, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let first = std.mem.take(mut state.current)
+    if first.is_none() && state.count == 0 { first = input.next(mut pager, mut queries, outer)? }
+    let tallies = [Tally.new() for _ in calls]
+    let .Some(chosen) = first else {
+        // Without GROUP BY there is always one group, even an empty one.
+        if !keys.is_empty() || state.count > 0 { return .None }
+        state.count = 1
+        return .Some(with_results(nulls(width), calls, tallies)?)
+    }
+    state.count += 1
+    let _ = add_row(mut tallies, calls, Here { outer, row: chosen }, mut pager, mut queries)?
+    while input.next(mut pager, mut queries, outer)? is .Some(row) {
+        for key in keys {
+            if compare_values(chosen[key.position], row[key.position], key.collation) != .Equal {
+                state.current = .Some(row)
+                return .Some(with_results(chosen, calls, tallies)?)
+            }
+        }
+        if add_row(mut tallies, calls, Here { outer, row }, mut pager, mut queries)? { chosen = row }
+    }
+    .Some(with_results(chosen, calls, tallies)?)
+}
+
+fn with_results(move row: Vec<Value>, calls: Vec<Aggregate>, tallies: Vec<Tally>) -> Vec<Value> fails { Refused } {
+    for i in 0..calls.len() { row.push(tallies[i].result(calls[i].function)?) }
+    row
+}
+
+/// Counts a row in all calls. Returns whether the last min or max of the query took its value.
+fn add_row(mut tallies: Vec<Tally>, calls: Vec<Aggregate>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let taken = false
+    for i in 0..calls.len() {
+        let values = [argument.value(here, mut pager, mut queries)? for argument in calls[i].arguments]
+        let is_new = tallies[i].add(calls[i], values)
+        if calls[i].function == .Min || calls[i].function == .Max { taken = is_new }
+    }
+    taken
+}
+
+/// What one call has seen of its group so far.
+struct Tally {
+    /// The rows that count: those where the argument is not NULL.
+    count: u64,
+    /// The sum, as long as all values are integers.
+    integer: i64,
+    /// The sum as a real, and what rounding took away from it so far.
+    real: f64,
+    lost: f64,
+    is_real: bool,
+    /// The sum of integers does not fit in 64 bits.
+    too_large: bool,
+    /// The smallest or the largest value.
+    best: Value,
+    text: std.bytes.Bytes,
+    /// The keys of the values, for DISTINCT.
+    seen: Set<Vec<u8>>,
+}
+
+fn Tally.new() -> Tally { Tally { count: 0, integer: 0, real: 0.0, lost: 0.0, is_real: false, too_large: false, best: .Null, text: std.bytes.Bytes.new(), seen: Set.new() } }
+
+/// Returns whether min or max has no better value than this one. Until the first value, that is true for NULL too.
+fn Tally.add(mut t: Tally, call: Aggregate, values: Vec<Value>) -> bool {
+    // count(*) has no argument and counts every row.
+    if values.is_empty() { t.count += 1; return false }
+    let v = values[0]
+    if v is .Null { return t.count == 0 }
+    if call.distinct {
+        let key = std.bytes.Bytes.new()
+        push_key(mut key, v, call.collation)
+        if !t.seen.insert(key.into_vec()) { return false }
+    }
+    t.count += 1
+    match call.function {
+        .Count => {}
+        .Sum | .Total | .Avg => t.add_number(v),
+        .Min | .Max => {
+            let order = compare_values(v, t.best, call.collation)
+            if t.count > 1 && order != (if call.function == .Min { Ordering.Less } else { Ordering.Greater }) { return false }
+            t.best = v.clone()
+            return true
+        }
+        .GroupConcat => {
+            if t.count > 1 { if values.len() == 2 { t.text.push_bytes(bytes_of(values[1])) } else { t.text.push_byte(',') } }
+            t.text.push_bytes(bytes_of(v))
+        }
+    }
+    false
+}
+
+fn Tally.add_number(mut t: Tally, v: Value) {
+    if number_if_whole(v.clone()) is .Integer(n) {
+        if !t.is_real {
+            let sum: Option<i64> = try { .Some(t.integer.checked_add(n)?) } catch { std.Overflow { .. } => .None }
+            if sum is .Some(sum) { t.integer = sum; return }
+            t.too_large = true
+            t.become_real()
+        }
+        t.add_integer(n)
+    } else {
+        if !t.is_real { t.become_real() }
+        t.too_large = false
+        t.add_real(real_of(v))
+    }
+}
+
+/// From now on the sum is a real. It starts with the integers so far.
+fn Tally.become_real(mut t: Tally) {
+    t.is_real = true
+    let small = small_part(t.integer)
+    t.real = (t.integer - small).to_f64()
+    t.lost = small.to_f64()
+}
+
+fn Tally.add_integer(mut t: Tally, n: i64) {
+    let small = small_part(n)
+    t.add_real((n - small).to_f64())
+    if small != 0 { t.add_real(small.to_f64()) }
+}
+
+/// A large integer does not fit in a real exactly, so it is added in two pieces. This is the small one.
+fn small_part(n: i64) -> i64 { if n > -4503599627370496 && n < 4503599627370496 { 0 } else { n % 16384 } }
+
+/// Adds as SQLite does: it also adds up what each addition rounds away (Kahan and Babuska). So the order of the rows
+/// almost never changes the sum.
+fn Tally.add_real(mut t: Tally, r: f64) {
+    let sum = t.real + r
+    t.lost += if t.real.abs() > r.abs() { t.real - sum + r } else { r - sum + t.real }
+    t.real = sum
+}
+
+fn Tally.result(t: Tally, function: AggregateFunction) -> Value fails { Refused } {
+    // Infinity minus infinity is not a number, and then nothing can be corrected.
+    let real = if !t.is_real { t.integer.to_f64() } else if t.lost.is_nan() { t.real } else { t.real + t.lost }
+    match function {
+        .Count => .Integer(t.count.to_i64()),
+        .Total => real_or_null(real),
+        .Min | .Max => t.best.clone(),
+        // Without a value, the rest is NULL.
+        _ if t.count == 0 => .Null,
+        .Sum => {
+            if t.too_large { fail Refused { reason: "integer overflow: the sum does not fit in 64 bits. total() gives it as a real number" } }
+            if t.is_real { real_or_null(real) } else { .Integer(t.integer) }
+        }
+        .Avg => real_or_null(real / t.count.to_f64()),
+        .GroupConcat => text_value(t.text.clone())?,
+    }
+}
+
+fn real_or_null(r: f64) -> Value { if r.is_nan() { .Null } else { .Real(r) } }

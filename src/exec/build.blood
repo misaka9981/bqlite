@@ -1,0 +1,63 @@
+namespace bqlite
+
+// Makes operators with the texts that EXPLAIN shows for them. The first argument is the step below.
+
+pub fn Operator.values(move rows: Vec<Vec<Formula>>) -> Operator {
+    operator("${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }} without a table", .Values(rows), [])
+}
+
+fn Operator.scan(move table: Table, move name: str, move limits: Vec<RowidLimit>) -> Operator { operator("scan $name", .Scan { table, limits }, []) }
+
+/// Without a condition, this changes nothing.
+fn Operator.filter(move input: Operator, conditions: Vec<Condition>) -> Operator {
+    if conditions.is_empty() { return input }
+    operator("filter ${texts_of(conditions)}", .Filter([condition.formula.clone() for condition in conditions]), [input])
+}
+
+fn texts_of(conditions: Vec<Condition>) -> str { std.text.join([condition.text.clone() for condition in conditions], " AND ") }
+
+fn Operator.project(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator { operator("project $text", .Project(formulas), [input]) }
+
+fn Operator.extend(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator { operator("add the values of $text to each row", .Extend(formulas), [input]) }
+
+fn Operator.join(move left: Operator, move right: Operator, optional: bool, width: u64) -> Operator {
+    operator(if optional { "left join: for each row of the first input, run the second one. Without a match, use NULLs" } else { "join: for each row of the first input, run the second one" }, .Join { optional, width }, [left, right])
+}
+
+fn Operator.full_join(move left: Operator, move right: Operator, move join: FullJoin, on: Vec<Condition>) -> Operator {
+    let condition = if on.is_empty() { "" } else { " on ${texts_of(on)}" }
+    operator("${if join.full { "full" } else { "right" }} join$condition. Then the rows of the second input without a match", .FullJoin(join), [left, right])
+}
+
+fn Operator.keep(move input: Operator) -> Operator { operator("keep the rows in memory", .Keep, [input]) }
+
+fn Operator.group(move input: Operator, move keys: Vec<GroupKey>, move calls: Vec<Aggregate>, width: u64, group_by: Vec<Expr>, results: str) -> Operator {
+    let groups = if group_by.is_empty() { "all rows are one group" } else { "group by ${commas(group_by)}" }
+    operator(if results.is_empty() { groups } else { "$groups: compute $results" }, .Group { keys, calls, width }, [input])
+}
+
+/// UNION and its relatives.
+fn Operator.combine(move left: Operator, op: CompoundOp, move right: Operator, move collations: Vec<Collation>) -> Operator {
+    match op {
+        .UnionAll => operator("all rows of the first input, then all of the second one", .Append { second_first: false }, [left, right]),
+        // If 1 and 1.0 meet, SQLite keeps the one from the right.
+        .Union => operator("the rows of both inputs", .Append { second_first: true }, [left, right]).distinct(collations),
+        .Intersect => operator("the rows of the first input that are in the second one", .Lookup { wanted: true, collations: collations.clone() }, [left, right]).distinct(collations),
+        .Except => operator("the rows of the first input that are not in the second one", .Lookup { wanted: false, collations: collations.clone() }, [left, right]).distinct(collations),
+    }
+}
+
+fn Operator.distinct(move input: Operator, move collations: Vec<Collation>) -> Operator { operator("distinct", .Distinct(collations), [input]) }
+
+fn Operator.sort(move input: Operator, move keys: Vec<SortKey>, width: u64, text: str) -> Operator { operator("sort by $text", .Sort { keys, width }, [input]) }
+
+fn Operator.limit(move input: Operator, move count: Formula, move offset: Option<Formula>, limit: Limit) -> Operator {
+    operator("limit ${limit.count}${after(", offset ", limit.offset)}", .Limit { count, offset }, [input])
+}
+
+/// Adds a query inside an expression to the plan. The formula is its answer.
+fn Planner.subquery(mut p: Planner, move query: QueryPlan, move question: Question, move text: str) -> Formula {
+    let QueryPlan { plan, correlated, .. } = move query
+    p.queries.push(Subquery { plan: .Some(plan), question, correlated, first: p.end(), text, answer: .None })
+    .Subquery { number: p.queries.len() - 1, correlated }
+}

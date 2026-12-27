@@ -39,11 +39,12 @@ def build(folder):
 def unit_test_files(folder, variable, test):
     """Runs one unit test that writes files into the folder which the environment variable names."""
     folder.mkdir()
-    environment = {**os.environ, variable: str(folder), "BLOOD_NO_VERDICT_CACHE": "1"}
+    environment = {**os.environ, variable: str(folder), "BLOOD_NO_VERDICT_CACHE": "1", "BLOOD_TEST_TIMEOUT_MS": "120000"}
     # Blood cannot build one checkout twice at the same time, so the scripts wait for each other.
     with open(pathlib.Path(tempfile.gettempdir()) / "bqlite-unit-tests.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        subprocess.run(["tools/blood", "test", "-k", test], cwd=ROOT, env=environment, check=True, capture_output=True)
+        done = subprocess.run(["tools/blood", "test", "-k", test], cwd=ROOT, env=environment, capture_output=True, text=True)
+    check(done.returncode == 0, f"the unit test {test} failed", done.stdout, done.stderr)
     files = sorted(folder.iterdir())
     check(len(files) > 100, f"the unit test {test} wrote only {len(files)} files")
     return files

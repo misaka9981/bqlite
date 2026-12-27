@@ -73,19 +73,25 @@ fn count_schema_change(mut pager: Pager) needs { std.sys.Fs } fails { std.sys.Io
     pager.write_page(1, move first)
 }
 
+/// The list of tables as it is when a statement starts.
+pub struct Catalog { list: Vec<Listed>, page_count: i64 }
+
+pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    Catalog { list: read_list(mut pager)?, page_count: pager.header.page_count.to_i64() }
+}
+
 /// Finds a table by its name. `None` if there is none.
-pub fn find_table(mut pager: Pager, name: str) -> Option<Table> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let list = read_list(mut pager)?
+pub fn Catalog.find(catalog: Catalog, name: str) -> Option<Table> fails { Refused } {
     if std.text.eq_ignore_ascii_case(name, "sqlite_master") || std.text.eq_ignore_ascii_case(name, "sqlite_schema") {
         return .Some(Table { schema: stored_schema(LIST_SQL)?, tree: LIST, listed_at: 0 })
     }
-    for listed in list.view_of() {
+    for listed in catalog.list {
         if !std.text.eq_ignore_ascii_case(listed.name, name) { continue }
         if listed.kind == "view" { fail Refused { reason: "bqlite does not support views such as ${listed.name}" } }
         if listed.kind != "table" { continue }
-        if listed.page < 1 || listed.page > pager.header.page_count.to_i64() { fail Refused { reason: "the table ${listed.name} has no page in the file, so bqlite cannot read it" } }
+        if listed.page < 1 || listed.page > catalog.page_count { fail Refused { reason: "the table ${listed.name} has no page in the file, so bqlite cannot read it" } }
         let schema = stored_schema(listed.sql)?
-        for other in list.view_of() {
+        for other in catalog.list {
             if (other.kind == "index" || other.kind == "trigger") && std.text.eq_ignore_ascii_case(other.table, listed.name) && schema.read_only.is_none() {
                 schema.read_only = .Some("bqlite cannot keep the ${other.kind} ${other.name} up to date")
             }
@@ -96,8 +102,8 @@ pub fn find_table(mut pager: Pager, name: str) -> Option<Table> needs { std.sys.
 }
 
 /// Finds a table that must exist.
-pub fn open_table(mut pager: Pager, name: str) -> Table needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let .Some(table) = find_table(mut pager, name)? else { fail Refused { reason: "there is no table $name" } }
+pub fn Catalog.open(catalog: Catalog, name: str) -> Table fails { Refused } {
+    let .Some(table) = catalog.find(name)? else { fail Refused { reason: "there is no table $name" } }
     table
 }
 

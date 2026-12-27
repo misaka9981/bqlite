@@ -3,23 +3,6 @@ namespace bqlite
 // Turns an expression into a formula: each name becomes a position in the row, and each comparison gets its rule.
 // This happens once for a statement, so a wrong name is refused before the first row.
 
-/// The names that an expression can use.
-pub struct Scope {
-    pub tables: Vec<ScopeTable>,
-    /// The names that `AS` gives to result columns. A column of a table comes first.
-    pub aliases: Vec<Alias>,
-}
-
-/// The values of a table are next to each other in the row, and its rowid comes after them.
-pub struct ScopeTable {
-    pub name: str,
-    pub schema: Schema,
-    /// The position of its first column.
-    pub first: u64,
-}
-
-pub struct Alias { pub name: str, pub value: Expr }
-
 /// A formula, and what a comparison needs to know about it.
 pub struct Bound {
     pub formula: Formula,
@@ -28,15 +11,6 @@ pub struct Bound {
     /// From the word COLLATE. It wins over the collation of a column.
     chosen: Option<Collation>,
     declared: Option<Collation>,
-}
-
-pub fn Scope.none() -> Scope { Scope { tables: [], aliases: [] } }
-
-/// The number of values in a row.
-pub fn Scope.width(scope: Scope) -> u64 {
-    let width: u64 = 0
-    for table in scope.tables { width = table.first + table.schema.columns.len() + 1 }
-    width
 }
 
 /// A formula without affinity and collation, like most formulas.
@@ -50,7 +24,7 @@ fn plain(move formula: Formula, parts: [Bound]) -> Bound {
 pub fn Bound.collation(bound: Bound) -> Collation { bound.chosen ?? bound.declared ?? .Binary }
 
 /// The rule for comparing two sides.
-fn rule_for(left: Bound, right: Bound) -> Rule {
+pub fn rule_for(left: Bound, right: Bound) -> Rule {
     let affinity: Affinity = match (left.affinity, right.affinity) {
         // With two columns, numbers win over text.
         (.Some(a), .Some(b)) => if a.is_number() || b.is_number() { .Numeric } else { .Blob },
@@ -60,33 +34,33 @@ fn rule_for(left: Bound, right: Bound) -> Rule {
     Rule { affinity, collation: left.chosen ?? right.chosen ?? left.declared ?? right.declared ?? .Binary }
 }
 
-pub fn Scope.bind_all(scope: Scope, exprs: Vec<Expr>) -> Vec<Bound> fails { Refused } { [scope.bind(e)? for e in exprs] }
+pub fn Planner.bind_all(mut p: Planner, exprs: Vec<Expr>) -> Vec<Bound> fails { Refused } { [p.bind(e)? for e in exprs] }
 
-/// Finds the meaning of an expression.
-pub fn Scope.bind(scope: Scope, expr: Expr) -> Bound fails { Refused } {
+/// Finds the meaning of an expression in the current scope.
+pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
     match expr {
         .Literal(value) => plain(.Constant(value.clone()), []),
         // -0.0 is a number of its own, and not 0 - 0.0.
         .Unary { op: .Negate, operand: .Literal(.Real(r)) } => plain(.Constant(.Real(-r)), []),
-        .Column { table, name } => scope.bind_name(table, name)?,
+        .Column { table, name } => p.bind_name(table, name)?,
         .Collate { value, collation } => {
-            let bound = scope.bind(value)?
+            let bound = p.bind(value)?
             bound.chosen = .Some(collation_named(collation.text)?)
             bound
         }
         .Unary { op, operand } => {
-            let inner = scope.bind(operand)?
+            let inner = p.bind(operand)?
             let declared: Option<Collation> = if op == .Plus { inner.declared } else { .None }
             let bound = plain(.Unary { op, operand: inner.formula.clone() }, [inner])
             bound.declared = declared
             bound
         }
-        .Binary { op: .Is, left, right } if scope.truth_word(right).is_some() => {
-            let value = scope.bind(left)?
-            plain(.IsTruth { value: value.formula.clone(), truth: scope.truth_word(right) == .Some(true) }, [value])
+        .Binary { op: .Is, left, right } if p.is_truth(right).is_some() => {
+            let value = p.bind(left)?
+            plain(.IsTruth { value: value.formula.clone(), truth: p.is_truth(right) == .Some(true) }, [value])
         }
         .Binary { op, left, right } => {
-            let (a, b) = (scope.bind(left)?, scope.bind(right)?)
+            let (a, b) = (p.bind(left)?, p.bind(right)?)
             let (left, right) = (a.formula.clone(), b.formula.clone())
             plain(match op {
                 .Is | .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => .Compare { op, left, right, rule: rule_for(a, b) },
@@ -95,18 +69,18 @@ pub fn Scope.bind(scope: Scope, expr: Expr) -> Bound fails { Refused } {
         }
         // SQLite turns these two into function calls with the pattern first.
         .Like { value, pattern, escape } => {
-            let arguments: Vec<Bound> = [scope.bind(pattern)?, scope.bind(value)?]
-            if escape is .Some(escape) { arguments.push(scope.bind(escape)?) }
+            let arguments: Vec<Bound> = [p.bind(pattern)?, p.bind(value)?]
+            if escape is .Some(escape) { arguments.push(p.bind(escape)?) }
             call_of(.Like, arguments)
         }
-        .Glob { value, pattern } => call_of(.Glob, [scope.bind(pattern)?, scope.bind(value)?]),
+        .Glob { value, pattern } => call_of(.Glob, [p.bind(pattern)?, p.bind(value)?]),
         .Between { value, low, high } => {
-            let (v, a, b) = (scope.bind(value)?, scope.bind(low)?, scope.bind(high)?)
+            let (v, a, b) = (p.bind(value)?, p.bind(low)?, p.bind(high)?)
             plain(.Between { value: v.formula.clone(), low: a.formula.clone(), high: b.formula.clone(), low_rule: rule_for(v, a), high_rule: rule_for(v, b) }, [v, a, b])
         }
         .InList { value, list } => {
-            let v = scope.bind(value)?
-            let items = scope.bind_all(list)?
+            let v = p.bind(value)?
+            let items = p.bind_all(list)?
             // As in SQLite, `x IN (5)` is `x = 5`, so the collation of the one constant counts. Else only the left side decides.
             if items.len() == 1 && items[0].formula.is_constant() {
                 items[0].affinity = .None
@@ -119,10 +93,10 @@ pub fn Scope.bind(scope: Scope, expr: Expr) -> Bound fails { Refused } {
         }
         .Case { base, branches, otherwise } => {
             let parts: Vec<Bound> = []
-            if base is .Some(e) { parts.push(scope.bind(e)?) }
+            if base is .Some(e) { parts.push(p.bind(e)?) }
             let ready: Vec<CaseBranch> = []
             for branch in branches {
-                let (when, then) = (scope.bind(branch.when)?, scope.bind(branch.then)?)
+                let (when, then) = (p.bind(branch.when)?, p.bind(branch.then)?)
                 let rule = if base.is_some() { rule_for(parts[0], when) } else { Rule { affinity: .Blob, collation: .Binary } }
                 ready.push(CaseBranch { when: when.formula.clone(), rule, then: then.formula.clone() })
                 parts.push(when)
@@ -130,14 +104,14 @@ pub fn Scope.bind(scope: Scope, expr: Expr) -> Bound fails { Refused } {
             }
             let last: Option<Formula> = .None
             if otherwise is .Some(e) {
-                parts.push(scope.bind(e)?)
+                parts.push(p.bind(e)?)
                 last = .Some(parts[parts.len() - 1].formula.clone())
             }
             let first: Option<Formula> = if base.is_some() { .Some(parts[0].formula.clone()) } else { .None }
             plain(.Case { base: first, branches: ready, otherwise: last }, parts)
         }
         .Cast { value, type_name } => {
-            let inner = scope.bind(value)?
+            let inner = p.bind(value)?
             let affinity = affinity_of(type_name)
             let declared = inner.declared
             let bound = plain(.Cast { value: inner.formula.clone(), affinity }, [inner])
@@ -145,15 +119,44 @@ pub fn Scope.bind(scope: Scope, expr: Expr) -> Bound fails { Refused } {
             bound.declared = declared
             bound
         }
-        .Function { name, arguments, .. } => {
+        .Function { name, distinct, arguments } => {
             let word = std.text.ascii_lower_str(name.text)
-            if is_aggregate(word, arguments.len()) { fail Refused { reason: "bqlite does not support $word yet, because it computes one value from many rows" } }
-            let bound = scope.bind_all(arguments)?
+            if is_aggregate(word, arguments.len()) {
+                // The query computed it already for a whole group of rows.
+                let text = "$expr"
+                for call in p.scopes[p.here()].calls { if call.0 == text { return call.1.clone() } }
+                fail Refused { reason: "misuse of aggregate function $word(). It needs a group of rows, so it can stand only in the result columns, in HAVING, or in ORDER BY of the query that reads the rows" }
+            }
+            if distinct { fail Refused { reason: "DISTINCT is only for aggregate functions, and $word is not one" } }
+            let bound = p.bind_all(arguments)?
             if (word == "iif" || word == "if") && arguments.len() >= 2 { return condition_call(bound) }
             call_of(function_named(word, arguments.len())?, bound)
         }
-        .InSelect { .. } | .Exists(_) | .Subquery(_) => fail Refused { reason: "bqlite does not support a query inside an expression yet" },
+        .Subquery(select) => {
+            let (query, column) = p.one_column(select)?
+            // As in SQLite, the value keeps the affinity of the column, but not its collation.
+            Bound { formula: p.subquery(move query, .Value, "$select"), affinity: column.affinity, chosen: .None, declared: .None }
+        }
+        .Exists(select) => {
+            let query = p.query(select)?
+            plain(p.subquery(move query, .Exists, "$select"), [])
+        }
+        .InSelect { value, select } => {
+            let v = p.bind(value)?
+            let (query, column) = p.one_column(select)?
+            let .Subquery { number, correlated } = p.subquery(move query, .In(rule_for(v, column)), "$select") else { return v }
+            plain(.InSubquery { value: v.formula.clone(), number, correlated }, [v])
+        }
     }
+}
+
+/// Plans a query that is used as a value or after IN, and returns its only column.
+fn Planner.one_column(mut p: Planner, select: Select) -> (QueryPlan, Bound) fails { Refused } {
+    let query = p.query(select)?
+    // Of the parts of a UNION, SQLite takes the column of the last one here.
+    let columns = query.parts[query.parts.len() - 1].clone()
+    if columns.len() != 1 { fail Refused { reason: "a query inside an expression must have 1 column, but this one has ${columns.len()}" } }
+    (query, columns[0].clone())
 }
 
 fn call_of(function: Function, arguments: Vec<Bound>) -> Bound {
@@ -173,43 +176,4 @@ fn condition_call(arguments: Vec<Bound>) -> Bound {
     }
     let otherwise: Option<Formula> = if arguments.len() % 2 == 1 { .Some(arguments[arguments.len() - 1].formula.clone()) } else { .None }
     plain(.Case { base: .None, branches, otherwise }, arguments)
-}
-
-// --- Names ---
-
-/// Finds a name: a column first, then the rowid, then an alias, and then the special meanings.
-fn Scope.bind_name(scope: Scope, prefix: Option<Name>, name: Name) -> Bound fails { Refused } {
-    if scope.find_column(prefix, name) is .Some(bound) { return bound }
-    if prefix is .Some(table) { fail Refused { reason: "there is no column ${table.text}.${name.text}" } }
-    for alias in scope.aliases {
-        if std.text.eq_ignore_ascii_case(alias.name, name.text) { return Scope { tables: scope.tables.clone(), aliases: [] }.bind(alias.value)? }
-    }
-    if name.quotes == .Double { return plain(.Constant(.Text(name.text.clone())), []) }
-    if scope.truth_word(.Column { table: .None, name: name.clone() }) is .Some(truth) { return plain(.Constant(.Integer(if truth { 1 } else { 0 })), []) }
-    fail Refused { reason: "there is no column ${name.text}" }
-}
-
-fn Scope.find_column(scope: Scope, prefix: Option<Name>, name: Name) -> Option<Bound> {
-    for source in scope.tables {
-        if prefix is .Some(table) && !std.text.eq_ignore_ascii_case(table.text, source.name) { continue }
-        let columns = source.schema.columns
-        let found = source.schema.find_column(name.text)
-        // The column INTEGER PRIMARY KEY is the rowid under another name.
-        if found is .Some(i) && source.schema.rowid_column != found {
-            return .Some(Bound { formula: .Column(source.first + i), affinity: .Some(columns[i].affinity), chosen: .None, declared: .Some(columns[i].collation) })
-        }
-        if found.is_some() || is_rowid_name(name.text) {
-            return .Some(Bound { formula: .Column(source.first + columns.len()), affinity: .Some(.Integer), chosen: .None, declared: .None })
-        }
-    }
-    .None
-}
-
-/// `true` and `false` are 1 and 0, but only without quotes, and only if no column has this name.
-fn Scope.truth_word(scope: Scope, expr: Expr) -> Option<bool> {
-    if expr is .Collate { value, .. } { return scope.truth_word(value) }
-    let .Column { table: .None, name } = expr else { return .None }
-    if name.quotes != .None || scope.find_column(.None, name).is_some() { return .None }
-    if std.text.eq_ignore_ascii_case(name.text, "true") { return .Some(true) }
-    if std.text.eq_ignore_ascii_case(name.text, "false") { .Some(false) } else { .None }
 }

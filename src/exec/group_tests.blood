@@ -1,0 +1,60 @@
+namespace bqlite
+
+test "aggregate functions skip NULL" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(g, x, y TEXT COLLATE NOCASE)")?
+        let _ = run(mut db, "INSERT INTO t VALUES (1, 5, 'b'), (NULL, 2, 'B'), (1, NULL, 'a'), (NULL, 2, NULL), (2, 7.5, 'c')")?
+        check_queries(mut db, [
+            ("count(*), count(x), count(DISTINCT x), count(DISTINCT y) FROM t", "5|4|3|3"),
+            ("sum(x), total(x), avg(x), min(x), max(x), sum(DISTINCT x) FROM t", "16.5|16.5|4.125|2|7.5|14.5"),
+            ("group_concat(x), string_agg(x, '-') FROM t WHERE g IS NOT NULL", "5,7.5|5-7.5"),
+            // The NULLs are one group.
+            ("g, count(*), sum(x) FROM t GROUP BY g", "NULL|2|4 1|2|5 2|1|7.5"),
+            ("count(*) FROM t GROUP BY y ORDER BY y", "1 1 2 1"),
+            // GROUP BY takes an alias or a column number.
+            ("g + 1 AS n, count(*) FROM t GROUP BY n HAVING n > 1", "2|2 3|1"),
+            ("g + 1, count(*) FROM t GROUP BY 1 HAVING count(x) = 1", "2|2 3|1"),
+            ("g FROM t GROUP BY g ORDER BY max(x) DESC", "2 1 NULL"),
+            // Other columns come from the row that has the minimum or maximum.
+            ("max(x), g, y FROM t", "7.5|2|c"),
+            ("g, min(y), x FROM t GROUP BY g HAVING g = 1", "1|a|NULL"),
+            // Without rows there is one group, but with GROUP BY there is none.
+            ("count(*), sum(x), total(x), max(x), group_concat(x) FROM t WHERE 0", "0|NULL|0.0|NULL|NULL"),
+            ("count(*) FROM t WHERE 0 GROUP BY g", ""),
+            ("sum(9223372036854775807), sum(1.5) FROM t WHERE g = 2", "9223372036854775807|1.5"),
+        ])?
+        for (query, part) in [
+            ("sum(9223372036854775807) FROM t", "integer overflow"), ("count(*) FROM t WHERE count(*) > 1", "misuse"), ("sum(count(*)) FROM t", "misuse"), ("g FROM t GROUP BY count(*)", "misuse"),
+            ("g FROM t GROUP BY 2", "2"), ("g FROM t HAVING g > 1", "HAVING"), ("count(DISTINCT g, x) FROM t", "count"),
+        ] { assert why_not(mut db, "SELECT $query")?.contains(part) }
+    }
+}
+
+test "UNION and the like compare whole rows" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE a(x, t TEXT COLLATE NOCASE)")?
+        let _ = run(mut db, "CREATE TABLE b(y)")?
+        let _ = run(mut db, "INSERT INTO a VALUES (1, 'p'), (2, 'P'), (2, 'q'), (NULL, NULL)")?
+        let _ = run(mut db, "INSERT INTO b VALUES (2), (3), (3), (NULL)")?
+        check_queries(mut db, [
+            ("x FROM a UNION ALL SELECT y FROM b ORDER BY x", "NULL NULL 1 2 2 2 3 3"),
+            ("x FROM a UNION SELECT y FROM b ORDER BY 1", "NULL 1 2 3"),
+            ("x FROM a INTERSECT SELECT y FROM b ORDER BY x", "NULL 2"),
+            ("x FROM a EXCEPT SELECT y FROM b", "1"),
+            ("y FROM b EXCEPT SELECT 9 ORDER BY y", "NULL 2 3"),
+            // The parts run from left to right.
+            ("1 UNION ALL SELECT 1 EXCEPT SELECT 2", "1"),
+            ("1 EXCEPT SELECT 1 UNION ALL SELECT 2", "2"),
+            ("x FROM a UNION ALL SELECT * FROM (VALUES (7), (8)) ORDER BY x DESC LIMIT 2 OFFSET 1", "7 2"),
+            // The first part gives the names and the collations.
+            ("n FROM (SELECT x AS n FROM a UNION SELECT y FROM b) ORDER BY n LIMIT 2", "NULL 1"),
+            ("count(*) FROM (SELECT t FROM a UNION SELECT 'Q')", "3"),
+            ("count(*) FROM (SELECT 'Q' UNION SELECT +t FROM a)", "3"),
+        ])?
+        for (query, part) in [("1 UNION SELECT 1, 2", "same number"), ("x FROM a UNION SELECT y FROM b ORDER BY x + 1", "ORDER BY")] { assert why_not(mut db, "SELECT $query")?.contains(part) }
+    }
+}

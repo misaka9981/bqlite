@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 4, 5a, and 5b.
+Done: blocks 1 to 5.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -222,11 +222,23 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 
 ### 5c: joins, aggregates, and subqueries
 
+| File | Owns |
+|---|---|
+| `src/exec/from.blood` | The tables of `FROM`, and where each condition runs. `join_steps` is the place where a plan for a join is chosen |
+| `src/exec/join.blood` | Nested loops |
+| `src/exec/group.blood` | Groups and aggregate functions |
+| `src/exec/subquery.blood` | Queries inside an expression |
+| `src/exec/scope.blood`, `range.blood`, `build.blood` | What a name means, rowid ranges, and the operators with their `EXPLAIN` texts |
+| `tests/compare_queries.py` | Random queries with all of this |
+
 - **Joins** are nested loops: for each row on the left, all rows on the right. Inner, cross, and left joins. Block 10 adds hash joins.
 - **Aggregates:** `count`, `sum`, `total`, `avg`, `min`, `max`, `group_concat`, with `DISTINCT`, `GROUP BY`, and `HAVING`. Groups come from sorted input, as in SQLite.
 - **Subqueries** as a value, in `IN`, in `EXISTS`, and in `FROM`. One that uses columns of the outer query runs again for each outer row. One that does not runs once.
 - **`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`.**
-- **Not covered:** views, window functions, `WITH`. A sort and a group keep all rows in memory.
+- **A condition runs as early as it can:** at the first table where all its values are there. After an outer join it must wait, because it would only remove the partner of a row and not the row.
+- **The right side of a join** stays in memory if nothing on it depends on the left row. Without that, `select4.test` took 116 seconds instead of 26.
+- **Measured:** 152,553 of the 154,705 public queries are right and none is wrong. 1,576 need views, triggers, or a later block. 576 join more than 16 tables and do not run, because in the written order they would need about 10^22 rows. Block 10 chooses the order.
+- **Not covered:** views, window functions, `WITH`, `FILTER`, an aggregate over the rows of an outer query. A sort and a group keep all rows in memory. Without `ORDER BY`, the rows of a `UNION` come in another order than in sqlite3.
 
 ## Block 6: types and constraints
 

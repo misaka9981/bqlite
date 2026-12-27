@@ -128,7 +128,8 @@ pub enum ResultColumn {
     All,
     /// `people.*`
     AllOf(Name),
-    One { value: Expr, alias: Option<Name> },
+    /// `text` is the expression as written. It names a column without an alias.
+    One { value: Expr, alias: Option<Name>, text: str },
 }
 
 /// Tables joined from left to right.
@@ -297,7 +298,9 @@ impl Show for Expr {
             .Cast { value, type_name } => "CAST($value AS $type_name)",
             .Collate { value, collation } => "($value COLLATE $collation)",
             .Function { name, distinct, arguments } => {
-                if is_clock(name) { "$name" } else { "$name(${flag("DISTINCT ", distinct)}${commas(arguments)})" }
+                // `count()` is the same, but nobody writes it.
+                let inside = if arguments.is_empty() && std.text.eq_ignore_ascii_case(name.text, "count") { "*" } else { commas(arguments) }
+                if is_clock(name) { "$name" } else { "$name(${flag("DISTINCT ", distinct)}$inside)" }
             }
         })
     }
@@ -329,12 +332,15 @@ impl Show for Select {
     fn show(x: Self, mut s: str) {
         s.push("${x.first}")
         for compound in x.rest {
-            let op = match compound.op { .Union => "UNION", .UnionAll => "UNION ALL", .Intersect => "INTERSECT", .Except => "EXCEPT" }
-            s.push(" $op ${compound.part}")
+            s.push(" ${compound.op} ${compound.part}")
         }
         if !x.order_by.is_empty() { s.push(" ORDER BY ${commas(x.order_by)}") }
         if x.limit is .Some(limit) { s.push(" LIMIT ${limit.count}${after(" OFFSET ", limit.offset)}") }
     }
+}
+
+impl Show for CompoundOp {
+    fn show(x: Self, mut s: str) { s.push(match x { .Union => "UNION", .UnionAll => "UNION ALL", .Intersect => "INTERSECT", .Except => "EXCEPT" }) }
 }
 
 impl Show for SelectPart {
@@ -354,7 +360,7 @@ impl Show for ResultColumn {
         s.push(match x {
             .All => "*",
             .AllOf(table) => "$table.*",
-            .One { value, alias } => "$value${after(" AS ", alias)}",
+            .One { value, alias, .. } => "$value${after(" AS ", alias)}",
         })
     }
 }

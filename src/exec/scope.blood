@@ -1,0 +1,173 @@
+namespace bqlite
+
+// Which names an expression can use, and where their values are.
+//
+// While a query runs, its row is one long list of values: first those of the outer queries, then those of each table
+// in FROM, from left to right. So a column has one position, no matter which step of the plan asks for it.
+
+/// The names of one query. A query inside another one has its own scope, and looks into the outer ones too.
+pub struct Scope {
+    pub tables: Vec<ScopeTable>,
+    /// The names that `AS` gives to result columns. A column of a table comes first.
+    pub aliases: Vec<Alias>,
+    /// The aggregate functions of the query, by their text. The operator `Group` puts their results after the columns.
+    pub calls: Vec<(str, Bound)>,
+    /// The position of the first value, and the one after the last value.
+    pub first: u64,
+    pub end: u64,
+    /// A query in FROM does not see the tables next to it.
+    pub hidden: bool,
+    /// Whether an expression used a name of an outer query.
+    pub uses_outer: bool,
+    /// The first value that was used so far, and the position after the last one. A condition can run as soon as these
+    /// values are there. See `Planner.conditions`.
+    pub least: u64,
+    pub needs: u64,
+}
+
+pub struct ScopeTable {
+    pub name: str,
+    pub columns: Vec<ScopeColumn>,
+    /// The position of the rowid. Only real tables have one.
+    pub rowid: Option<u64>,
+    /// The columns that USING or NATURAL joins with the tables before.
+    pub shared: Vec<Shared>,
+}
+
+pub struct ScopeColumn { pub name: str, pub affinity: Option<Affinity>, pub collation: Option<Collation>, pub at: u64 }
+
+pub struct Shared { pub name: str, pub kind: JoinKind }
+
+pub struct Alias { pub name: str, pub value: Expr }
+
+pub fn Scope.new(first: u64) -> Scope { Scope { tables: [], aliases: [], calls: [], first, end: first, hidden: false, uses_outer: false, least: std.u64.MAX, needs: 0 } }
+
+/// Adds a table after the others. The values of its rows are its columns and then the rowid.
+pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
+    let first = scope.end
+    let rowid = first + schema.columns.len()
+    let columns: Vec<ScopeColumn> = []
+    for i in 0..schema.columns.len() {
+        let column = schema.columns[i]
+        // The column INTEGER PRIMARY KEY is the rowid under another name.
+        let at = if schema.rowid_column == .Some(i) { rowid } else { first + i }
+        columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), at })
+    }
+    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), shared: [] })
+    scope.end = rowid + 1
+}
+
+pub fn ScopeTable.find(table: ScopeTable, name: str) -> Option<ScopeColumn> {
+    for column in table.columns { if std.text.eq_ignore_ascii_case(column.name, name) { return .Some(column.clone()) } }
+    .None
+}
+
+/// How the table shares the column with the tables before it, if it does.
+pub fn ScopeTable.shares(table: ScopeTable, name: str) -> Option<JoinKind> {
+    for shared in table.shared { if std.text.eq_ignore_ascii_case(shared.name, name) { return .Some(shared.kind) } }
+    .None
+}
+
+/// Finds the column that a name means. More than one column is the answer only after a FULL JOIN with USING:
+/// then the first one that is not NULL counts.
+pub fn find_columns(tables: [ScopeTable], prefix: Option<Name>, name: str) -> Vec<ScopeColumn> fails { Refused } {
+    let found: Vec<ScopeColumn> = []
+    for table in tables {
+        if prefix is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, table.name) { continue }
+        let .Some(column) = table.find(name) else { continue }
+        if !found.is_empty() {
+            match table.shares(name) {
+                .None => fail ambiguous(prefix, name),
+                // A RIGHT JOIN always has a row of the right table, and the others always have one of the left table.
+                .Some(.Right) => found.clear(),
+                .Some(.Full) => {}
+                .Some(_) => continue,
+            }
+        }
+        found.push(column)
+    }
+    if found.is_empty() && is_rowid_name(name) {
+        for table in tables {
+            if prefix is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, table.name) { continue }
+            let .Some(at) = table.rowid else { continue }
+            if !found.is_empty() { fail ambiguous(prefix, name) }
+            found.push(ScopeColumn { name: name.clone(), affinity: .Some(.Integer), collation: .None, at })
+        }
+    }
+    found
+}
+
+pub fn ambiguous(prefix: Option<Name>, name: str) -> Refused {
+    let full = if prefix is .Some(table) { "${table.text}.$name" } else { name.clone() }
+    Refused { reason: "ambiguous column name: $full. More than one table has it" }
+}
+
+/// The meaning of a column that `find_columns` found.
+pub fn bound_columns(found: Vec<ScopeColumn>) -> Bound {
+    let bounds = [Bound { formula: .Column(column.at), affinity: column.affinity, chosen: .None, declared: column.collation } for column in found]
+    if bounds.len() == 1 { bounds[0].clone() } else { call_of(.Coalesce, bounds) }
+}
+
+// --- Names in an expression ---
+
+/// The number of the scope whose expression is being read.
+fn Planner.here(p: Planner) -> u64 {
+    let level = p.scopes.len() - 1
+    while level > 0 && p.scopes[level].hidden { level -= 1 }
+    level
+}
+
+/// Finds a name, from the innermost query outwards. In each query a column comes first, then the rowid, then an alias.
+/// The special meanings come last.
+fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound fails { Refused } {
+    let level = p.scopes.len()
+    while level > 0 {
+        level -= 1
+        if p.scopes[level].hidden { continue }
+        let found = find_columns(p.scopes[level].tables, prefix, name.text)?
+        if !found.is_empty() {
+            for column in found {
+                p.scopes[level].least = std.num.min(p.scopes[level].least, column.at)
+                p.scopes[level].needs = std.num.max(p.scopes[level].needs, column.at + 1)
+            }
+            for inner in level + 1..p.scopes.len() { p.scopes[inner].uses_outer = true }
+            return bound_columns(found)
+        }
+        if prefix.is_some() { continue }
+        for i in 0..p.scopes[level].aliases.len() {
+            if std.text.eq_ignore_ascii_case(p.scopes[level].aliases[i].name, name.text) { return p.bind_alias(level, i)? }
+        }
+    }
+    if prefix is .Some(table) { fail Refused { reason: "there is no column ${table.text}.${name.text}" } }
+    if name.quotes == .Double { return plain(.Constant(.Text(name.text.clone())), []) }
+    if truth_word(name) is .Some(truth) { return plain(.Constant(.Integer(if truth { 1 } else { 0 })), []) }
+    fail Refused { reason: "there is no column ${name.text}" }
+}
+
+/// The expression behind an alias sees only the names of its own query, and no aliases.
+fn Planner.bind_alias(mut p: Planner, level: u64, i: u64) -> Bound fails { Refused } {
+    let aliases = std.mem.take(mut p.scopes[level].aliases)
+    let hidden = [scope.hidden for scope in p.scopes]
+    for inner in level + 1..p.scopes.len() { p.scopes[inner].hidden = true }
+    let bound = p.bind(aliases[i].value)?
+    for inner in level + 1..p.scopes.len() { p.scopes[inner].hidden = hidden[inner] }
+    p.scopes[level].aliases = aliases
+    bound
+}
+
+/// Whether the expression is the word `true` or `false`. They are 1 and 0, but only without quotes, and only if no column has this name.
+fn Planner.is_truth(p: Planner, expr: Expr) -> Option<bool> {
+    if expr is .Collate { value, .. } { return p.is_truth(value) }
+    let .Column { table: .None, name } = expr else { return .None }
+    for scope in p.scopes {
+        let found = try { find_columns(scope.tables, .None, name.text)? } catch { Refused { .. } => return .None }
+        if !scope.hidden && !found.is_empty() { return .None }
+    }
+    truth_word(name)
+}
+
+fn truth_word(name: Name) -> Option<bool> {
+    if name.quotes != .None { return .None }
+    if std.text.eq_ignore_ascii_case(name.text, "true") { return .Some(true) }
+    if std.text.eq_ignore_ascii_case(name.text, "false") { .Some(false) } else { .None }
+}
