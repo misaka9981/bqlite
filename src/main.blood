@@ -1,0 +1,44 @@
+namespace bqlite
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 3 && args[0] == "create" { return run_create(args[1], args[2])? }
+        if args.len() == 2 && args[0] == "info" { return run_info(args[1])? }
+        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH")
+        2
+    }
+}
+
+/// Returns the exit status: 0 for success, 1 for failure.
+fn run_create(dir: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    try { create(dir, name)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => {
+            std.sys.Stdio.eprintln("$path already exists, and it was not changed. Choose another name, or move that file away first.")
+            return 1
+        },
+        e => {
+            std.sys.Stdio.eprintln("cannot create $path: ${e.kind}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("created $path\n")?
+    0
+}
+
+/// Returns the exit status: 0 for success, 1 for failure.
+fn run_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = try { read_header(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot read $path: $kind")
+            return 1
+        },
+        reason => {
+            std.sys.Stdio.eprintln("$path is not a SQLite database: $reason")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("page size ${h.page_size}, reserved ${h.reserved}, change counter ${h.change_counter}, pages ${h.page_count}\n")?
+    0
+}

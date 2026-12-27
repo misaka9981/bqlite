@@ -1,0 +1,36 @@
+namespace bqlite
+
+const NEW_PAGE_SIZE: u32 = 4096
+
+/// The only page of an empty database: the file header, then a table page with no rows.
+fn first_page() -> std.bytes.Bytes {
+    let header = encode(Header { page_size: NEW_PAGE_SIZE, reserved: 0, change_counter: 1, page_count: 1 })
+    let page = std.bytes.Bytes.zeroed(NEW_PAGE_SIZE.to_u64())
+    page.copy_from_slice(0, header.view_of(), 0, HEADER_SIZE)
+    // 13 marks a page that holds table rows.
+    page.copy_from_slice(100, [13], 0, 1)
+    // Rows fill the page from its end towards its start. With no rows, they start at the end.
+    page.put_u16_be(105, NEW_PAGE_SIZE.to_u16())
+    page
+}
+
+/// Creates the empty database `name` in the folder `dir`. Fails if that file exists.
+/// After this returns, a power loss cannot undo it.
+pub fn create(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(std.path.join(dir, name), std.sys.OpenHow.ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, first_page().view_of())?
+    // The first sync makes the bytes durable.
+    std.sys.Fs.sync(file, std.os.SyncMode.Stable)?
+    // The file's name is stored in the folder, so the folder needs its own sync.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+/// Reads the header of the database file at `path`.
+pub fn read_header(path: str) -> Header needs { std.sys.Fs } fails { std.sys.IoError, BadHeader } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let bytes = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(file, 0, HEADER_SIZE, mut bytes)?
+    decode(bytes.view_of())?
+}

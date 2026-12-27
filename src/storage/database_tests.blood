@@ -1,0 +1,68 @@
+namespace bqlite
+
+/// The 28 bytes of a new database that are not zero, as (position, value).
+priv fn nonzero_bytes() -> Vec<(u64, u8)> {
+    [
+        // The signature: "SQLite format 3".
+        (0, 'S'), (1, 'Q'), (2, 'L'), (3, 'i'), (4, 't'), (5, 'e'), (6, ' '), (7, 'f'),
+        (8, 'o'), (9, 'r'), (10, 'm'), (11, 'a'), (12, 't'), (13, ' '), (14, '3'),
+        // Page size 4096, versions 1 and 1, and the three fixed values.
+        (16, 0x10), (18, 1), (19, 1), (21, 64), (22, 32), (23, 32),
+        // Change counter, page count, schema format, UTF-8, and the change that wrote the page count.
+        (27, 1), (31, 1), (47, 4), (59, 1), (95, 1),
+        // A table page with no rows, and rows start at 4096.
+        (100, 13), (105, 0x10),
+    ]
+}
+
+test "a new database has exactly these bytes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let expected = Vec.filled<u8>(4096, 0)
+        for pair in nonzero_bytes() { expected[pair.0] = pair.1 }
+        assert std.sys.Fs.read("/data/a.db")? == expected
+    }
+}
+
+test "read_header reads what create wrote" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        assert read_header("/data/a.db")? == Header { page_size: 4096, reserved: 0, change_counter: 1, page_count: 1 }
+    }
+}
+
+test "create does not replace an existing file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/a.db", "keep me")?
+        let refused = try { create("/data", "a.db")?; false } catch {
+            std.sys.IoError { kind, .. } => kind == .Exists,
+        }
+        assert refused
+        assert std.sys.Fs.read_text("/data/a.db")? == "keep me"
+    }
+}
+
+test "a created database survives a power loss" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let missing: u64 = 0
+        let damaged: u64 = 0
+        // Each seed is a different choice of which unsynced writes reach the disk.
+        for seed in 0..64 {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sys.Fs.make_dir_all("/data")?
+            create("/data", "a.db")?
+            std.sim.Disk.crash(seed)
+            if !std.sys.Fs.exists("/data/a.db")? {
+                missing += 1
+            } else if std.sys.Fs.read("/data/a.db")? != first_page().into_vec() {
+                damaged += 1
+            }
+        }
+        dbg("64 power losses: missing=$missing damaged=$damaged")
+        assert missing == 0
+        assert damaged == 0
+    }
+}

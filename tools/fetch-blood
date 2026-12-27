@@ -1,0 +1,17 @@
+#!/bin/bash
+# Download the pinned Blood release for macOS arm64 into .toolchain/, after checking its SHA-256.
+set -euo pipefail
+VERSION=$(sed -n 's/^VERSION=//p' "$(dirname "${BASH_SOURCE[0]}")/blood")
+T="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/.toolchain"
+FILE=blood-$VERSION-macos-arm64.tar.gz
+URL=https://github.com/anomalyco/blood/releases/download/v$VERSION
+if [ -x "$T/blood-$VERSION/blood" ]; then echo "Blood $VERSION is already installed."; exit 0; fi
+mkdir -p "$T"
+W=$(mktemp -d "$T/fetch.XXXXXX"); trap 'rm -rf "$W"' EXIT
+curl -fSL --no-progress-meter --retry 8 --retry-all-errors -o "$W/$FILE" "$URL/$FILE"
+curl -fsSL --retry 8 --retry-all-errors -o "$W/SHA256SUMS.txt" "$URL/SHA256SUMS.txt"
+(cd "$W" && grep " [ *]*$FILE\$" SHA256SUMS.txt | shasum -a 256 -c -)
+mkdir "$W/out" && tar -xzf "$W/$FILE" -C "$W/out"
+# The archive holds either one folder or the files themselves.
+if [ -x "$W/out/blood" ]; then mv "$W/out" "$T/blood-$VERSION"; else mv "$W/out"/*/ "$T/blood-$VERSION"; fi
+"$T/blood-$VERSION/blood" --version

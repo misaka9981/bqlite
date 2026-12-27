@@ -1,0 +1,49 @@
+namespace bqlite
+
+const EXAMPLE: Header = Header { page_size: 4096, reserved: 0, change_counter: 7, page_count: 300 }
+
+/// A valid header with the byte at `at` replaced.
+priv fn with_byte(at: u64, value: u8) -> std.bytes.Bytes {
+    let bytes = encode(EXAMPLE)
+    bytes.copy_from_slice(at, [value], 0, 1)
+    bytes
+}
+
+/// The reason `decode` refuses `bytes`, or `None` when it accepts them.
+priv fn refusal(bytes: [u8]) -> Option<BadHeader> {
+    try { let _ = decode(bytes)?; Option.None } catch { reason => Option.Some(reason) }
+}
+
+test "decode gives back what encode wrote" {
+    assert decode(encode(EXAMPLE).view_of())? == EXAMPLE
+    let largest = Header { page_size: 65536, reserved: 12, change_counter: 4000000000, page_count: 1 }
+    assert decode(encode(largest).view_of())? == largest
+}
+
+test "page size 65536 is stored as 1" {
+    let bytes = encode(EXAMPLE)
+    bytes.put_u16_be(16, 1)
+    assert decode(bytes.view_of())?.page_size == 65536
+}
+
+test "decode accepts reserved bytes" {
+    assert decode(with_byte(20, 12).view_of())?.reserved == 12
+}
+
+test "decode refuses a bad header with its own reason" {
+    assert refusal(encode(EXAMPLE).view_of()[0..99]) == .Some(.TooShort { got: 99 })
+    assert refusal(with_byte(0, 'X').view_of()) == .Some(.WrongSignature)
+    // 0x0300 is 768, between two powers of two. 0x0100 is 256, a power of two that is too small.
+    assert refusal(with_byte(16, 0x03).view_of()) == .Some(.BadPageSize { stored: 768 })
+    assert refusal(with_byte(16, 0x01).view_of()) == .Some(.BadPageSize { stored: 256 })
+    assert refusal(with_byte(16, 0x00).view_of()) == .Some(.BadPageSize { stored: 0 })
+    assert refusal(with_byte(19, 3).view_of()) == .Some(.UnknownReadVersion { version: 3 })
+    assert refusal(with_byte(21, 65).view_of()) == .Some(.WrongFixedBytes)
+}
+
+test "decode refuses a page with less than 480 usable bytes" {
+    let bytes = encode(Header { page_size: 512, reserved: 32, change_counter: 1, page_count: 1 })
+    assert refusal(bytes.view_of()) == .None
+    bytes.copy_from_slice(20, [33], 0, 1)
+    assert refusal(bytes.view_of()) == .Some(.TooManyReserved { reserved: 33 })
+}

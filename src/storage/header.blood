@@ -1,0 +1,84 @@
+namespace bqlite
+
+pub const HEADER_SIZE: u64 = 100
+
+/// The fields of the 100-byte file header that change or that other code needs.
+@derive(Copy, Eq, Show)
+pub struct Header {
+    /// Bytes in one page: a power of two from 512 to 65536.
+    pub page_size: u32,
+    /// Bytes at the end of every page that stay unused.
+    pub reserved: u8,
+    /// How many times the file was changed.
+    pub change_counter: u32,
+    /// How many pages the file has.
+    pub page_count: u32,
+}
+
+/// Why some bytes are not a valid header.
+@derive(Copy, Eq)
+pub enum BadHeader {
+    TooShort { got: u64 },
+    WrongSignature,
+    BadPageSize { stored: u16 },
+    TooManyReserved { reserved: u8 },
+    UnknownReadVersion { version: u8 },
+    WrongFixedBytes,
+}
+
+impl Show for BadHeader {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .TooShort { got } => "the file has only $got of the 100 header bytes",
+            .WrongSignature => "the file does not start with \"SQLite format 3\"",
+            .BadPageSize { stored } => "the stored page size $stored is not a power of two from 512 to 32768, or 1 for 65536",
+            .TooManyReserved { reserved } => "$reserved reserved bytes leave less than 480 usable bytes in a page",
+            .UnknownReadVersion { version } => "the file needs read version $version, but only 1 and 2 exist",
+            .WrongFixedBytes => "bytes 21 to 23 are not 64, 32, 32",
+        })
+    }
+}
+
+/// Turns a header into its 100 bytes. Numbers are big-endian: the high byte comes first.
+pub fn encode(h: Header) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.zeroed(HEADER_SIZE)
+    // The signature is these 15 letters and one zero byte.
+    bytes.copy_from_str(0, "SQLite format 3", 0, 15)
+    // 65536 does not fit in two bytes, so the format stores it as 1.
+    let stored_size: u16 = if h.page_size == 65536 { 1 } else { h.page_size.to_u16() }
+    bytes.put_u16_be(16, stored_size)
+    // Write version 1, read version 1, reserved bytes, then three values the format fixes.
+    bytes.copy_from_slice(18, [1, 1, h.reserved, 64, 32, 32], 0, 6)
+    bytes.put_u32_be(24, h.change_counter)
+    bytes.put_u32_be(28, h.page_count)
+    // Schema format 4, the current one.
+    bytes.put_u32_be(44, 4)
+    // Text is UTF-8.
+    bytes.put_u32_be(56, 1)
+    // The change that wrote the page count. SQLite ignores the count if this is not the change counter.
+    bytes.put_u32_be(92, h.change_counter)
+    bytes
+}
+
+/// Reads a header from the first 100 bytes of a file, or says why it is not one.
+pub fn decode(bytes: [u8]) -> Header fails { BadHeader } {
+    if bytes.len() < HEADER_SIZE { fail .TooShort { got: bytes.len() } }
+    if bytes[0..16] != b"SQLite format 3\0" { fail .WrongSignature }
+
+    let stored = std.bytes.load_u16_be(bytes, 16)
+    let page_size: u32 = if stored == 1 { 65536 } else { stored.to_u32() }
+    // A power of two has a single 1 bit, so it shares no bit with the number below it.
+    if page_size < 512 || page_size & (page_size - 1) != 0 { fail .BadPageSize { stored } }
+
+    let reserved = bytes[20]
+    if page_size - reserved.to_u32() < 480 { fail .TooManyReserved { reserved } }
+    if bytes[19] != 1 && bytes[19] != 2 { fail .UnknownReadVersion { version: bytes[19] } }
+    if bytes[21..24] != [64, 32, 32] { fail .WrongFixedBytes }
+
+    Header {
+        page_size,
+        reserved,
+        change_counter: std.bytes.load_u32_be(bytes, 24),
+        page_count: std.bytes.load_u32_be(bytes, 28),
+    }
+}

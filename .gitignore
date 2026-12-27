@@ -1,0 +1,19 @@
+# Research notes, prototypes, and the toolchain
+/.scratch/
+/.toolchain
+# Lesson pages and their data
+/lessons/
+
+# Files that programs create
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+__pycache__/
+.DS_Store
+
+# Build output
+.blood/
+*.o
+*.obj
+/bqlite

@@ -1,0 +1,13 @@
+#!/bin/bash
+# Run the pinned Blood release from .toolchain/.
+# Blood keeps its cache under HOME and refuses a cache inside the checkout, so it gets a folder of its own.
+VERSION=0.0.24
+T="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)/.toolchain"
+[ -d "$T" ] && T=$(cd "$T" && pwd -P)
+if [ ! -x "$T/blood-$VERSION/blood" ]; then
+  echo "Blood $VERSION is not installed here. Run tools/fetch-blood first." >&2
+  exit 1
+fi
+CACHE="${XDG_CACHE_HOME:-$HOME/Library/Caches}/bqlite-blood"
+mkdir -p "$CACHE"
+HOME="$CACHE" exec "$T/blood-$VERSION/blood" "$@"
