@@ -31,8 +31,8 @@ priv fn Act.run(act: Act, mut db: Pager) needs { std.sys.Fs } fails { std.sys.Io
             let _ = run(mut db, "UPDATE numbers SET n = n + 1")?
             db.commit()?
         }
-        .Checkpoint => { let _ = db.checkpoint(false)? }
-        .Empty => { let _ = db.checkpoint(true)? }
+        .Checkpoint => { let _ = db.checkpoint(.Passive)? }
+        .Empty => { let _ = db.checkpoint(.Truncate)? }
         .UseLog => db.use_log(true)?,
         .UseJournal => db.use_log(false)?,
         .Reopen => {
@@ -88,7 +88,7 @@ priv fn number_after_restart() -> Option<i64> needs { std.sys.Fs } fails { std.s
 }
 
 /// Ends the program without its last checkpoint, as `kill -9` does.
-priv fn Pager.kill(move db: Pager) needs { std.sys.Fs } {
+fn Pager.kill(move db: Pager) needs { std.sys.Fs } {
     let Pager { file, wal, .. } = move db
     wal.close()
     std.sys.Fs.close_quiet(move file)
@@ -195,7 +195,7 @@ priv fn leave_log(acts: [Act]) -> u64 needs { std.sys.Fs } fails { std.sys.IoErr
     let db = Pager.open(SCHOOL)?
     defer db.kill()
     for act in acts { act.run(mut db)? }
-    db.wal.frames
+    db.wal.now.frames
 }
 
 // The new commit writes over two old ones. If only its end reached the disk, the first old commit would count again,
@@ -225,7 +225,7 @@ test "old frames behind the end of a new log do not count" {
         let db = Pager.open(SCHOOL)?
         defer db.close()
         assert number_shown(mut db)? == .Some(4)
-        assert db.wal.frames == new_frames
+        assert db.wal.now.frames == new_frames
     }
 }
 
@@ -240,7 +240,7 @@ priv fn commit_fails(file: Vec<u8>, acts: [Act], faults: std.sim.SimFsFaults) ->
         for act in acts { act.run(mut db)? }
         before = number_shown(mut db)?
         std.sim.Disk.faults(faults)
-        let failed = try { Act.Commit.run(mut db)?; false } catch { Refused { .. } => true, _ => ? }
+        let failed = try { Act.Commit.run(mut db)?; false } catch { std.sys.IoError { .. } | Refused { .. } => true }
         std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
         if !failed { return false }
         assert !db.in_transaction()
@@ -260,7 +260,7 @@ priv fn commit_after_failure(file: Vec<u8>, faults: std.sim.SimFsFaults) needs {
     defer db.close()
     Act.Commit.run(mut db)?
     std.sim.Disk.faults(faults)
-    let failed = try { Act.Commit.run(mut db)?; false } catch { Refused { .. } => true, _ => ? }
+    let failed = try { Act.Commit.run(mut db)?; false } catch { std.sys.IoError { .. } | Refused { .. } => true }
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     Act.Commit.run(mut db)?
     assert number_shown(mut db)? == .Some(if failed { 2 } else { 3 })
@@ -286,24 +286,6 @@ test "with a log, a commit that fails leaves the old state" {
     }
 }
 
-test "a log keeps other programs away until its program ends" {
-    let file = numbered_file(true, 4096)
-    provide { std.sys.MemFs } {
-        put_back(file)?
-        let other = Pager.open(SCHOOL)?
-        defer other.close()
-        {
-            let db = Pager.open(SCHOOL)?
-            defer db.close()
-            Act.Commit.run(mut db)?
-            assert !db.in_transaction()
-            assert try { other.begin()?; false } catch { Refused { .. } => true, _ => ? }
-        }
-        assert !std.sys.Fs.exists(SCHOOL_LOG)?
-        assert number_shown(mut other)? == .Some(1)
-    }
-}
-
 test "a commit that makes the log long copies it into the file" {
     let file = numbered_file(true, 4096)
     provide { std.sys.MemFs } {
@@ -313,13 +295,13 @@ test "a commit that makes the log long copies it into the file" {
         db.begin()?
         let _ = run(mut db, "INSERT INTO rows VALUES ('${"x".repeat(1000 * 4096)}')")?
         db.commit()?
-        assert db.wal.frames >= LONG_LOG
+        assert db.wal.now.frames >= LONG_LOG
         assert std.sys.Fs.read(SCHOOL)?.len() > 1000 * 4096
         // The next commit starts the log again.
         db.begin()?
         let _ = run(mut db, "UPDATE numbers SET n = 5")?
         db.commit()?
-        assert db.wal.frames < 5
+        assert db.wal.now.frames < 5
     }
 }
 
@@ -372,10 +354,12 @@ test "log images hold every kind of power loss" {
             let step: u64 = 1
             loop {
                 let ending = story.play(file, step, step)?
-                if std.sim.Disk.run(.Dump)? is .Files { files } {
+                if std.sim.Disk.run(.Dump)? is .Files { files: all } {
+                    // The first program after a power loss empties the index, so images that differ only there are the same.
+                    let files = [file.clone() for file in all if !file.0.ends_with("-shm")]
                     let known = false
                     for image in images { if image.0.finished == ending.finished && image.1 == files { known = true } }
-                    if !known { images.push((ending, files.clone())) }
+                    if !known { images.push((ending, move files)) }
                 }
                 if ending.all_done { break }
                 step += 1

@@ -8,15 +8,20 @@ const CACHE_BYTES: u64 = 2048000
 /// Copies of pages, exactly as they are in the file. A changed page is not here: it stays in
 /// `Pager.changed` until the commit has written it.
 ///
-/// The copies are valid as long as the change counter of the file is `counter`.
+/// The copies are valid as long as the database is in the state `of`.
 struct Cache {
     slots: Vec<Slot>,
     /// Which slot has a page.
     places: Map<u32, u64>,
     /// The slot that `put` looks at next when it needs one.
     hand: u64,
-    counter: u32,
+    of: FileState,
 }
+
+/// What tells whether another program changed the database: the change counter in the header of the file. A commit to a
+/// log does not raise that counter, so with a log it is the snapshot.
+@derive(Copy, Eq)
+enum FileState { Counter(u32), Log(Snapshot) }
 
 struct Slot {
     number: u32,
@@ -25,7 +30,7 @@ struct Slot {
     used: bool,
 }
 
-fn Cache.new(counter: u32) -> Cache { Cache { slots: [], places: Map.new(), hand: 0, counter } }
+fn Cache.new(of: FileState) -> Cache { Cache { slots: [], places: Map.new(), hand: 0, of } }
 
 fn Cache.get(mut cache: Cache, number: u32) -> Option<std.bytes.Bytes> {
     let .Some(place) = cache.places.get_cloned(number) else { return .None }

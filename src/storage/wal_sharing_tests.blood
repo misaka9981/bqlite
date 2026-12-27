@@ -1,0 +1,602 @@
+namespace bqlite
+
+// Several programs in one process, on a file system in memory. Each `Pager` has its own open files, so their locks refuse each
+// other as those of two processes do. The database is a number: pages 2, 3, and 4 are full of it. A commit adds 1. So a page
+// from another commit, or a lost one, shows at once.
+
+const SMALL_PAGE: u64 = 512
+
+priv fn number_page(n: u8) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(Vec.filled<u8>(SMALL_PAGE, n)) }
+
+/// The number is 0, and the file uses a log.
+priv fn make_number() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = encode(Header { page_size: SMALL_PAGE.to_u32(), reserved: 0, change_counter: 1, page_count: 4, first_trunk: 0, free_pages: 0 })
+    file.copy_from_slice(18, [2, 2], 0, 2)
+    while file.len() < 4 * SMALL_PAGE { file.push_byte(0) }
+    put_back(file.into_vec())?
+    for path in [SCHOOL_LOG, "/data/school.db-shm", DONE] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+}
+
+/// The number on one page, or `None` for a mixture.
+priv fn number_on(mut db: Pager, page: u32) -> Option<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = db.read_page(page)?
+    let n = bytes.byte(0)
+    if bytes.view_of() == number_page(n).view_of() { .Some(n) } else { .None }
+}
+
+/// The number that this transaction sees, or `None` for a mixture.
+priv fn number_seen(mut db: Pager) -> Option<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = number_on(mut db, 2)?
+    if number_on(mut db, 3)? == n && number_on(mut db, 4)? == n { n } else { .None }
+}
+
+priv fn write_number(mut db: Pager, n: u8) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.start_writing()?
+    for page in 2u32..5 { db.write_page(page, number_page(n)) }
+}
+
+/// The program ends as it should. Another one takes its place, which did nothing yet.
+priv fn Pager.leave(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError } { std.mem.replace(mut db, Pager.open(SCHOOL)?).close() }
+
+/// The same, but the program ends as with `kill -9`.
+priv fn Pager.die(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError } { std.mem.replace(mut db, Pager.open(SCHOOL)?).kill() }
+
+/// Adds 1 to the number that this program sees.
+priv fn add_one(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.begin()?
+    errdefer db.rollback()
+    let n = number_seen(mut db)?
+    assert n is .Some(_)
+    write_number(mut db, (n ?? 0) + 1)?
+    db.commit()?
+}
+
+/// The number that a new transaction sees.
+priv fn number_now(mut db: Pager) -> Option<u8> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.begin()?
+    defer db.rollback()
+    number_seen(mut db)?
+}
+
+// --- All orders of whole steps ---
+
+@derive(Copy, Eq, Show)
+priv enum Action { Begin, Read, Write, Commit, Rollback, Checkpoint, Truncate, Reopen }
+
+/// What a program must see. `state` counts everything that changes the snapshot in the index.
+@derive(Copy)
+priv struct Sight { active: bool = false, reads: u32 = 0, writes: bool = false, number: u8 = 0, state: u64 = 0 }
+
+@derive(Copy)
+priv struct Truth { number: u8 = 0, state: u64 = 0 }
+
+priv fn Sight.can(e: Sight, step: Action) -> bool {
+    match step {
+        // `Read` and `Write` begin a transaction if there is none.
+        .Begin | .Checkpoint | .Truncate => !e.active,
+        .Read => e.reads < 3,
+        .Write => !e.writes,
+        .Commit => e.writes,
+        .Rollback => e.active,
+        .Reopen => true,
+    }
+}
+
+const ALL_STEPS: [Action; 8] = [.Begin, .Read, .Write, .Commit, .Rollback, .Checkpoint, .Truncate, .Reopen]
+
+/// The steps for the test of all orders. There, each further step makes the test 7 times as long.
+const MAIN_STEPS: [Action; 5] = [.Read, .Write, .Commit, .Checkpoint, .Reopen]
+
+/// How often something happened that these tests are about.
+@derive(Copy)
+priv struct Seen { orders: u64 = 0, old_reads: u64 = 0, busy: u64 = 0, too_old: u64 = 0, stopped: u64 = 0 }
+
+/// Lets one program make a step, and compares what happens with what must happen.
+priv fn make_step(mut db: Pager, step: Action, mut all: Vec<Sight>, me: u64, mut truth: Truth, mut seen: Seen) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let e = all[me]
+    if !e.active && (step == .Begin || step == .Read || step == .Write) {
+        db.begin()?
+        e = Sight { active: true, number: truth.number, state: truth.state }
+    }
+    match step {
+        .Begin => {}
+        .Read => {
+            // A page that this transaction did not read yet. The others come from its cache.
+            assert number_on(mut db, 2 + e.reads)? == .Some(e.number)
+            if e.number < truth.number { seen.old_reads += 1 }
+            e.reads += 1
+        }
+        .Write => {
+            let other_writes = false
+            for i in 0..all.len() { if i != me && all[i].writes { other_writes = true } }
+            let too_old = e.reads > 0 && e.state != truth.state
+            let refusal = try { write_number(mut db, e.number)?; "" } catch { Refused { reason } => reason, _ => ? }
+            if other_writes {
+                assert refusal.contains("is changing the file")
+                seen.busy += 1
+            } else if too_old {
+                assert refusal.contains("changed the file after")
+                seen.too_old += 1
+            } else {
+                assert refusal == ""
+                if e.reads == 0 { e = Sight { active: true, number: truth.number, state: truth.state } }
+                e.writes = true
+                e.number += 1
+                e.reads = 0
+                write_number(mut db, e.number)?
+            }
+        }
+        .Commit => {
+            db.commit()?
+            truth = Truth { number: e.number, state: truth.state + 1 }
+            e = Sight {}
+        }
+        .Rollback => {
+            db.rollback()
+            e = Sight {}
+        }
+        .Checkpoint => {
+            let result = db.checkpoint(.Passive)?
+            assert !result.busy
+            if result.frames is .Some((all_frames, copied)) && copied < all_frames { seen.stopped += 1 }
+        }
+        .Truncate => {
+            let others = false
+            for other in all { if other.active { others = true } }
+            let result = db.checkpoint(.Truncate)?
+            assert others || !result.busy
+            if result.busy { seen.stopped += 1 } else {
+                truth.state += 1
+                assert result.frames == .Some((0, 0))
+            }
+        }
+        .Reopen => {
+            db.leave()?
+            e = Sight {}
+        }
+    }
+    all[me] = e
+}
+
+/// After all programs ended, the next one must find the last commit, and only that.
+priv fn check_end(truth: Truth) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let db = Pager.open(SCHOOL)?
+    defer db.kill()
+    assert number_now(mut db)? == .Some(truth.number)
+    db.leave()?
+    // It was the last one, so the file has everything, and the log is gone.
+    assert !std.sys.Fs.exists(SCHOOL_LOG)? && !std.sys.Fs.exists("/data/school.db-shm")?
+    let file = std.sys.Fs.read(SCHOOL)?
+    assert file[SMALL_PAGE..] == Vec.filled<u8>(3 * SMALL_PAGE, truth.number)
+}
+
+/// Plays the order number `order`: at each point, it chooses one of the steps that are possible there. Returns how many
+/// orders there are with the same first choices, so that the caller can go on behind them.
+priv fn play_order(order: Vec<u64>, mut choices: Vec<u64>, mut seen: Seen) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    make_number()?
+    let one = Pager.open(SCHOOL)?
+    defer one.kill()
+    let two = Pager.open(SCHOOL)?
+    defer two.kill()
+    // Both have the log open, and it has a commit already.
+    add_one(mut one)?
+    let _ = number_now(mut two)?
+    let truth = Truth { number: 1, state: 1 }
+    let all: Vec<Sight> = [Sight {}, Sight {}]
+    choices.clear()
+    for choice in order {
+        let possible: Vec<(u64, Action)> = []
+        for me in 0u64..2 { for step in MAIN_STEPS { if all[me].can(step) { possible.push((me, step)) } } }
+        choices.push(possible.len())
+        let (me, step) = possible[choice]
+        if me == 0 { make_step(mut one, step, mut all, 0, mut truth, mut seen)? } else { make_step(mut two, step, mut all, 1, mut truth, mut seen)? }
+    }
+    one.leave()?
+    two.leave()?
+    check_end(truth)?
+    seen.orders += 1
+}
+
+test "two programs see the right state in every order of five steps" {
+    let seen = Seen {}
+    let order = Vec.filled<u64>(5, 0)
+    let choices: Vec<u64> = []
+    loop {
+        // A new file system each time: one that has seen many files gets slow.
+        provide { std.sys.MemFs } { play_order(order, mut choices, mut seen)? }
+        // The next order: like a number whose digits have different limits.
+        let at = order.len()
+        while at > 0 && order[at - 1] + 1 == choices[at - 1] {
+            at -= 1
+            order[at] = 0
+        }
+        if at == 0 { break }
+        order[at - 1] += 1
+    }
+    dbg("orders: ${seen.orders}, reads of an old state: ${seen.old_reads}, refused: ${seen.busy} busy, ${seen.too_old} too old, checkpoints stopped by a reader: ${seen.stopped}")
+    assert seen.old_reads > 0 && seen.busy > 0 && seen.too_old > 0 && seen.stopped > 0
+}
+
+test "three programs see the right state in long random orders" {
+    let seen = Seen {}
+    for seed in 0..200 {
+        provide { std.sys.MemFs } {
+            make_number()?
+            let rng = std.rand.seeded(seed)
+            let one = Pager.open(SCHOOL)?
+            defer one.kill()
+            let two = Pager.open(SCHOOL)?
+            defer two.kill()
+            let three = Pager.open(SCHOOL)?
+            defer three.kill()
+            let truth = Truth {}
+            let all: Vec<Sight> = [Sight {}, Sight {}, Sight {}]
+            for _ in 0..150 {
+                let me = rng.below(3)
+                let step = ALL_STEPS[rng.below(ALL_STEPS.len())]
+                if !all[me].can(step) { continue }
+                match me {
+                    0 => make_step(mut one, step, mut all, me, mut truth, mut seen)?,
+                    1 => make_step(mut two, step, mut all, me, mut truth, mut seen)?,
+                    _ => make_step(mut three, step, mut all, me, mut truth, mut seen)?,
+                }
+            }
+            // Half of the time, nobody ends as it should, and the next program must repair the index.
+            if seed % 2 == 0 { one.die()?; two.die()?; three.die()? } else { one.leave()?; two.leave()?; three.leave()? }
+            check_end(truth)?
+        }
+    }
+    dbg("reads of an old state: ${seen.old_reads}, refused: ${seen.busy} busy, ${seen.too_old} too old, checkpoints stopped by a reader: ${seen.stopped}")
+    assert seen.old_reads > 100 && seen.busy > 100 && seen.too_old > 100 && seen.stopped > 100
+}
+
+// --- Another program inside a step ---
+
+/// What another program does in the middle of a step. It starts for this and is killed after it.
+@derive(Copy, Eq, Show)
+priv enum Visit { Nothing, Commit, Commits, Checkpoint, CommitAndTruncate, Leave }
+
+/// The file where the visitor writes how many commits it made, and whether the other program stopped it.
+const DONE: str = "/data/done"
+
+priv fn Visit.run(visit: Visit) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = Pager.open(SCHOOL)?
+    defer db.kill()
+    // `Leave` ends as it should, and tries to delete the log. The others are killed.
+    let done: u8 = 0
+    let stopped: u8 = 0
+    try {
+        match visit {
+            .Nothing => {}
+            .Commit | .Leave => { add_one(mut db)?; done += 1 }
+            .Commits => { for _ in 0..3 { add_one(mut db)?; done += 1 } }
+            .Checkpoint => { let _ = db.checkpoint(.Passive)? }
+            .CommitAndTruncate => {
+                add_one(mut db)?
+                done += 1
+                let _ = db.checkpoint(.Truncate)?
+            }
+        }
+    } catch { std.sys.IoError { .. } | Refused { .. } => { stopped = 1 } }
+    if visit == .Leave { db.leave()? } else { db.die()? }
+    std.sys.Fs.write(DONE, [done, stopped])?
+}
+
+/// Before the call number `at` to the file system, the visitor comes. Its own calls go around this layer.
+priv layer Visited(visit: Visit, at: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.read_at(fd, from, len, mut into)? }
+    fn write_at(fd: std.os.Fd, to: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.write_at(fd, to, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.truncate(fd, len)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.lock(fd, how)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.sync(fd, how)? }
+    fn remove(path: str) fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.remove(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.exists(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.open(path, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { knock(calls, visit, at)?; std.sys.Fs.size(fd)? }
+    ..
+}
+
+priv fn knock(calls: view std.sync.Shared<std.sync.Mutex<u64>>, visit: Visit, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now: u64 = 0
+    std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1; now = n })
+    if now == at { visit.run()? }
+}
+
+/// The step that gets a visit.
+@derive(Copy, Eq, Show)
+priv enum VisitedAction { Read, Commit, Checkpoint, Truncate, Leave }
+
+/// What this program did before.
+@derive(Copy, Eq, Show)
+priv enum Before { Nothing, Commits, CommitsAndCheckpoint }
+
+/// How often one program was in the way of the other.
+@derive(Copy)
+priv struct Stopped { steps: u64 = 0, visitors: u64 = 0 }
+
+/// Lets the visitor come at the call number `at` of a step. Afterwards, no commit may be lost or half there.
+/// Returns false if the step had fewer calls.
+priv fn play_visit(before: Before, step: VisitedAction, visit: Visit, at: u64, mut stopped: Stopped) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    make_number()?
+    let db = Pager.open(SCHOOL)?
+    defer db.kill()
+    let truth: u8 = 0
+    if before != .Nothing { for _ in 0..3 { add_one(mut db)?; truth += 1 } }
+    if before == .CommitsAndCheckpoint { let _ = db.checkpoint(.Passive)? }
+    if step == .Read {
+        // Another program reads. It has the log open, but no pages in its cache.
+        db.die()?
+        db.begin()?
+        db.rollback()
+    }
+    let read = Option.Some(truth)
+    provide { Visited(visit, at) } {
+        try {
+            match step {
+                .Read => { read = number_now(mut db)? }
+                .Commit => { add_one(mut db)?; truth += 1 }
+                .Checkpoint => { let _ = db.checkpoint(.Passive)? }
+                .Truncate => { let _ = db.checkpoint(.Truncate)? }
+                .Leave => db.leave()?,
+            }
+        } catch {
+            // Another program was in the way.
+            Refused { .. } | std.sys.IoError { kind: .WouldBlock, .. } => { stopped.steps += 1 }
+            _ => ?
+        }
+    }
+    let came = std.sys.Fs.exists(DONE)?
+    if came {
+        let done = std.sys.Fs.read(DONE)?
+        // The reader sees all of the visitor's commits, some, or none.
+        if step == .Read { assert read is .Some(n) && n >= truth && n <= truth + done[0] }
+        truth += done[0]
+        if done[1] == 1 { stopped.visitors += 1 }
+    }
+    assert !db.in_transaction()
+    assert number_now(mut db)? == .Some(truth)
+    // More commits than before the step, and then a checkpoint. A wrong count of copied frames would leave some of them out.
+    for _ in 0..4 { add_one(mut db)?; truth += 1 }
+    db.leave()?
+    check_end(Truth { number: truth })?
+    came
+}
+
+test "another program can come between any two calls of a step" {
+    let visits: u64 = 0
+    let stopped = Stopped {}
+    for before in [Before.Nothing, .Commits, .CommitsAndCheckpoint] {
+        for step in [VisitedAction.Read, .Commit, .Checkpoint, .Truncate, .Leave] {
+            for visit in [Visit.Commit, .Commits, .Checkpoint, .CommitAndTruncate, .Leave] {
+                let at: u64 = 1
+                provide { std.sys.MemFs } { while play_visit(before, step, visit, at, mut stopped)? { at += 1 } }
+                visits += at - 1
+            }
+        }
+    }
+    dbg("visits: $visits, the visitor was stopped: ${stopped.visitors}, the step was stopped: ${stopped.steps}")
+    assert visits > 1000 && stopped.visitors > 0 && stopped.visitors + stopped.steps < visits * 2 / 3
+}
+
+// SQLite had this bug from 2010 to 2026. The names of the steps are those of https://sqlite.org/wal.html, "The WAL-Reset Bug".
+test "a checkpoint notices that the log started again while it began" {
+    let restarts: u64 = 0
+    let at: u64 = 1
+    provide { std.sys.MemFs } {
+        loop {
+            make_number()?
+            let db = Pager.open(SCHOOL)?
+            defer db.kill()
+            for _ in 0..3 { add_one(mut db)? }
+            // Action 1: a complete checkpoint.
+            assert db.checkpoint(.Passive)? == CheckpointResult { busy: false, frames: .Some((9, 9)) }
+            // Steps 2 to 4: during the second one, another program makes a commit, which starts the log again.
+            provide { Visited(.Commit, at) } { let _ = db.checkpoint(.Passive)? }
+            if !std.sys.Fs.exists(DONE)? { db.leave()?; break }
+            // The log has only the frames of that commit now, and the index may not say that more of them are copied.
+            db.begin()?
+            if db.wal.now.frames == 3 { restarts += 1 }
+            assert db.wal.index()?.copied()? <= db.wal.now.frames
+            db.rollback()
+            // Action 5: more commits, until the log is longer than in step 1. Action 6: the third checkpoint.
+            for _ in 0..4 { add_one(mut db)? }
+            db.leave()?
+            check_end(Truth { number: 8 })?
+            at += 1
+        }
+    }
+    dbg("calls: ${at - 1}, the log started again at $restarts of them")
+    assert restarts > 10
+}
+
+// --- A program that is killed in the middle of a step ---
+
+/// The call number `at` and all after it do nothing, as if the program was killed there.
+priv layer Killed(at: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { count_life(calls, at)?; std.sys.Fs.read_at(fd, from, len, mut into)? }
+    fn write_at(fd: std.os.Fd, to: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { count_life(calls, at)?; std.sys.Fs.write_at(fd, to, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { count_life(calls, at)?; std.sys.Fs.truncate(fd, len)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { count_life(calls, at)?; std.sys.Fs.lock(fd, how)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { count_life(calls, at)?; std.sys.Fs.sync(fd, how)? }
+    ..
+}
+
+priv fn count_life(calls: view std.sync.Shared<std.sync.Mutex<u64>>, at: u64) fails { std.sys.IoError } {
+    let now: u64 = 0
+    std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1; now = n })
+    if now >= at { fail std.sys.IoError { kind: .Other { code: 4 }, path: "" } }
+}
+
+test "a program that is killed at any call does not disturb the others" {
+    let (deaths, saved, repaired) = (0u64, 0u64, 0u64)
+    for before in [Before.Commits, .CommitsAndCheckpoint] {
+        for step in [VisitedAction.Commit, .Checkpoint, .Truncate] {
+            let at: u64 = 1
+            loop {
+                let finished = false
+                provide { std.sys.MemFs } {
+                    make_number()?
+                    let db = Pager.open(SCHOOL)?
+                    defer db.kill()
+                    let reader = Pager.open(SCHOOL)?
+                    defer reader.kill()
+                    for _ in 0..3 { add_one(mut db)? }
+                    if before == .CommitsAndCheckpoint { let _ = db.checkpoint(.Passive)? }
+                    // The other program is in the middle of a transaction.
+                    reader.begin()?
+                    assert number_on(mut reader, 2)? == .Some(3)
+                    provide { Killed(at) } {
+                        finished = try {
+                            match step {
+                                .Commit => add_one(mut db)?,
+                                .Truncate => { let _ = db.checkpoint(.Truncate)? }
+                                _ => { let _ = db.checkpoint(.Passive)? }
+                            }
+                            true
+                        } catch { std.sys.IoError { .. } | Refused { .. } => false }
+                    }
+                    db.die()?
+                    assert number_on(mut reader, 3)? == .Some(3)
+                    assert number_on(mut reader, 4)? == .Some(3)
+                    if reader.wal.index()?.snapshot()? is .None { repaired += 1 }
+                    reader.rollback()
+                    let n = number_now(mut reader)? ?? 99
+                    assert if step != .Commit { n == 3 } else if finished { n == 4 } else { n == 3 || n == 4 }
+                    if step == .Commit && !finished && n == 4 { saved += 1 }
+                    add_one(mut reader)?
+                    reader.leave()?
+                    check_end(Truth { number: n + 1 })?
+                }
+                if finished { break }
+                deaths += 1
+                at += 1
+            }
+        }
+    }
+    dbg("killed: $deaths times, the commit counted already: $saved, half a header in the index: $repaired")
+    assert deaths > 100 && repaired > 0
+}
+
+// --- Rules of the index ---
+
+test "the log grows while a reader needs it, and starts again after that" {
+    provide { std.sys.MemFs } {
+        make_number()?
+        let db = Pager.open(SCHOOL)?
+        defer db.kill()
+        let reader = Pager.open(SCHOOL)?
+        defer reader.kill()
+        add_one(mut db)?
+        reader.begin()?
+        for _ in 0..20 {
+            add_one(mut db)?
+            // The reader looks at 3 frames, so the checkpoint stops there.
+            let result = db.checkpoint(.Passive)?
+            assert !result.busy && result.frames is .Some((_, 3))
+        }
+        assert db.checkpoint(.Full)? == CheckpointResult { busy: true, frames: .Some((63, 3)) }
+        assert number_seen(mut reader)? == .Some(1)
+        reader.rollback()
+        assert db.checkpoint(.Full)? == CheckpointResult { busy: false, frames: .Some((63, 63)) }
+        add_one(mut db)?
+        assert db.wal.now.frames == 3
+        reader.leave()?
+        db.leave()?
+    }
+}
+
+test "the log of a program that still reads is not deleted" {
+    provide { std.sys.MemFs } {
+        make_number()?
+        let db = Pager.open(SCHOOL)?
+        defer db.kill()
+        let reader = Pager.open(SCHOOL)?
+        defer reader.kill()
+        add_one(mut db)?
+        reader.begin()?
+        db.leave()?
+        assert std.sys.Fs.exists(SCHOOL_LOG)?
+        assert number_seen(mut reader)? == .Some(1)
+        // Neither may the mode change, even without a transaction.
+        reader.rollback()
+        let other = Pager.open(SCHOOL)?
+        defer other.kill()
+        assert try { other.use_log(false)?; false } catch { Refused { .. } => true, _ => ? }
+        assert !other.in_transaction()
+        add_one(mut other)?
+        other.leave()?
+        assert number_now(mut reader)? == .Some(2)
+        reader.leave()?
+        assert !std.sys.Fs.exists(SCHOOL_LOG)?
+        check_end(Truth { number: 2 })?
+    }
+}
+
+test "the index finds pages in a log of several blocks" {
+    // Two commits with 5000 pages each: the first block has 4062 frames, and each later one has 4096.
+    provide { std.sys.MemFs } {
+        make_number()?
+        let db = Pager.open(SCHOOL)?
+        defer db.kill()
+        let other = Pager.open(SCHOOL)?
+        defer other.kill()
+        // The other program reads, so that the second commit does not start the log again.
+        other.begin()?
+        let _ = number_on(mut other, 2)?
+        for round in 1u8..3 {
+            db.begin()?
+            db.start_writing()?
+            for page in 2u32..5002 { db.write_page(page, number_page(round)) }
+            db.commit()?
+        }
+        other.rollback()
+        other.begin()?
+        assert other.wal.now.frames == 10001
+        for page in 2u32..5002 { assert number_on(mut other, page)? == .Some(2) }
+        other.leave()?
+        db.leave()?
+        assert std.sys.Fs.read(SCHOOL)?.len() == 5001 * SMALL_PAGE
+    }
+}
+
+test "the first program that needs a damaged index makes it again" {
+    let index = "/data/school.db-shm"
+    for damage in 0u64..100 {
+        for others in [false, true] {
+            provide { std.sys.MemFs } {
+                make_number()?
+                let db = Pager.open(SCHOOL)?
+                defer db.kill()
+                add_one(mut db)?
+                let stale = std.sys.Fs.read(index)?
+                add_one(mut db)?
+                // Without others, all programs were killed, and the next one is the first.
+                if !others { db.die()? }
+                let bytes = std.sys.Fs.read(index)?
+                match damage {
+                    // One wrong byte in one of the two copies of the header.
+                    at if at < 96 => bytes[damage] = bytes[damage] ^ 0x55,
+                    96 => bytes = Vec.filled<u8>(bytes.len(), 0),
+                    97 => bytes = Vec.filled<u8>(bytes.len(), 0xff),
+                    98 => bytes.truncate(60),
+                    // The index of an earlier commit: only a killed program can leave that.
+                    _ => if !others { bytes = stale },
+                }
+                let file = std.sys.Fs.open(index, .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.truncate(file, 0)?
+                let _ = std.sys.Fs.write_at(file, 0, bytes)?
+                let next = Pager.open(SCHOOL)?
+                defer next.kill()
+                assert number_now(mut next)? == .Some(2)
+                add_one(mut next)?
+                assert number_now(mut db)? == .Some(3)
+                db.leave()?
+                next.leave()?
+                check_end(Truth { number: 3 })?
+            }
+        }
+    }
+}

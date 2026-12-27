@@ -1,0 +1,242 @@
+namespace bqlite
+
+/// SQLite's index of the log, in the file `school.db-shm`. It says how far the log is valid now, which frame has which
+/// page, and how far each reader looks. All programs that use the database share it.
+///
+///   index:   | header | header again | copied | mark 0 to 4 | 8 lock bytes | tried | unused | block | block | ...
+///   header:  | version | unused | commits | 1, byte order, page size | frames | page count | sum | salts | own sum |
+///   block:   | the page number of each frame | a hash table to find a page number fast |
+///
+/// Numbers have 4 bytes, the low byte first, as this computer stores them. Only the salts are copied from the log as they are.
+///
+/// sqlite3 maps this file into its memory. bqlite reads and writes it with ordinary calls. On this system, both see the
+/// same bytes at once. The order of the calls matters: see `write_snapshot`.
+linear struct WalIndex { file: std.os.Fd }
+
+/// A state of the database: the first `frames` frames of the log count. It is the header of the index.
+/// A reader keeps the snapshot from its start, and never looks at later frames.
+@derive(Copy, Eq)
+struct Snapshot {
+    /// Goes up with each commit, so two different states have different headers.
+    commits: u32,
+    /// How the sums of the log read the bytes.
+    high_byte_first: bool,
+    page_size: u32,
+    frames: u64,
+    /// How many pages the database has. 0 means that the log does not know.
+    page_count: u32,
+    /// The sum up to the last frame. The next frame goes on from here.
+    sum: Sum,
+    salt_1: u32,
+    salt_2: u32,
+}
+
+const SNAPSHOT_SIZE: u64 = 48
+/// Where the first header has its number of frames and its first salt.
+const FRAMES: u64 = 16
+const SALT: u64 = 32
+
+// Where the numbers behind the two headers are.
+/// How many frames are in the database file too.
+const COPIED: u64 = 96
+/// A reader holds the lock of one mark, and the mark says how far it looks at least. Mark 0 is for readers that need
+/// only the database file, because it has everything.
+const MARKS: u64 = 100
+const MARK_COUNT: u64 = 5
+const UNUSED_MARK: u32 = 0xffffffff
+/// How far the last checkpoint wanted to copy.
+const TRIED: u64 = 128
+
+// The locks are on these bytes. Nobody reads or writes them.
+const WRITE_LOCK: u64 = 120
+const CHECKPOINT_LOCK: u64 = 121
+const RECOVER_LOCK: u64 = 122
+/// The locks of the 5 marks.
+const READ_LOCKS: u64 = 123
+/// Every program that has the index open shares this one.
+const OPEN_LOCK: u64 = 128
+
+const BLOCK_SIZE: u64 = 32768
+/// Where the hash table of a block starts. It has 8192 slots of 2 bytes, twice as many as there are frames.
+const SLOTS: u64 = 16384
+const SLOT_COUNT: u64 = 8192
+const FRAMES_IN_BLOCK: u64 = 4096
+/// The first block shares its place with the header, so it has fewer frames.
+const FIRST_BLOCK_START: u64 = 136
+const FRAMES_IN_FIRST_BLOCK: u64 = 4062
+
+/// Opens the index. The first program that uses it makes it empty, because after a power loss it can be nonsense.
+/// The caller must hold a shared lock on the database, so that nobody deletes the index now.
+fn WalIndex.open(path: str) -> WalIndex needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    for _ in 0..TRIES {
+        if try_lock(file, .RangeExclusive { start: OPEN_LOCK, len: 1 })? { std.sys.Fs.truncate(file, 0)? }
+        if try_lock(file, .RangeShared { start: OPEN_LOCK, len: 1 })? { return WalIndex { file: move file } }
+    }
+    fail std.sys.io(.WouldBlock, path)
+}
+
+/// Closing the file releases its locks.
+fn WalIndex.close(move index: WalIndex) needs { std.sys.Fs } {
+    let WalIndex { file } = move index
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// Takes these locks alone, or none of them. Never ask for a lock that this program shares already: the system would
+/// give it, and `unlock` would then release both.
+fn WalIndex.lock(index: WalIndex, at: u64, count: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try_lock(index.file, .RangeExclusive { start: at, len: count })?
+}
+
+/// Takes a lock that several programs can hold.
+fn WalIndex.share(index: WalIndex, at: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try_lock(index.file, .RangeShared { start: at, len: 1 })?
+}
+
+fn WalIndex.unlock(index: WalIndex, at: u64, count: u64) needs { std.sys.Fs } { release(index.file, at, count) }
+
+/// Releases everything that a transaction or a checkpoint can hold.
+fn WalIndex.unlock_all(index: WalIndex) needs { std.sys.Fs } { index.unlock(WRITE_LOCK, OPEN_LOCK - WRITE_LOCK) }
+
+fn WalIndex.read(index: WalIndex, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let _ = std.sys.Fs.read_at(index.file, at, size, mut bytes)?
+    // Another program can have made the file longer only a moment ago. What is not there yet counts as 0.
+    while bytes.len() < size { bytes.push_byte(0) }
+    bytes
+}
+
+fn WalIndex.write(index: WalIndex, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.write_at(index.file, at, bytes)?
+}
+
+fn WalIndex.number(index: WalIndex, at: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.bytes.load_u32_le(index.read(at, 4)?, 0) }
+
+fn WalIndex.set_number(index: WalIndex, at: u64, number: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(number)
+    index.write(at, bytes.view_of())?
+}
+
+fn WalIndex.copied(index: WalIndex) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { index.number(COPIED)?.to_u64() }
+
+fn WalIndex.mark(index: WalIndex, i: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { index.number(MARKS + 4 * i)? }
+
+/// Only with the lock of this mark, taken alone.
+fn WalIndex.set_mark(index: WalIndex, i: u64, frames: u32) needs { std.sys.Fs } fails { std.sys.IoError } { index.set_number(MARKS + 4 * i, frames)? }
+
+/// The newest state, or `None` if the two headers differ or their sum is wrong. Then another program writes them now,
+/// or it stopped while it did.
+fn WalIndex.snapshot(index: WalIndex) -> Option<Snapshot> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // Two calls, in the opposite order of `write_snapshot`. So a half-written pair cannot look equal.
+    let bytes = index.read(0, SNAPSHOT_SIZE)?
+    let again = index.read(SNAPSHOT_SIZE, SNAPSHOT_SIZE)?
+    let sum = Sum { one: 0, two: 0 }.add(bytes.view_of()[..40], false)
+    if bytes.view_of() != again.view_of() || bytes.byte(12) == 0 || sum.one != std.bytes.load_u32_le(bytes, 40) || sum.two != std.bytes.load_u32_le(bytes, 44) { return .None }
+    if std.bytes.load_u32_le(bytes, 0) != WAL_VERSION { fail Refused { reason: "a newer SQLite is using the file. Use that sqlite3, or wait until it is done." } }
+    let stored_size = std.bytes.load_u16_le(bytes, 14).to_u32()
+    .Some(Snapshot {
+        commits: std.bytes.load_u32_le(bytes, 8),
+        high_byte_first: bytes.byte(13) != 0,
+        page_size: if stored_size == 1 { 65536 } else { stored_size },
+        frames: std.bytes.load_u32_le(bytes, FRAMES).to_u64(),
+        page_count: std.bytes.load_u32_le(bytes, 20),
+        sum: Sum { one: std.bytes.load_u32_le(bytes, 24), two: std.bytes.load_u32_le(bytes, 28) },
+        salt_1: std.bytes.load_u32_be(bytes, SALT),
+        salt_2: std.bytes.load_u32_be(bytes, 36),
+    })
+}
+
+/// The first salt of the newest state, even while another program writes the header.
+fn WalIndex.salt(index: WalIndex) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.bytes.load_u32_be(index.read(SALT, 4)?, 0) }
+
+/// Makes this the newest state. Everything that it counts must be in the log and in the blocks before.
+/// Only with the write lock.
+fn WalIndex.write_snapshot(index: WalIndex, now: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.zeroed(SNAPSHOT_SIZE)
+    bytes.put_u32_le(0, WAL_VERSION)
+    bytes.put_u32_le(8, now.commits)
+    bytes.copy_from_slice(12, [1, if now.high_byte_first { 1 } else { 0 }], 0, 2)
+    bytes.put_u16_le(14, if now.page_size == 65536 { 1 } else { now.page_size.to_u16() })
+    bytes.put_u32_le(FRAMES, now.frames.to_u32())
+    bytes.put_u32_le(20, now.page_count)
+    bytes.put_u32_le(24, now.sum.one)
+    bytes.put_u32_le(28, now.sum.two)
+    bytes.put_u32_be(SALT, now.salt_1)
+    bytes.put_u32_be(36, now.salt_2)
+    let sum = Sum { one: 0, two: 0 }.add(bytes.view_of()[..40], false)
+    bytes.put_u32_le(40, sum.one)
+    bytes.put_u32_le(44, sum.two)
+    index.write(SNAPSHOT_SIZE, bytes.view_of())?
+    index.write(0, bytes.view_of())?
+}
+
+/// The state before the first frame of a log that starts again. The new salt makes the old frames worthless.
+/// Needs the write lock and the locks of marks 1 to 4, so that nobody reads the old frames.
+fn WalIndex.start_again(index: WalIndex, old: Snapshot) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = old
+    now.frames = 0
+    now.salt_1 = old.salt_1.wrapping_add(1)
+    index.write_snapshot(now)?
+    index.set_number(COPIED, 0)?
+    index.set_number(TRIED, 0)?
+    index.set_mark(1, 0)?
+    for i in 2..MARK_COUNT { index.set_mark(i, UNUSED_MARK)? }
+    now
+}
+
+/// Which block has a frame, and which number the frame has in it. Both start at 0, and so does the number of a frame.
+fn block_of(frame: u64) -> (u64, u64) {
+    if frame < FRAMES_IN_FIRST_BLOCK { return (0, frame) }
+    let behind = frame - FRAMES_IN_FIRST_BLOCK
+    (1 + behind / FRAMES_IN_BLOCK, behind % FRAMES_IN_BLOCK)
+}
+
+/// Where the page numbers of a block start, inside the block.
+fn block_start(block: u64) -> u64 { if block == 0 { FIRST_BLOCK_START } else { 0 } }
+
+/// The page numbers of the frames from `from` until before `end`.
+fn WalIndex.page_numbers(index: WalIndex, from: u64, end: u64) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let numbers: Vec<u32> = []
+    while from + numbers.len() < end {
+        let (block, at) = block_of(from + numbers.len())
+        let start = block_start(block)
+        let count = std.num.min(end - from - numbers.len(), (SLOTS - start) / 4 - at)
+        let bytes = index.read(block * BLOCK_SIZE + start + at * 4, count * 4)?
+        for i in 0..count { numbers.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    }
+    numbers
+}
+
+/// Adds the page numbers of new frames behind the first `frames` ones. Nobody looks at them before `write_snapshot`.
+/// The bytes of older frames are written again too, but with the values that they have, so no reader notices.
+/// bqlite itself never uses the hash tables, only the lists of page numbers. sqlite3 needs them.
+fn WalIndex.add_frames(index: WalIndex, frames: u64, numbers: [u32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < numbers.len() {
+        let (block, used) = block_of(frames + done)
+        let start = block_start(block)
+        let room = (SLOTS - start) / 4
+        // The first frame of a block starts it from zero. What is there belongs to an older log.
+        let bytes = if used == 0 { std.bytes.Bytes.zeroed(BLOCK_SIZE) } else { index.read(block * BLOCK_SIZE, BLOCK_SIZE)? }
+        if std.bytes.load_u32_le(bytes, start + used * 4) != 0 { forget_frames(mut bytes, start, used) }
+        let count = std.num.min(numbers.len() - done, room - used)
+        for i in 0..count {
+            let number = numbers[done + i]
+            bytes.put_u32_le(start + (used + i) * 4, number)
+            // The first free slot from here on. At least half of the slots are free.
+            let slot = number.to_u64() * 383 % SLOT_COUNT
+            while std.bytes.load_u16_le(bytes, SLOTS + slot * 2) != 0 { slot = (slot + 1) % SLOT_COUNT }
+            bytes.put_u16_le(SLOTS + slot * 2, (used + i + 1).to_u16())
+        }
+        index.write(block * BLOCK_SIZE + start, bytes.view_of()[start..])?
+        done += count
+    }
+}
+
+/// Removes the frames of a block that no commit counts. A program that failed or stopped in a commit left them.
+fn forget_frames(mut block: std.bytes.Bytes, start: u64, used: u64) {
+    for at in start / 4 + used..SLOTS / 4 { block.put_u32_le(at * 4, 0) }
+    for slot in 0..SLOT_COUNT { if std.bytes.load_u16_le(block, SLOTS + slot * 2).to_u64() > used { block.put_u16_le(SLOTS + slot * 2, 0) } }
+}

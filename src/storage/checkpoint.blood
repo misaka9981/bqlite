@@ -1,0 +1,113 @@
+namespace bqlite
+
+/// What `PRAGMA wal_checkpoint` reports.
+@derive(Copy, Eq, Show)
+pub struct CheckpointResult {
+    /// Whether another program stopped it before it was done.
+    pub busy: bool,
+    /// How many frames the log has, and how many of them are in the database file too. `None` without a log,
+    /// or if another program makes a checkpoint now.
+    pub frames: Option<(u64, u64)>,
+}
+
+/// Copies the pages of the log into the database file, as far as the readers allow. The modes ask for more and more:
+///
+///   Passive   Copy what can be copied now.
+///   Full      Keep writers away, and report `busy` if a reader stops the copy.
+///   Restart   And report `busy` too if somebody still reads the log, so that the next commit cannot start it again.
+///   Truncate  And make the log empty.
+pub fn Pager.checkpoint(mut p: Pager, mode: CheckpointMode) -> CheckpointResult needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+    // This opens the log and repairs its index, if that is needed.
+    p.begin()?
+    p.rollback()
+    if !p.wal.is_open() { return CheckpointResult { busy: false, frames: .None } }
+    p.copy_log(mode)?
+}
+
+/// The checkpoint itself. This program may not be inside a transaction: its own locks would not stop it.
+fn Pager.copy_log(mut p: Pager, mode: CheckpointMode) -> CheckpointResult needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+    let stopped = CheckpointResult { busy: true, frames: .None }
+    defer p.wal.stop()
+    if !p.wal.index()?.lock(CHECKPOINT_LOCK, 1)? { return stopped }
+    // If somebody writes now, the other modes do only what `Passive` does.
+    let no_writer = mode != .Passive && p.wal.index()?.lock(WRITE_LOCK, 1)?
+    let .Some(now) = p.wal.index()?.snapshot()? else { return stopped }
+    p.copy_frames(now)?
+    let copied = p.wal.index()?.copied()?
+    if mode == .Passive || !no_writer || copied < now.frames {
+        return CheckpointResult { busy: mode != .Passive, frames: .Some((now.frames, copied)) }
+    }
+    if mode == .Full { return CheckpointResult { busy: false, frames: .Some((now.frames, copied)) } }
+    // Without readers in the log, the next commit starts it again.
+    if !p.wal.index()?.lock(READ_LOCKS + 1, MARK_COUNT - 1)? { return CheckpointResult { busy: true, frames: .Some((now.frames, copied)) } }
+    if mode == .Restart { return CheckpointResult { busy: false, frames: .Some((now.frames, copied)) } }
+    let _ = p.wal.index()?.start_again(now)?
+    std.sys.Fs.truncate(p.wal.log()?, 0)?
+    CheckpointResult { busy: false, frames: .Some((0, 0)) }
+}
+
+/// Copies the frames that every reader may see already. The log keeps them until it starts again, so doing this again
+/// after a power loss gives the same file. Needs the checkpoint lock.
+fn Pager.copy_frames(mut p: Pager, now: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copied = p.wal.index()?.copied()?
+    if copied >= now.frames { return }
+    let end = p.wal.last_safe_frame(now.frames)?
+    // Readers with mark 0 read only the database file, so it may not change under them.
+    if copied >= end || !p.wal.index()?.lock(READ_LOCKS, 1)? { return }
+    // Since `now` was read, another program can have found that everything is copied, and started the log again. Then the
+    // frames that this function wants to copy are gone. From here on nobody can do that, because it needs mark 0.
+    // SQLite did not look again until 2026, and could lose a commit: https://sqlite.org/wal.html, "The WAL-Reset Bug".
+    if p.wal.index()?.salt()? != now.salt_1 { return }
+
+    p.wal.index()?.set_number(TRIED, end.to_u32())?
+    // Another program can have stopped between writing a commit and its sync. If the power fails now, that commit
+    // must not be half in the file and gone from the log. After our own commits this does nothing.
+    p.wal.make_safe(now)?
+    let newest: Map<u32, u64> = Map.new()
+    let numbers = p.wal.index()?.page_numbers(copied, end)?
+    for i in 0..numbers.len() { newest.insert(numbers[i], copied + i) }
+    let size = p.wal.page_size.to_u64()
+    let page = std.bytes.Bytes.with_capacity(size)
+    for number in newest.keys() {
+        // VACUUM can make a database smaller. The pages behind its end are of no use.
+        if number > now.page_count { continue }
+        page.clear()
+        let _ = p.wal.read_frame(newest.get_cloned(number) ?? 0, size, mut page)?
+        let _ = std.sys.Fs.write_at(p.file, (number - 1).to_u64() * size, page.view_of())?
+    }
+    // The log starts again only if all of it is copied. So only then the file must be complete and safe.
+    if end == p.wal.index()?.number(FRAMES)?.to_u64() {
+        std.sys.Fs.truncate(p.file, now.page_count.to_u64() * size)?
+        std.sys.Fs.sync(p.file, .Stable)?
+    }
+    p.wal.index()?.set_number(COPIED, end.to_u32())?
+}
+
+/// Up to which frame a checkpoint may copy: the lowest mark that a reader holds. A later frame would change the database
+/// file under a reader that must not see it. Marks that nobody holds move out of the way.
+fn Wal.last_safe_frame(w: Wal, frames: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = w.index()?
+    let end = frames
+    for i in 1..MARK_COUNT {
+        let mark = index.mark(i)?
+        if mark.to_u64() >= end { continue }
+        if index.lock(READ_LOCKS + i, 1)? {
+            index.set_mark(i, if i == 1 { end.to_u32() } else { UNUSED_MARK })?
+            index.unlock(READ_LOCKS + i, 1)
+        } else {
+            end = mark.to_u64()
+        }
+    }
+    end
+}
+
+/// Copies the whole log into the file and deletes it, if no other program has the file open. Otherwise this is refused,
+/// and nothing changes: the last program that closes the file does it.
+/// The folder needs no sync: if the log comes back after a power loss, it has the same pages as the file. Before the file
+/// changes in another way, the folder is synced: by the first commit of the next log, or by the next journal.
+fn Pager.remove_log(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+    lock_exclusive(p.file)?
+    errdefer { exclusive_to_shared(p.file) ?? () }
+    if p.copy_log(.Passive)?.frames is .Some((frames, copied)) && frames == copied { return p.wal.delete()? }
+    fail Refused { reason: FILE_IN_USE }
+}

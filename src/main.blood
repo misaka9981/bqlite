@@ -33,9 +33,27 @@ fn run_create(dir: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     0
 }
 
+/// Waits for a program that only opens, closes, or repairs the log of the file, which takes a moment. After about 100 ms
+/// it gives up. A program that really reads or writes the file is not waited for: that is refused at once.
+fn wait_a_moment(mut waits: u64) needs { std.sys.Clock } fails { Refused } {
+    if waits == 100 { fail Refused { reason: FILE_IN_USE } }
+    waits += 1
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+fn read_header_when_free(path: str) -> Header needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, BadHeader, Refused } {
+    let waits: u64 = 0
+    loop {
+        try { return read_header(path)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
+            _ => ?
+        }
+    }
+}
+
 /// Returns the exit status: 0 for success, 1 for failure.
-fn run_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let h = try { read_header(path)? } catch {
+fn run_info(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let h = try { read_header_when_free(path)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("cannot read $path: $kind")
             return 1
@@ -104,6 +122,8 @@ To see the steps of a query, put EXPLAIN before it.
 /// What the shell remembers between two lines.
 struct Shell {
     pager: Pager,
+    /// Whether BEGIN came, but no statement after it. As in sqlite3, a transaction starts to read with its first statement.
+    begun: bool,
     path: str,
     /// Whether a person types the lines. A file with SQL gets no greeting and no prompt.
     typing: bool,
@@ -130,10 +150,10 @@ fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
             return 1
         },
     }
-    let shell = Shell { pager, path: path.clone(), typing, waiting: "", first_line: 1, null_text: "", failed: false }
+    let shell = Shell { pager, begun: false, path: path.clone(), typing, waiting: "", first_line: 1, null_text: "", failed: false }
     defer shell.close()
     shell.run_lines()?
-    if shell.pager.in_transaction() {
+    if shell.begun || shell.pager.in_transaction() {
         std.sys.Stdio.eprintln("the open transaction was rolled back. To keep its changes, run COMMIT; before you leave.")
     }
     // A person saw the errors already.
@@ -184,7 +204,15 @@ fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, s
     if shell.waiting.is_empty() {
         // A comment between two statements does not start a new one.
         if next_token(line, 0).kind == .End { return true }
-        if line.starts_with(".") { return shell.run_dot_command(std.text.trim(line).clone())? }
+        if line.starts_with(".") {
+            let waits: u64 = 0
+            loop {
+                try { return shell.run_dot_command(std.text.trim(line).clone())? } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
+                    _ => ?
+                }
+            }
+        }
     }
     shell.waiting.push(line)
     shell.waiting.push("\n")
@@ -238,39 +266,55 @@ fn Shell.run_sql(mut shell: Shell, sql: str) needs { std.sys.Clock, std.sys.Fs, 
     while from < sql.len() {
         let end = statement_end(sql, from) ?? sql.len()
         let statement = parse(sql[from..end].clone())?
-        if statement is .Some(statement) { shell.run_statement(statement)? }
+        if statement is .Some(statement) { shell.run_when_free(statement)? }
         from = end
     }
 }
 
+/// Runs a statement. If another program is in the way only for a moment, it tries again. Nothing was printed or changed then.
+fn Shell.run_when_free(mut shell: Shell, statement: Statement) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let waits: u64 = 0
+    loop {
+        try { return shell.run_statement(statement)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
+            _ => ?
+        }
+    }
+}
+
 fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let alone = !shell.pager.in_transaction()
+    let alone = !shell.begun && !shell.pager.in_transaction()
     match statement {
         .Begin(mode) => {
             if !alone { return shell.report("a transaction is open already. End it with COMMIT or ROLLBACK first.") }
             if mode == .Exclusive { fail Refused { reason: "bqlite does not support BEGIN EXCLUSIVE. Use BEGIN IMMEDIATE to keep other writers away." } }
-            shell.pager.begin()?
-            errdefer shell.pager.rollback()
-            if mode == .Immediate { shell.pager.start_writing()? }
+            if mode == .Immediate { shell.start(true)? } else { shell.begun = true }
             return
         }
         .Commit | .Rollback => {
             if alone { return shell.report("no transaction is open. To start one, run: BEGIN;") }
+            if shell.begun {
+                shell.begun = false
+                return
+            }
             if statement is .Rollback { return shell.pager.rollback() }
             // If a rule is still broken, the transaction stays open.
             return try { shell.pager.commit()? } catch { Refused { reason } => shell.report(reason), _ => ? }
         }
         .JournalMode(mode) => return shell.run_journal_mode(mode)?,
         .Checkpoint(mode) => {
-            if !alone { return shell.report("a checkpoint cannot run inside a transaction. End it with COMMIT or ROLLBACK first.") }
-            let counts = if shell.pager.checkpoint(mode == .Truncate)? is .Some((frames, copied)) { "$frames|$copied" } else { "-1|-1" }
-            // The first number would be 1 if another program had stopped the checkpoint.
-            return std.sys.Stdio.write_out("0|$counts\n")?
+            if shell.pager.in_transaction() { return shell.report("a checkpoint cannot run inside a transaction. End it with COMMIT or ROLLBACK first.") }
+            let result = shell.pager.checkpoint(mode)?
+            let counts = if result.frames is .Some((frames, copied)) { "$frames|$copied" } else { "-1|-1" }
+            return std.sys.Stdio.write_out("${if result.busy { "1" } else { "0" }}|$counts\n")?
         }
         _ => {}
     }
     // Without BEGIN, the statement is a transaction of its own.
-    if alone { shell.pager.begin()? }
+    if !shell.pager.in_transaction() {
+        // Taking the lock before anything is read means that another program cannot make a commit in between.
+        try { shell.start(!(statement is .Select(_) | .Explain(_)))? } catch { Refused { reason } => return shell.report(reason), _ => ? }
+    }
     errdefer { if alone && shell.pager.in_transaction() { shell.pager.rollback() } }
     let work = plan_statement(mut shell.pager, statement, whole_second(std.sys.Clock.wall()))?
     try {
@@ -289,14 +333,22 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
     }
 }
 
+/// Starts the transaction of the pager. If this fails, a BEGIN that came before still counts.
+fn Shell.start(mut shell: Shell, to_write: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    shell.pager.begin()?
+    errdefer shell.pager.rollback()
+    if to_write { shell.pager.start_writing()? }
+    shell.begun = false
+}
+
 /// Changes the journal mode if there is a new one, and prints the mode.
 fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let alone = !shell.pager.in_transaction()
-    if alone { shell.pager.begin()? }
+    let reads = shell.pager.in_transaction()
+    if !reads { shell.pager.begin()? }
     let has_log = shell.pager.has_log()
-    if alone { shell.pager.rollback() }
+    if !reads { shell.pager.rollback() }
     if mode is .Some(wanted) && (wanted == .Wal) != has_log {
-        if !alone { return shell.report("the journal mode cannot change inside a transaction. End it with COMMIT or ROLLBACK first.") }
+        if reads || shell.begun { return shell.report("the journal mode cannot change inside a transaction. End it with COMMIT or ROLLBACK first.") }
         has_log = !has_log
         shell.pager.use_log(has_log)?
     }

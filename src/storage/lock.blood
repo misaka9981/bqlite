@@ -34,10 +34,7 @@ pub fn lock_reserved(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoErr
 
 /// Whether another program holds the reserved lock.
 pub fn is_reserved(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    try { std.sys.Fs.lock(file, .RangeTestExclusive { start: RESERVED, len: 1 })?; false } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => true,
-        _ => ?
-    }
+    !try_lock(file, .RangeTestExclusive { start: RESERVED, len: 1 })?
 }
 
 /// Needs a shared lock first. If this is refused, the caller still has the locks it had.
@@ -56,9 +53,16 @@ pub fn exclusive_to_shared(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys
 /// Releases every lock.
 pub fn unlock(file: std.os.Fd) needs { std.sys.Fs } { release(file, PENDING, 2 + SHARED_SIZE) }
 
+const FILE_IN_USE: str = "another program is using the file. Try again when it is done."
+
 fn take(file: std.os.Fd, lock: std.os.FlockMode) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    try { std.sys.Fs.lock(file, lock)? } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => fail Refused { reason: "another program is using the file. Try again when it is done." },
+    if !try_lock(file, lock)? { fail Refused { reason: FILE_IN_USE } }
+}
+
+/// Returns false if another program has a lock that is in the way.
+fn try_lock(file: std.os.Fd, lock: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.lock(file, lock)?; true } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false,
         _ => ?
     }
 }

@@ -4,7 +4,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 
 - **File format:** SQLite's. The real `sqlite3` reads bqlite's files, and the tests use it as the judge.
 - **Power loss:** a change is done completely or not at all, and a finished change survives. Tests cut the power on a simulated disk to check this.
-- **Write-ahead log:** after `PRAGMA journal_mode = WAL`, a commit adds the new pages to a second file, `school.db-wal`, with one sync instead of five. `PRAGMA wal_checkpoint` copies them into the database. bqlite also does that when the log is long, and when it closes the file. Until block 8b, only one program at a time can use such a file.
+- **Write-ahead log:** after `PRAGMA journal_mode = WAL`, a commit adds the new pages to a second file, `school.db-wal`, with one sync instead of five. `PRAGMA wal_checkpoint` copies them into the database. bqlite also does that when the log is long, and when it closes the file. Several programs, `sqlite3` too, can read such a file while one of them writes. Each transaction sees one state of the data until it ends.
 - **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `EXPLAIN` shows which index a query uses, and `NOT INDEXED` after a table forbids them.
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
@@ -52,9 +52,12 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
 | `tests/compare_wal.py` | Each program continues with the log that the other one left after a kill, a power loss, or damage |
+| `tests/compare_shared.py` | Several programs of both kinds use one file with a log at the same time, and some are killed. No reader sees half of a commit, and no commit is lost |
 
 `python3 -I tests/measure_indexes.py` is not a check. It shows on a million rows how many pages and how much time an index saves, and when it is slower than reading the whole table. It takes about a minute.
 
 `python3 -I tests/measure_wal.py` is not a check either. It counts the commits per second and the syncs per commit, with a journal and with a log, next to SQLite. It needs the C compiler `cc`.
+
+`python3 -I tests/measure_readers.py` shows how often a reader or a writer is refused while another program works, with a journal and with a log, and how long the log gets while one reader stays open. It takes about 70 seconds.
 
 With the variable `BQLITE_TEST_WAL=1`, the scripts give every database a write-ahead log. Alone, `compare_sql.py` and `compare_constraints.py` do that for about half of their files.

@@ -144,27 +144,43 @@ def both(db, sql):
 class Session:
     """A program that stays open, so that its transaction does too."""
 
-    def __init__(self, db, command):
+    def __init__(self, db, command, ask, end):
+        """After each answer, the line `ask` makes the program print something that matches `end`. It must not read the file,
+        because that would start a transaction after BEGIN."""
+        self.ask, self.end = ask, re.compile(end)
         self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def run(self, sql):
         """Runs SQL and returns what the program printed for it, errors too."""
-        self.process.stdin.write(f"{sql}\nSELECT 'end of answer';\n".encode())
-        self.process.stdin.flush()
-        out = b""
+        answer = self.run_if_alive(sql)
+        check(answer is not None, "a program stopped too early, or did not answer in a minute", sql[-300:])
+        return answer
+
+    def run_if_alive(self, sql):
+        """The same, but returns None if the program ends before its answer does."""
         # A program that cannot answer must end this test, and not hold it forever.
         limit = threading.Timer(60, self.process.kill)
         limit.start()
-        while not out.endswith(b"end of answer\n"):
-            byte = self.process.stdout.read(1)
-            if not byte:
-                check(False, "a program stopped too early, or did not answer in a minute", sql[-300:], out.decode()[-300:])
-            out += byte
-        limit.cancel()
-        return out.decode().removesuffix("end of answer\n")
+        out = b""
+        try:
+            self.process.stdin.write(f"{sql}\n{self.ask}\n".encode())
+            self.process.stdin.flush()
+            while not (out.endswith(b"\n") and (end := self.end.search(out))):
+                byte = self.process.stdout.read(1)
+                if not byte:
+                    return None
+                out += byte
+        except BrokenPipeError:
+            return None
+        finally:
+            limit.cancel()
+        return out[: end.start()].decode()
 
     def leave(self):
-        self.process.stdin.close()
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass  # It was killed before it read everything.
         return self.process.stdout.read().decode(), self.process.wait()
 
     def kill(self):
@@ -174,11 +190,11 @@ class Session:
 
 
 def sqlite_session(db):
-    return Session(db, [arg for arg in SQLITE if arg != "-bail"])
+    return Session(db, [arg for arg in SQLITE if arg != "-bail"], ".print end of answer", rb"end of answer\n$")
 
 
 def bqlite_session(db):
-    return Session(db, [bqlite, "shell"])
+    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$")
 
 
 # Both take SQL that changes a file, so one test can let the two programs take turns.

@@ -13,30 +13,34 @@ namespace bqlite
 ///   - Its salts are those of the header. Frames from before the log started again have other salts.
 ///   - Its sums are right. They add up everything from the start of the log, so one bad frame ends the log.
 ///   - It belongs to a commit whose last frame is there too.
+///
+/// Several programs can use the log at the same time. What they share is in the index, see wal_index.blood:
+///
+///   a reader    takes the newest snapshot, and holds a mark that says how far it looks. It ignores later frames.
+///   the writer  holds the write lock. It adds frames behind the last one, then puts a new snapshot into the index.
+///   checkpoint  copies frames into the database file, but only up to the lowest mark that is in use. See checkpoint.blood.
 pub linear struct Wal {
     /// `None` while the database does not use a log.
     file: Option<std.os.Fd>,
+    index: Option<WalIndex>,
     path: str,
+    index_path: str,
     folder: str,
-    /// Whether the frames, and the name of the log, are known to survive a power loss.
-    frames_are_safe: bool,
-    name_is_safe: bool,
+    /// The page size of the database.
     page_size: u32,
-    /// How the sums read the bytes. sqlite3 writes logs in the byte order of its computer.
-    high_byte_first: bool,
-    restarts: u32,
-    salt_1: u32,
-    salt_2: u32,
-    /// The sum up to the last frame that counts. The next frame goes on from here.
-    sum: Sum,
-    /// How many frames count.
-    pub frames: u64,
-    /// How many of them are safe in the database file too. If all are, the next commit starts the log again.
-    pub copied: u64,
-    /// How many pages the database has. Only if `frames` is not 0.
-    pub page_count: u32,
-    /// Which frame has the newest version of a page. The first frame has the number 0.
+    /// What the current transaction sees.
+    now: Snapshot,
+    /// The mark that this transaction holds. With mark 0, it needs nothing from the log.
+    mark: Option<u64>,
+    /// Whether this program holds the write lock.
+    writes: bool,
+    /// Which frame has the newest version of a page, among the first `known` frames of the log with this salt.
     newest: Map<u32, u64>,
+    known: u64,
+    known_salt: u32,
+    /// Up to this state, the log is known to survive a power loss. The same for its name in the folder.
+    safe: Snapshot,
+    name_is_safe: bool,
 }
 
 const WAL_MAGIC: u32 = 0x377f0682
@@ -44,205 +48,350 @@ const WAL_VERSION: u32 = 3007000
 const WAL_HEADER_SIZE: u64 = 32
 const FRAME_HEADER_SIZE: u64 = 24
 
-/// For a database without a log until now.
+/// How often to try again when another program is in the middle of a step that takes only microseconds, like moving a
+/// mark. A try takes a few microseconds too, so this gives up after a few milliseconds.
+const TRIES: u64 = 1000
+
+const NO_FRAMES: Snapshot = Snapshot { commits: 0, high_byte_first: false, page_size: 0, frames: 0, page_count: 0, sum: Sum { one: 0, two: 0 }, salt_1: 0, salt_2: 0 }
+
+/// For a database without a log until now. `path` is the path of the database.
 pub fn Wal.new(path: str, folder: str) -> Wal {
     Wal {
         file: .None,
-        path: path.clone(),
+        index: .None,
+        path: "$path-wal",
+        index_path: "$path-shm",
         folder: folder.clone(),
-        frames_are_safe: false,
-        name_is_safe: false,
         page_size: 0,
-        high_byte_first: false,
-        restarts: 0,
-        salt_1: 0,
-        salt_2: 0,
-        sum: Sum { one: 0, two: 0 },
-        frames: 0,
-        copied: 0,
-        page_count: 0,
+        now: NO_FRAMES,
+        mark: .None,
+        writes: false,
         newest: Map.new(),
+        known: 0,
+        known_salt: 0,
+        safe: NO_FRAMES,
+        name_is_safe: false,
     }
 }
 
 pub fn Wal.is_open(w: Wal) -> bool { w.file is .Some(_) }
 
-/// Opens the log, or makes an empty one, and finds the frames that count. This is all that a log needs after
-/// a power loss: there is nothing to undo, because the frames of a commit without an end do not count.
-/// Only one program at a time may have the log open. The database has pages of `page_size` bytes.
-pub fn Wal.open(mut w: Wal, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !w.is_open() {
+/// Opens the log and its index, or makes empty ones. The database has pages of `page_size` bytes.
+/// The caller must keep a shared lock on the database for as long as the log is open.
+pub fn Wal.open(mut w: Wal, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError } requires !w.is_open() {
     let file = std.sys.Fs.open(w.path, .ReadWriteCreate)?
     errdefer std.sys.Fs.close_quiet(move file)
-    // Another program wrote them, and it can have stopped before its sync.
-    w.frames_are_safe = false
+    let index = WalIndex.open(w.index_path)?
+    w.page_size = page_size
+    w.known = 0
+    w.safe = NO_FRAMES
     w.name_is_safe = false
-    w.forget_frames()
-    w.read_frames(file, page_size)?
-    close_if_open(std.mem.replace(mut w.file, .Some(move file)))
+    close_files(std.mem.replace(mut w.file, .Some(move file)), std.mem.replace(mut w.index, .Some(move index)))
 }
 
-/// Closes the log and leaves its file as it is.
+/// Closes the log and leaves its files as they are.
 pub fn Wal.close(move w: Wal) needs { std.sys.Fs } {
-    let Wal { file, .. } = move w
-    close_if_open(move file)
+    let Wal { file, index, .. } = move w
+    close_files(move file, move index)
 }
 
-/// Deletes the file of the log. All frames must be safe in the database file.
-pub fn Wal.delete(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } requires w.copied == w.frames {
+/// Deletes the log and its index. Everything must be safe in the database file, and nobody else may have it open.
+pub fn Wal.delete(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(w.index_path)?
     std.sys.Fs.remove(w.path)?
-    close_if_open(std.mem.replace(mut w.file, .None))
-    w.forget_frames()
+    close_files(std.mem.replace(mut w.file, .None), std.mem.replace(mut w.index, .None))
 }
 
-fn close_if_open(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+fn close_files(move file: Option<std.os.Fd>, move index: Option<WalIndex>) needs { std.sys.Fs } {
     if move file is .Some(open) { std.sys.Fs.close_quiet(move open) }
+    if move index is .Some(open) { open.close() }
 }
 
-fn Wal.forget_frames(mut w: Wal) {
-    w.frames = 0
-    w.copied = 0
-    w.newest = Map.new()
+fn Wal.log(w: Wal) -> view std.os.Fd from { w } fails { std.sys.IoError } {
+    match w.file { .Some(file) => file, .None => fail std.sys.io(.NotFound, w.path) }
 }
 
-fn Wal.read_frames(mut w: Wal, file: std.os.Fd, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Wal.index(w: Wal) -> view WalIndex from { w } fails { std.sys.IoError } {
+    match w.index { .Some(index) => index, .None => fail std.sys.io(.NotFound, w.index_path) }
+}
+
+// --- Reading ---
+
+/// Starts a transaction with the newest commit. Commits after it do not change what this transaction sees.
+/// Fails with `WouldBlock` if another program is in the way for longer than a moment. Then the caller can wait and try again.
+pub fn Wal.start_reading(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.mark is .None {
+    for _ in 0..TRIES { if w.try_reading(true)? { return w.learn_pages()? } }
+    fail std.sys.io(.WouldBlock, w.path)
+}
+
+/// Ends the transaction.
+pub fn Wal.stop(mut w: Wal) needs { std.sys.Fs } {
+    if w.index is .Some(index) { index.unlock_all() }
+    w.mark = .None
+    w.writes = false
+}
+
+/// Takes the newest snapshot and a mark for it. Returns false if another program changed something at the same moment.
+fn Wal.try_reading(mut w: Wal, can_skip_log: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(now) = w.newest_snapshot()? else { return false }
+    if now.frames > 0 && now.page_size != w.page_size { fail w.wrong_page_size(now.page_size) }
+    let index = w.index()?
+    let mark: u64 = 0
+    let marked: u32 = 0
+    if can_skip_log && index.copied()? == now.frames && index.share(READ_LOCKS)? {
+        // The database file has everything, and no checkpoint can write to it while somebody holds mark 0.
+    } else {
+        // The mark that is nearest. A lower one is right too, but it holds up the checkpoints.
+        for i in 1..MARK_COUNT {
+            let frames = index.mark(i)?
+            if frames.to_u64() <= now.frames && (mark == 0 || frames > marked) {
+                mark = i
+                marked = frames
+            }
+        }
+        if mark == 0 || marked.to_u64() < now.frames {
+            // Move a mark that nobody uses.
+            for i in 1..MARK_COUNT {
+                if index.lock(READ_LOCKS + i, 1)? {
+                    index.set_mark(i, now.frames.to_u32())?
+                    index.unlock(READ_LOCKS + i, 1)
+                    mark = i
+                    marked = now.frames.to_u32()
+                    break
+                }
+            }
+        }
+        if mark == 0 || !index.share(READ_LOCKS + mark)? { return false }
+    }
+    // Before this program got its lock, others could move the mark, copy newer frames, or start the log again.
+    let same_mark = mark == 0 || index.mark(mark)? == marked
+    if !same_mark || index.snapshot()? != .Some(now) {
+        index.unlock(READ_LOCKS + mark, 1)
+        return false
+    }
+    w.now = now
+    w.mark = .Some(mark)
+    true
+}
+
+/// Reads from the index which pages the frames of this snapshot have. Only the frames since the last time are new.
+fn Wal.learn_pages(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.mark == .Some(0) { return }
+    if w.known_salt != w.now.salt_1 || w.known > w.now.frames {
+        w.newest = Map.new()
+        w.known = 0
+        w.known_salt = w.now.salt_1
+    }
+    for number in w.index()?.page_numbers(w.known, w.now.frames)? {
+        w.newest.insert(number, w.known)
+        w.known += 1
+    }
+}
+
+/// Whether this transaction finds the page in the log. If not, the database file has it.
+pub fn Wal.has_page(w: Wal, number: u32) -> bool { w.mark is .Some(mark) && mark > 0 && w.newest.contains(number) }
+
+/// Reads the first `size` bytes of a page from the log, and returns how many there were.
+pub fn Wal.read_page(w: Wal, number: u32, size: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(frame) = w.newest.get_cloned(number) else { return 0 }
+    w.read_frame(frame, size, mut into)?
+}
+
+/// Reads the first `size` bytes of the page in a frame.
+fn Wal.read_frame(w: Wal, frame: u64, size: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_at(w.log()?, w.place_of(frame) + FRAME_HEADER_SIZE, size, mut into)?
+}
+
+/// Where a frame starts. The first frame has the number 0.
+fn Wal.place_of(w: Wal, frame: u64) -> u64 { WAL_HEADER_SIZE + frame * (FRAME_HEADER_SIZE + w.page_size.to_u64()) }
+
+fn Wal.wrong_page_size(w: Wal, found: u32) -> Refused {
+    Refused { reason: "the write-ahead log ${w.path} has pages of $found bytes, and the database has pages of ${w.page_size} bytes, so they do not belong together" }
+}
+
+// --- Repairing the index ---
+
+/// The newest state. If the index has none, this program makes the index again from the log.
+/// Returns `None` if another program is doing that, or is writing the snapshot now.
+fn Wal.newest_snapshot(w: Wal) -> Option<Snapshot> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let index = w.index()?
+    if index.snapshot()? is .Some(now) { return .Some(now) }
+    if !w.writes && !index.lock(WRITE_LOCK, 1)? { return .None }
+    defer { if !w.writes { index.unlock(WRITE_LOCK, 1) } }
+    // Nobody writes now. If the snapshot is still bad, its writer is gone, or this is the first program.
+    if index.snapshot()? is .Some(now) { return .Some(now) }
+    if !index.lock(CHECKPOINT_LOCK, 2)? { return .None }
+    defer index.unlock(CHECKPOINT_LOCK, 2)
+    .Some(w.recover()?)
+}
+
+/// Reads the whole log and makes the index from it. This is all that a log needs after a crash: there is nothing to
+/// undo, because the frames of a commit without an end do not count. Needs the locks for write, checkpoint, and recover.
+fn Wal.recover(w: Wal) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let numbers: Vec<u32> = []
+    let now = w.read_frames(mut numbers)?
+    let index = w.index()?
+    index.add_frames(0, numbers)?
+    index.set_number(COPIED, 0)?
+    index.set_number(TRIED, now.frames.to_u32())?
+    index.set_mark(0, 0)?
+    for i in 1..MARK_COUNT {
+        // A reader that still runs keeps its mark. All frames that it sees are in the log, so nothing changed for it.
+        if index.lock(READ_LOCKS + i, 1)? {
+            index.set_mark(i, if i == 1 { now.frames.to_u32() } else { UNUSED_MARK })?
+            index.unlock(READ_LOCKS + i, 1)
+        }
+    }
+    index.write_snapshot(now)?
+    now
+}
+
+/// Finds the frames that count, and adds the number of the page of each one to `numbers`.
+fn Wal.read_frames(w: Wal, mut numbers: Vec<u32>) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let start = std.bytes.Bytes.new()
-    if std.sys.Fs.read_at(file, 0, WAL_HEADER_SIZE, mut start)? < WAL_HEADER_SIZE { return }
-    w.restarts = std.bytes.load_u32_be(start, 12)
-    w.salt_1 = std.bytes.load_u32_be(start, 16)
-    w.salt_2 = std.bytes.load_u32_be(start, 20)
+    if std.sys.Fs.read_at(w.log()?, 0, WAL_HEADER_SIZE, mut start)? < WAL_HEADER_SIZE { return NO_FRAMES }
     let magic = std.bytes.load_u32_be(start, 0)
-    // The last bit of the magic number is the byte order of the sums.
-    w.high_byte_first = magic & 1 == 1
-    w.page_size = std.bytes.load_u32_be(start, 8)
-    w.sum = Sum { one: 0, two: 0 }.add(start.view_of()[..24], w.high_byte_first)
-    if magic & 0xfffffffe != WAL_MAGIC || !is_power_of_two(w.page_size, 512) || w.sum != sum_at(start, 24) { return }
+    let now = Snapshot {
+        // The last bit of the magic number is the byte order of the sums.
+        high_byte_first: magic & 1 == 1,
+        page_size: std.bytes.load_u32_be(start, 8),
+        salt_1: std.bytes.load_u32_be(start, 16),
+        salt_2: std.bytes.load_u32_be(start, 20),
+        ..NO_FRAMES
+    }
+    now.sum = now.sum.add(start.view_of()[..24], now.high_byte_first)
+    if magic & 0xfffffffe != WAL_MAGIC || !is_power_of_two(now.page_size, 512) || now.sum != sum_at(start, 24) { return NO_FRAMES }
     if std.bytes.load_u32_be(start, 4) != WAL_VERSION { fail Refused { reason: "the write-ahead log ${w.path} is from a newer SQLite. Open the file once with that sqlite3." } }
-    if w.page_size != page_size { fail Refused { reason: "the write-ahead log ${w.path} has pages of ${w.page_size} bytes, and the database has pages of $page_size bytes, so they do not belong together" } }
+    if now.page_size != w.page_size { fail w.wrong_page_size(now.page_size) }
 
     let size = FRAME_HEADER_SIZE + w.page_size.to_u64()
     let frame = std.bytes.Bytes.with_capacity(size)
-    let sum = w.sum
-    // The pages of the commit that is being read. They count when its last frame is right.
-    let numbers: Vec<u32> = []
+    let sum = now.sum
     loop {
         frame.clear()
-        let at = w.place_of(w.frames + numbers.len())
-        if std.sys.Fs.read_at(file, at, size, mut frame)? < size { return }
-        let number = std.bytes.load_u32_be(frame, 0)
+        let read = std.sys.Fs.read_at(w.log()?, w.place_of(numbers.len()), size, mut frame)?
+        if read < size || std.bytes.load_u32_be(frame, 0) == 0 || std.bytes.load_u32_be(frame, 8) != now.salt_1 || std.bytes.load_u32_be(frame, 12) != now.salt_2 { break }
+        sum = sum.add_frame(frame, now.high_byte_first)
+        if sum != sum_at(frame, 16) { break }
+        numbers.push(std.bytes.load_u32_be(frame, 0))
         let page_count = std.bytes.load_u32_be(frame, 4)
-        if number == 0 || std.bytes.load_u32_be(frame, 8) != w.salt_1 || std.bytes.load_u32_be(frame, 12) != w.salt_2 { return }
-        sum = sum.add_frame(frame, w.high_byte_first)
-        if sum != sum_at(frame, 16) { return }
-        numbers.push(number)
-        if page_count != 0 {
-            w.count_frames(numbers, sum, page_count)
-            numbers.clear()
-        }
+        // The end of a commit. Now all frames up to here count.
+        if page_count != 0 { now = Snapshot { frames: numbers.len(), page_count, sum, ..now } }
     }
+    numbers.truncate(now.frames)
+    now
 }
 
-/// From now on, the next frames count. They have the newest versions of these pages.
-fn Wal.count_frames(mut w: Wal, numbers: [u32], sum: Sum, page_count: u32) {
-    for number in numbers {
-        w.newest.insert(number, w.frames)
-        w.frames += 1
-    }
-    w.sum = sum
-    w.page_count = page_count
+// --- Writing ---
+
+/// Takes the write lock. Returns false if another program made a commit since this transaction began to read.
+pub fn Wal.start_writing(mut w: Wal) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !w.index()?.lock(WRITE_LOCK, 1)? { fail Refused { reason: "another program is changing the file. Try again when it is done." } }
+    w.writes = true
+    w.index()?.snapshot()? == .Some(w.now)
 }
 
-/// Where a frame starts.
-fn Wal.place_of(w: Wal, frame: u64) -> u64 { WAL_HEADER_SIZE + frame * (FRAME_HEADER_SIZE + w.page_size.to_u64()) }
+/// Goes back to a transaction that only reads.
+pub fn Wal.stop_writing(mut w: Wal) needs { std.sys.Fs } {
+    if w.index is .Some(index) { index.unlock(WRITE_LOCK, 1) }
+    w.writes = false
+}
 
-/// Whether the newest version of the page is in the log.
-pub fn Wal.has_page(w: Wal, number: u32) -> bool { w.newest.contains(number) }
-
-/// The pages that the log has.
-pub fn Wal.pages(w: Wal) -> Vec<u32> { w.newest.keys() }
-
-/// Reads the first `size` bytes of the newest version of a page, and returns how many there were.
-pub fn Wal.read_page(w: Wal, number: u32, size: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    if w.newest.get_cloned(number) is .Some(frame) && w.file is .Some(file) {
-        return std.sys.Fs.read_at(file, w.place_of(frame) + FRAME_HEADER_SIZE, size, mut into)?
-    }
-    0
+/// Takes a new snapshot, but keeps the write lock. So this is the last commit until this program makes the next one.
+pub fn Wal.read_again(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.writes {
+    w.index()?.unlock(READ_LOCKS, MARK_COUNT)
+    w.mark = .None
+    w.start_reading()?
 }
 
 /// Adds one commit: these pages, after which the database has `page_count` pages. After it, the commit
-/// survives a power loss. If this fails, the log is as it was before.
-pub fn Wal.append(mut w: Wal, pages: Map<u32, std.bytes.Bytes>, page_count: u32, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if w.copied == w.frames { w.start_again(page_size)? }
-    // A complete commit would count when the next program opens the log, even if this one reported a failure.
+/// survives a power loss, and new readers see it. If this fails, the log is as it was before.
+pub fn Wal.append(mut w: Wal, pages: Map<u32, std.bytes.Bytes>, page_count: u32) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.writes {
+    // Everything is in the database file, so the log can start again, if nobody else still reads it.
+    if w.mark == .Some(0) { w.start_again()? }
+    if w.now.frames == 0 { w.write_header()? }
+    // A complete commit would count for a program that repairs the index, even if this one reported a failure.
     errdefer w.cut_tail()
-    w.frames_are_safe = false
     let numbers = pages.keys()
-    let sum = w.sum
+    let next = Snapshot { commits: w.now.commits.wrapping_add(1), frames: w.now.frames + numbers.len(), page_count, ..w.now }
     for i in 0..numbers.len() {
-        if pages.get_view(numbers[i]) is .Some(page) && w.file is .Some(file) {
+        if pages.get_view(numbers[i]) is .Some(page) {
             let frame = std.bytes.Bytes.zeroed(FRAME_HEADER_SIZE)
             frame.put_u32_be(0, numbers[i])
             // This number is what makes the frames a commit.
             frame.put_u32_be(4, if i + 1 == numbers.len() { page_count } else { 0 })
-            frame.put_u32_be(8, w.salt_1)
-            frame.put_u32_be(12, w.salt_2)
+            frame.put_u32_be(8, next.salt_1)
+            frame.put_u32_be(12, next.salt_2)
             frame.push_bytes(page.view_of())
-            sum = sum.add_frame(frame, w.high_byte_first)
-            frame.put_u32_be(16, sum.one)
-            frame.put_u32_be(20, sum.two)
-            let _ = std.sys.Fs.write_at(file, w.place_of(w.frames + i), frame.view_of())?
+            next.sum = next.sum.add_frame(frame, next.high_byte_first)
+            frame.put_u32_be(16, next.sum.one)
+            frame.put_u32_be(20, next.sum.two)
+            let _ = std.sys.Fs.write_at(w.log()?, w.place_of(w.now.frames + i), frame.view_of())?
         }
     }
-    w.make_safe()?
-    w.count_frames(numbers, sum, page_count)
-}
-
-/// Starts the log from its beginning, over the old frames. They must be safe in the database file.
-/// The new salt is what makes the old frames behind the new ones worthless.
-fn Wal.start_again(mut w: Wal, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    w.page_size = page_size
-    w.high_byte_first = false
-    w.restarts = w.restarts.wrapping_add(1)
-    w.salt_1 = w.salt_1.wrapping_add(1)
-    let start = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
-    start.put_u32_be(0, WAL_MAGIC)
-    start.put_u32_be(4, WAL_VERSION)
-    start.put_u32_be(8, page_size)
-    start.put_u32_be(12, w.restarts)
-    start.put_u32_be(16, w.salt_1)
-    start.put_u32_be(20, w.salt_2)
-    let sum = Sum { one: 0, two: 0 }.add(start.view_of()[..24], w.high_byte_first)
-    start.put_u32_be(24, sum.one)
-    start.put_u32_be(28, sum.two)
-    if w.file is .Some(file) {
-        let _ = std.sys.Fs.write_at(file, 0, start.view_of())?
-        // A new frame could reach the disk before the new header. Then the old header would still be there,
-        // and some old frames in front of the new one would count again, without the commits after them.
-        std.sys.Fs.sync(file, .Stable)?
-    }
-    w.forget_frames()
-    w.sum = sum
-}
-
-/// After it, every frame and the name of the log survive a power loss.
-pub fn Wal.make_safe(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if w.frames_are_safe { return }
-    if w.file is .Some(file) { std.sys.Fs.sync(file, .Stable)? }
-    if !w.name_is_safe {
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.folder))?
-        w.name_is_safe = true
-    }
-    w.frames_are_safe = true
+    w.sync()?
+    w.index()?.add_frames(w.now.frames, numbers)?
+    // From here on, others see the commit.
+    w.index()?.write_snapshot(next)?
+    w.now = next
+    w.safe = next
 }
 
 /// Removes what is behind the last frame that counts. If this fails too, the next commit writes over it.
 fn Wal.cut_tail(w: Wal) needs { std.sys.Fs } {
-    if w.file is .Some(file) { std.sys.Fs.truncate(file, w.place_of(w.frames)) ?? () }
+    if w.file is .Some(file) { std.sys.Fs.truncate(file, w.place_of(w.now.frames)) ?? () }
 }
 
-/// Makes the log empty. All frames must be safe in the database file.
-pub fn Wal.empty(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } requires w.copied == w.frames {
-    if w.file is .Some(file) { std.sys.Fs.truncate(file, 0)? }
-    w.forget_frames()
+/// Starts the log from its beginning if no reader needs it. In any case, this transaction then reads with the log:
+/// without it, it would not see its own commit.
+fn Wal.start_again(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let others = READ_LOCKS + 1
+    if w.now.frames > 0 && w.index()?.lock(others, MARK_COUNT - 1)? {
+        defer w.index()?.unlock(others, MARK_COUNT - 1)
+        let _ = w.index()?.start_again(w.now)?
+    }
+    w.index()?.unlock(READ_LOCKS, 1)
+    w.mark = .None
+    for _ in 0..TRIES { if w.try_reading(false)? { return } }
+    fail std.sys.io(.WouldBlock, w.path)
+}
+
+/// Writes the header of a log without frames.
+fn Wal.write_header(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = std.bytes.Bytes.new()
+    let starts = if std.sys.Fs.read_at(w.log()?, 0, WAL_HEADER_SIZE, mut old)? == WAL_HEADER_SIZE { std.bytes.load_u32_be(old, 12) } else { 0 }
+    let start = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
+    start.put_u32_be(0, WAL_MAGIC)
+    start.put_u32_be(4, WAL_VERSION)
+    start.put_u32_be(8, w.page_size)
+    start.put_u32_be(12, starts.wrapping_add(1))
+    start.put_u32_be(16, w.now.salt_1)
+    start.put_u32_be(20, w.now.salt_2)
+    let sum = Sum { one: 0, two: 0 }.add(start.view_of()[..24], false)
+    start.put_u32_be(24, sum.one)
+    start.put_u32_be(28, sum.two)
+    let _ = std.sys.Fs.write_at(w.log()?, 0, start.view_of())?
+    // A new frame could reach the disk before the new header. Then the old header would still be there,
+    // and some old frames in front of the new one would count again, without the commits after them.
+    std.sys.Fs.sync(w.log()?, .Stable)?
+    w.now.page_size = w.page_size
+    w.now.high_byte_first = false
+    w.now.sum = sum
+}
+
+/// Makes the frames up to a snapshot safe from a power loss, if this program did not do that already.
+pub fn Wal.make_safe(mut w: Wal, now: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.safe == now { return }
+    w.sync()?
+    w.safe = now
+}
+
+fn Wal.sync(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync(w.log()?, .Stable)?
+    if !w.name_is_safe {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.folder))?
+        w.name_is_safe = true
+    }
 }
 
 /// Two sums over numbers of 4 bytes. Each one adds the other, so the order of the bytes matters too.

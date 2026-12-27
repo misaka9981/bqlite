@@ -15,9 +15,11 @@ pub linear struct Pager {
     wal: Wal,
     folder: str,
     can_write: bool,
-    /// `None` outside a transaction. Without a lock, other programs can change the file.
-    /// While the log is open, nobody else can use the file at all.
+    /// `None` outside a transaction. Then other programs can change the file. With a log, this says what the
+    /// transaction may do, and the locks themselves are in the index of the log.
     lock: Lock,
+    /// Whether this transaction read a page. Until then, it can still start again with a newer state.
+    has_read: bool,
     /// The file header. Its page count and its free pages include the changes of this transaction.
     header: Header,
     /// The header when the transaction began, and how many pages the file had.
@@ -59,15 +61,16 @@ fn open_as(path: str, how: std.sys.OpenHow) -> Pager needs { std.sys.Fs } fails 
     Pager {
         file: move file,
         journal: "$real-journal",
-        wal: Wal.new("$real-wal", folder),
+        wal: Wal.new(real, folder),
         folder,
         can_write: how != .Read,
         lock: .None,
+        has_read: false,
         header,
         old_header: header,
         old_page_count: 0,
         changed: Map.new(),
-        cache: Cache.new(0),
+        cache: Cache.new(.Counter(0)),
         pages_used: 0,
         pages_read: 0,
         header_before: header,
@@ -78,37 +81,46 @@ fn open_as(path: str, how: std.sys.OpenHow) -> Pager needs { std.sys.Fs } fails 
     }
 }
 
-/// Closes the file. An open transaction is rolled back. A log goes into the file and is deleted.
+/// Closes the file. An open transaction is rolled back. The last program that closes a file with a log
+/// copies the log into the file and deletes it.
 pub fn Pager.close(move p: Pager) needs { std.sys.Fs } {
-    // If this fails, the log stays, and the next program that opens the file uses it.
+    p.rollback()
+    // If this is refused or fails, the log stays, and the next program that opens the file uses it.
     if p.wal.is_open() { p.remove_log() ?? () }
     let Pager { file, wal, .. } = move p
     wal.close()
     std.sys.Fs.close_quiet(move file)
 }
 
-/// Starts a transaction. The file stays as it is now for the whole transaction, because other
-/// programs can read it but not change it.
+/// Starts a transaction. It sees the file as it is now until it ends. With a journal, others cannot change the file
+/// during that time. With a log they can, and this transaction does not see it.
+/// Fails with `WouldBlock` if another program only opens, closes, or repairs the log now. Trying again a moment later helps.
 pub fn Pager.begin(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
     p.start_reading()?
     errdefer p.rollback()
+    p.read_state()?
+}
+
+/// Reads the header, and forgets the copies of pages if another program changed the file.
+fn Pager.read_state(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let start = std.bytes.Bytes.new()
     let _ = p.read_newest(1, HEADER_SIZE, mut start)?
     let header = decode_or_refuse(start)?
     if start.byte(18) > 2 { fail Refused { reason: "the file is from a newer SQLite, which must be used to change it" } }
     // The log knows the page count of its last commit. The file gets that size later.
-    let pages_in_file = if p.wal.frames > 0 { p.wal.page_count } else { (std.sys.Fs.size(p.file)? / header.page_size.to_u64()).to_u32() }
+    let pages_in_file = if p.wal.is_open() && p.wal.now.page_count > 0 { p.wal.now.page_count } else { (std.sys.Fs.size(p.file)? / header.page_size.to_u64()).to_u32() }
     // An old program changes the file without updating the page count. Then bytes 92 to 95 do not match.
     if header.page_count == 0 || std.bytes.load_u32_be(start, 92) != header.change_counter { header.page_count = pages_in_file }
     if header.page_count > pages_in_file || pages_in_file == 0 {
         fail Refused { reason: "the file is damaged: it should have ${header.page_count} pages, but it ends after $pages_in_file" }
     }
-    // Another program changed the file since the last transaction, so the copies are old.
-    if header.change_counter != p.cache.counter { p.cache = Cache.new(header.change_counter) }
+    let state: FileState = if p.wal.is_open() { .Log(p.wal.now) } else { .Counter(header.change_counter) }
+    if state != p.cache.of { p.cache = Cache.new(state) }
     p.header = header
     p.old_header = header
     p.old_page_count = pages_in_file
     p.free_list_checked = false
+    p.has_read = false
 }
 
 fn decode_or_refuse(start: std.bytes.Bytes) -> Header fails { Refused } {
@@ -120,6 +132,7 @@ pub fn Pager.in_transaction(p: Pager) -> bool { p.lock != .None }
 /// The page as this transaction sees it.
 pub fn Pager.read_page(mut p: Pager, number: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     p.pages_used += 1
+    p.has_read = true
     if p.changed.get_cloned(number) is .Some(page) { return page }
     if p.cache.get(number) is .Some(page) { return page }
     p.pages_read += 1
@@ -143,10 +156,22 @@ fn Pager.has_page(p: Pager, number: u32) -> bool {
 
 /// Starts an operation that writes pages. If it fails later, `undo` takes back what it did.
 /// Only one program at a time may write, until its transaction ends.
+/// With a log, others can write after this transaction began to read. What it read is then old, so it may not write any more.
 pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !p.can_write { fail Refused { reason: "you may only read this file. Check its permissions." } }
     if p.lock != .Reserved {
-        if !p.wal.is_open() { lock_reserved(p.file)? }
+        if !p.wal.is_open() {
+            lock_reserved(p.file)?
+        } else if !p.wal.start_writing()? {
+            if p.has_read {
+                p.wal.stop_writing()
+                fail Refused { reason: "another program changed the file after this transaction began to read it. Run ROLLBACK, and start the transaction again." }
+            }
+            // It knows nothing yet that could be old.
+            errdefer p.rollback()
+            p.wal.read_again()?
+            p.read_state()?
+        }
         p.lock = .Reserved
     }
     p.header_before = p.header
@@ -182,12 +207,13 @@ pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
     p.unmet = Map.new()
     // OR ROLLBACK ends the transaction inside a statement. An `undo` after it must not bring anything back.
     p.unmet_before = Map.new()
-    if !p.wal.is_open() { unlock(p.file) }
+    // While the log is open, the shared lock on the file stays. It tells others that they may not delete the log.
+    if p.wal.is_open() { p.wal.stop() } else { unlock(p.file) }
     p.lock = .None
 }
 
 /// Makes all changes of the transaction durable, or none of them.
-/// If another program still reads the file, or if a rule is still broken, this is refused, and the transaction stays open.
+/// With a journal, this is refused while another program reads the file, and the transaction stays open. The same if a rule is still broken.
 pub fn Pager.commit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     for rule in p.unmet.keys() { fail Refused { reason: rule.clone() } }
     if p.changed.is_empty() { return p.rollback() }
@@ -207,7 +233,7 @@ fn Pager.commit_with_journal(mut p: Pager) needs { std.sys.Fs } fails { std.sys.
         std.sys.Fs.remove(p.journal)?
     } catch {
         e => {
-            p.cache = Cache.new(0)
+            p.cache = Cache.new(.Counter(0))
             let after = try { p.restore_old_pages()?; "The file is as it was before." } catch {
                 std.sys.IoError { .. } | Refused { .. } => "Undoing it failed too, so the next command will undo it. Keep the file ${p.journal} until then.",
             }
@@ -225,7 +251,7 @@ fn Pager.keep_new_pages(mut p: Pager) {
     for number in p.changed.keys() {
         if p.changed.remove(number) is .Some(page) { p.cache.put(number, page) }
     }
-    p.cache.counter = p.header.change_counter
+    p.cache.of = if p.wal.is_open() { .Log(p.wal.now) } else { .Counter(p.header.change_counter) }
 }
 
 /// Updates the numbers in the file header that tell other programs about the change.
@@ -279,10 +305,15 @@ fn Pager.write_new_pages(p: Pager) needs { std.sys.Fs } fails { std.sys.IoError 
 /// If the file uses a log, this opens it.
 fn Pager.start_reading(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if p.wal.is_open() {
+        p.wal.start_reading()?
         p.lock = .Shared
         return
     }
-    lock_shared(p.file)?
+    try { lock_shared(p.file)? } catch {
+        // The last program that closes a log takes the file for a moment.
+        Refused { .. } => if std.sys.Fs.exists(p.wal.path)? { fail std.sys.io(.WouldBlock, p.wal.path) } else { fail Refused { reason: FILE_IN_USE } },
+        _ => ?
+    }
     p.lock = .Shared
     errdefer p.rollback()
     if p.has_hot_journal()? {
@@ -338,9 +369,7 @@ fn Pager.place_of(p: Pager, number: u32) -> u64 { (number - 1).to_u64() * p.head
 /// SQLite makes a checkpoint after a commit when the log has this many frames.
 const LONG_LOG: u64 = 1000
 
-/// Opens the log, if the file uses one, and keeps every other program away from the file until this one closes it.
-/// sqlite3 does the same with PRAGMA locking_mode=EXCLUSIVE. So nobody else needs to know what the log has, and there
-/// is no -shm file.
+/// Opens the log, if the file uses one, and takes a snapshot.
 fn Pager.open_log_if_used(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let start = std.bytes.Bytes.new()
     // An empty file is not a database yet. A log next to it belonged to a deleted one.
@@ -349,78 +378,45 @@ fn Pager.open_log_if_used(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoE
     if start.byte(19) != 2 && !std.sys.Fs.exists(p.wal.path)? { return }
     let header = decode_or_refuse(start)?
     if !p.can_write { fail Refused { reason: "the file uses a write-ahead log (WAL), so even reading it needs the permission to write it" } }
-    lock_exclusive(p.file)?
     p.wal.open(header.page_size)?
+    p.wal.start_reading()?
 }
 
 fn Pager.commit_to_log(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
-    defer p.rollback()
     try {
-        // Nobody else can use the file, so nobody needs the count of changes. Without this check, each commit would add page 1 to the log.
+        // With a log, others see from its index that there is a commit. If each one also counted itself in the header, it would add page 1 to the log.
         if p.header != p.old_header { p.count_change()? }
         // This is the moment of commit, and its only sync.
-        p.wal.append(p.changed, p.header.page_count, p.header.page_size)?
+        p.wal.append(p.changed, p.header.page_count)?
+        p.keep_new_pages()
     } catch {
-        e => fail Refused { reason: "the change was not saved: ${e.kind}. The file is as it was before." },
+        std.sys.IoError { kind, .. } => { p.rollback(); fail Refused { reason: "the change was not saved: $kind. The file is as it was before." } },
+        Refused { reason } => { p.rollback(); fail Refused { reason: "the change was not saved: $reason" } },
     }
-    p.keep_new_pages()
-    // The commit is safe already. If this fails, the log stays as it is, and the next commit tries again.
-    if p.wal.frames >= LONG_LOG { p.copy_log() ?? () }
-}
-
-/// Copies the pages of the log into the file. After it, the log can start again. The log has everything
-/// until then, so doing this again after a power loss gives the same file.
-fn Pager.copy_log(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if p.wal.copied == p.wal.frames { return }
-    // Another program can have stopped between writing a commit and its sync. If the power fails now, that commit
-    // must not be half in the file and gone from the log. After our own commits this does nothing.
-    p.wal.make_safe()?
-    let size = p.wal.page_size.to_u64()
-    let page = std.bytes.Bytes.with_capacity(size)
-    for number in p.wal.pages() {
-        // VACUUM can make a database smaller. The pages behind its end are of no use.
-        if number > p.wal.page_count { continue }
-        page.clear()
-        let _ = p.wal.read_page(number, size, mut page)?
-        let _ = std.sys.Fs.write_at(p.file, (number - 1).to_u64() * size, page.view_of())?
-    }
-    std.sys.Fs.truncate(p.file, p.wal.page_count.to_u64() * size)?
-    // Only now the next commit may write over the log.
-    std.sys.Fs.sync(p.file, .Stable)?
-    p.wal.copied = p.wal.frames
-}
-
-/// Copies the log into the file and deletes it. The folder needs no sync: if the log comes back after a power
-/// loss, it has the same pages as the file. Before the file changes in another way, the folder is synced:
-/// by the first commit of the next log, or by the next journal.
-fn Pager.remove_log(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError } {
-    p.copy_log()?
-    p.wal.delete()?
-}
-
-/// PRAGMA wal_checkpoint. Returns how many frames the log has, and how many of them are in the file too,
-/// or `None` if the file uses no log. With `empty`, the log has no frames afterwards.
-pub fn Pager.checkpoint(mut p: Pager, empty: bool) -> Option<(u64, u64)> needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
-    p.begin()?
-    defer p.rollback()
-    if !p.wal.is_open() { return .None }
-    p.copy_log()?
-    if empty { p.wal.empty()? }
-    .Some((p.wal.frames, p.wal.copied))
+    let frames = p.wal.now.frames
+    p.rollback()
+    // The commit is safe already. If this stops early, the log stays as it is, and the next commit tries again.
+    if frames >= LONG_LOG { let _ = try { p.copy_log(.Passive)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false } }
 }
 
 /// Whether the file uses a log. Only inside a transaction.
 pub fn Pager.has_log(p: Pager) -> bool requires p.lock != .None { p.wal.is_open() }
 
-/// PRAGMA journal_mode: from now on, commits go to a log, or through a journal.
+/// PRAGMA journal_mode: from now on, commits go to a log, or through a journal. Nobody else may have the file open.
 /// The header says which, and this change of the header always goes through a journal.
 pub fn Pager.use_log(mut p: Pager, yes: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
     p.begin()?
     errdefer p.rollback()
     if p.wal.is_open() == yes { return p.rollback() }
+    if !yes {
+        p.rollback()
+        p.remove_log()?
+        // The lock on the file is still there, now as the lock of a transaction.
+        p.lock = .Shared
+        p.read_state()?
+    }
     p.start_writing()?
     let first = p.read_page(1)?
-    if p.wal.is_open() { p.remove_log()? }
     // The write version and the read version: 2 means a log.
     let version: u8 = if yes { 2 } else { 1 }
     first.copy_from_slice(18, [version, version], 0, 2)

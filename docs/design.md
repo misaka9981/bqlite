@@ -20,13 +20,13 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/record/` | Values and rows as bytes |
 | `src/catalog/` | Which tables exist, and the operations on them |
 | `src/sql/`, `src/exec/` | Block 5: SQL text into a syntax tree, and the operators that run a query |
-| `src/txn/` | Added in block 9: transactions and row versions |
+| `src/txn/` | Block 9: transactions that write at the same time |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
 | `tools/` | The pinned Blood release, and `test-all`, which runs every check |
 
 ## Blocks
 
-Done: blocks 1 to 7, and 8a.
+Done: blocks 1 to 8.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -329,46 +329,57 @@ WAL:               school.db      | page 1 | page 2 | page 3 |            stays 
 - **sqlite3 is the judge** in both directions: it reads and recovers our logs, and we do the same with its logs, also after a crash.
 - **A commit costs one sync instead of five.** On the first machine it did 249 commits per second with the log, and 57 with the journal. bqlite always asks the disk to empty its own cache (`F_FULLFSYNC`). sqlite3 on macOS does not by default. That makes it about 100 times faster, but a power loss can then undo commits.
 - **The other syncs:** the log's header before new frames, the log's name in the folder once, frames that another program wrote before they are copied, and the database file before the log starts again.
-- **Until 8b, one program at a time** uses a file with a log. bqlite holds SQLite's exclusive lock for that, as sqlite3 does with `PRAGMA locking_mode = EXCLUSIVE`.
 
 ### 8b: reading during a write
 
 | File | Owns |
 |---|---|
+| `src/storage/checkpoint.blood` | Copying the log into the database file, as far as the readers allow |
 | `src/storage/wal_index.blood` | SQLite's index of the log, in the file `-shm`: which frame has which page, how far each reader may look, and the locks |
 
 - **A reader remembers the last commit when it starts,** and sees only frames up to there. So it never waits, and never sees a half change. One program can write at a time.
 - **The index has SQLite's format and locks,** so that bqlite and sqlite3 can use one file at the same time. Blood has no shared memory that can be written. bqlite reads and writes the `-shm` file with ordinary calls instead, which on this system show the same bytes.
 - **A checkpoint may not pass a reader:** it copies only what every reader may see already. The log starts again only when no reader needs it. Symptom of a reader that never ends: the log grows without limit.
 - **A transaction that read an old state may not write.** It is refused at once, because its reads are no longer true.
+- **Measured** for 10 seconds with one reader and one writer. With the journal, 99.5% of the reads and 88% of the commits were refused. With the log, none were. One reader that stayed open for 10,000 commits let the log grow to 41 MB.
+- **Not covered:** a network file system, and other systems than macOS. The order in which other programs see the writes to `-shm` was measured there, and no document promises it.
 
 ## Block 9: several writers
 
 Question: can two people write at the same time?
 
 ```text
-transaction A                    transaction B
-reads the snapshot of commit 7   reads the snapshot of commit 7
-changes row 1, in memory         changes row 2, in memory
-commit: did anyone change what I read since 7?  no  -> the trees get the changes, commit 8
-                                 commit: did anyone change what I read since 7?  no  -> commit 9
+transaction A                        transaction B
+reads the snapshot of commit 7       reads the snapshot of commit 7
+changes row 1, in its own pages      changes row 2, in its own pages
+COMMIT: nobody committed since 7
+        -> its pages go to the log   (commit 8: row 1)
+                                     COMMIT: commit 8 changed row 1. Did I read row 1?
+                                       no  -> take the pages of commit 8, change row 2 there, commit 9
+                                       yes -> fail: "try again"
 ```
 
 | File | Owns |
 |---|---|
-| `src/txn/database.blood` | One open file with its sessions. Gives out snapshots and commit numbers |
-| `src/txn/versions.blood` | The old versions of rows and index entries that an open snapshot still needs |
-| `src/txn/transaction.blood` | What one transaction read and changed, and its commit |
+| `src/txn/reads.blood` | What a transaction read: rows, and ranges of rows and index entries |
+| `src/txn/changes.blood` | What it changed: each row and index entry with its old and new bytes |
+| `src/txn/database.blood` | One open file with its sessions, and the changes of recent commits |
 
-- **The trees in the file always have the newest committed state.** Older versions are only in memory, for the snapshots that are still open. After a crash nobody needs them. So the file stays a normal SQLite file at every moment, and sqlite3 can read it while bqlite runs. This is simpler than Turso's way, which keeps new versions outside the file and must then lock out sqlite3.
-- **A transaction keeps its changes to itself** until the commit. The "next visible row" function puts three things together: the tree, the old versions that this snapshot needs, and the transaction's own changes. Nothing above it changes.
-- **Changing a row that another transaction changed** fails at once, if that one is still open or committed after my snapshot.
-- **At the commit,** bqlite checks whether a later commit changed anything that this transaction read: rows, and also ranges, so that a new row in a range counts. If so, the transaction fails and can be tried again. So the result is always the same as if the transactions ran one after another.
-- **The commit that ends the last need for a version removes it.** There is no cleaner in the background.
-- **Commits go one after another** through the log of block 8. The waiting is short, because the work was done before.
-- **`BEGIN CONCURRENT`** starts such a transaction. Changing tables or indexes needs to be alone.
-- **All writers are in one process.** It holds SQLite's write lock while such transactions are open, so another program can read, but not write.
-- **The commit knows every changed row, its old and new values, and its number.** A later stream of changes can start from there.
+- **Row versions stay outside the table, in the log of block 8.** A snapshot reads old pages from there, so nothing new is needed for old versions. The first plan kept a second store of old rows in memory. This one has less code, survives a crash by itself, and lets sessions read in parallel. Its price: while one snapshot stays open, the log grows by whole pages and not by rows.
+- **`BEGIN CONCURRENT`** starts a transaction that takes no write lock. It runs like any other one, on its own copies of the changed pages. Nothing in the executor changes.
+- **It writes down what it read,** in the cursors of tables and indexes. A range counts as a whole, so a new row inside it counts too. A search that finds nothing is a read as well.
+- **At the commit,** bqlite takes the write lock and compares the reads with the changes of every commit since the snapshot. If they touch, the transaction fails and can be tried again. If not, its changes are made again on the newest pages. So the result is always as if the transactions ran one after another in the order of their commits.
+- **A transaction that only reads never fails.** Its snapshot is the state after some commit.
+- **New rowids** come from a counter that all sessions share, so that two inserts at the end do not collide. As with a sequence in PostgreSQL, a failed transaction leaves a gap.
+- **Other programs may write too.** bqlite does not know which rows such a commit changed, so an open concurrent transaction that wrote something must then try again.
+- **Creating or dropping tables and indexes** changes the list of tables, which every statement reads. So it makes all other concurrent transactions try again.
+- **The changes of old commits are forgotten** when no open transaction has an older snapshot. The commit or the end of the last such transaction does that. There is no cleaner in the background.
+
+### 9b: threads and shared syncs
+
+- **Each session has its own pager,** so threads read and compute at the same time. Only the commit goes one after another.
+- **One sync for many commits:** transactions that wait for the write lock are written together, as one commit of the log. Each one is answered only after the sync. So eight writers do not wait for eight syncs.
+- **The commit knows every changed row, its old and new values, and its place in the order.** A later stream of changes can start from there.
 
 ## Block 10: statistics and hash joins
 

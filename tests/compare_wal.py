@@ -15,7 +15,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from programs import BUSY, PROGRAMS, bqlite_session, check, refused, run_bqlite, shell, sqlite, sqlite_session
+from programs import PROGRAMS, bqlite_session, check, refused, run_bqlite, shell, sqlite, sqlite_session
 
 seen = {"images": 0, "left by sqlite3": 0, "left by bqlite": 0, "damaged": 0, "damaged, but nothing lost": 0, "turns": 0}
 
@@ -74,7 +74,7 @@ def same_recovery(db, folder, sql, what):
     check(bool(errors) == bool(done.returncode), f"only one program can read {what}", errors, done.stderr.decode())
     check(errors or out == done.stdout, f"bqlite and sqlite3 find other rows in {what}", out[-300:], done.stdout[-300:])
     check(for_bqlite.read_bytes() == for_sqlite.read_bytes(), f"bqlite and sqlite3 leave another file after they read {what}")
-    check(not beside(for_bqlite, "-wal").exists(), f"bqlite did not delete the log of {what}")
+    check(not beside(for_bqlite, "-wal").exists() and not beside(for_bqlite, "-shm").exists(), f"bqlite did not delete the log of {what}")
     return for_bqlite, out.decode().splitlines()
 
 
@@ -189,7 +189,7 @@ def left_by_bqlite(folder, seed):
     start_file(db, page_size)
     twin = copy(db, folder / "twin")
     changes = random_changes(rng, page_size) + "\nINSERT INTO u VALUES(3);"
-    # An index file of sqlite3 for an older log of the same database. It must not mislead sqlite3 later.
+    # An index file of sqlite3 for an older log of the same database. It must mislead nobody.
     other = sqlite_session(copy(db, folder / "other"))
     other.run("insert into u values(1); insert into u values(2);")
     shutil.copyfile(folder / "other" / "left.db-shm", beside(db, "-shm"))
@@ -201,10 +201,10 @@ def left_by_bqlite(folder, seed):
     check("error" not in session.run(changes), "bqlite refused a change")
     session.run("BEGIN; INSERT INTO t VALUES('lost', 1);")
     session.kill()
-    check(beside(db, "-shm").read_bytes() == stale, "bqlite must leave the index file alone")
     rows = sqlite(twin, "PRAGMA synchronous = OFF; " + changes + ALL_ROWS)
     wanted = rows[-len(sqlite(twin, ALL_ROWS)) :]
     same_recovery(db, folder / "without-index", ALL_ROWS, f"the log of bqlite, seed {seed}")
+    # Here, sqlite3 finds the index that bqlite left.
     check(sqlite(db, ALL_ROWS) == wanted, f"sqlite3 does not find all commits of bqlite, seed {seed}")
     check(sqlite(db, "pragma integrity_check;") == ["ok"], f"integrity_check fails after bqlite was killed, seed {seed}")
     seen["left by bqlite"] += 1
@@ -234,42 +234,6 @@ def take_turns(folder, seed):
         check(PROGRAMS[reader](db, ALL_ROWS) == sqlite(twin, ALL_ROWS), f"{reader} finds other rows after {program}, seed {seed}")
         check(sqlite(db, "pragma integrity_check;") == ["ok"], f"integrity_check fails after {program}, seed {seed}")
         seen["turns"] += 1
-
-
-def share_a_file(folder):
-    """Until block 8b, only one program can use a file with a log. The others are refused, and nothing changes."""
-    db = folder / "shared.db"
-    start_file(db, 4096)
-    insert = "INSERT INTO t VALUES('more', 1);"
-    count = "SELECT count(*) FROM t;"
-    # sqlite3 keeps its lock after a transaction too.
-    theirs = sqlite_session(db)
-    theirs.run(insert)
-    log = beside(db, "-wal").read_bytes()
-    for sql in (count, insert, "PRAGMA journal_mode = DELETE;", "PRAGMA wal_checkpoint;"):
-        refused(db, sql, BUSY)
-    check(beside(db, "-wal").read_bytes() == log, "bqlite changed the log of a running sqlite3")
-    check(theirs.run(insert + count) == "32\n", "sqlite3 cannot go on after bqlite was refused")
-    theirs.leave()
-
-    ours = bqlite_session(db)
-    check(ours.run(count) == "32\n", "bqlite does not find all rows")
-    for sql in (count, insert, "pragma journal_mode=delete;", "pragma wal_checkpoint;"):
-        before = db.read_bytes(), beside(db, "-wal").read_bytes()
-        done = subprocess.run([*programs.SQLITE, str(db)], input=sql, capture_output=True, text=True)
-        # Such a checkpoint prints that it was stopped.
-        check("database is locked" in done.stderr or done.stdout.startswith("1|"), "sqlite3 must find the file locked", sql, done.stdout, done.stderr)
-        check((db.read_bytes(), beside(db, "-wal").read_bytes()) == before, "sqlite3 changed a file that bqlite uses", sql)
-    check(ours.run(insert + count) == "33\n", "bqlite cannot go on after sqlite3 was refused")
-    ours.leave()
-    check(sqlite(db, count) == ["33"], "rows are missing after both programs")
-
-    # Another program that only reads stops the change of the mode.
-    run_bqlite(db, "PRAGMA journal_mode = DELETE;")
-    theirs = sqlite_session(db)
-    theirs.run("begin; " + count)
-    refused(db, "PRAGMA journal_mode = WAL;", BUSY)
-    theirs.leave()
 
 
 # The numbers of frames must be equal too, so both programs must write the same pages in each commit.
@@ -345,7 +309,7 @@ def main():
         jobs = [(log_images, folder)]
         jobs += [(job, folder / f"{job.__name__}-{seed}", seed) for seed in range(12) for job in (left_by_sqlite, left_by_bqlite)]
         jobs += [(take_turns, folder / f"turns-{seed}", seed) for seed in range(8)]
-        jobs += [(job, folder / job.__name__) for job in (share_a_file, pragmas, new_salt, read_only, log_without_header)]
+        jobs += [(job, folder / job.__name__) for job in (pragmas, new_salt, read_only, log_without_header)]
         programs.run_together(jobs)
     check(all(seen.values()), "a kind of result never happened", seen)
     print(f"bqlite and sqlite3 use and recover logs alike: {programs.checks} checks, {time.monotonic() - began:.0f} seconds")
