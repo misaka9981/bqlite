@@ -1,0 +1,247 @@
+namespace bqlite
+
+/// An expression that is ready to run. The plan has found the column of each name and the rule for each comparison,
+/// so only the values of the row are missing.
+pub enum Formula {
+    Constant(Value),
+    /// The value at this position of the row.
+    Column(u64),
+    Unary { op: UnaryOp, operand: Formula },
+    /// AND, OR, arithmetic, and `||`.
+    Binary { op: BinaryOp, left: Formula, right: Formula },
+    Compare { op: BinaryOp, left: Formula, right: Formula, rule: Rule },
+    /// `value IS TRUE` or `value IS FALSE`
+    IsTruth { value: Formula, truth: bool },
+    Between { value: Formula, low: Formula, high: Formula, low_rule: Rule, high_rule: Rule },
+    InList { value: Formula, list: Vec<Formula>, rule: Rule },
+    Case { base: Option<Formula>, branches: Vec<CaseBranch>, otherwise: Option<Formula> },
+    Cast { value: Formula, affinity: Affinity },
+    /// The collation is for the functions that compare their arguments.
+    Call { function: Function, arguments: Vec<Formula>, collation: Collation },
+}
+
+/// The rule compares the base of the CASE with `when`.
+pub struct CaseBranch { when: Formula, rule: Rule, then: Formula }
+
+/// How to compare two values: what to convert them to before, and how to compare texts.
+@derive(Copy)
+pub struct Rule { pub affinity: Affinity, pub collation: Collation }
+
+/// The value of an expression for one row.
+pub fn Formula.value(formula: Formula, row: [Value]) -> Value fails { Refused } {
+    match formula {
+        .Constant(v) => v.clone(),
+        .Column(i) => row[i].clone(),
+        .Unary { op, operand } => {
+            let v = operand.value(row)?
+            match op {
+                .Plus => v,
+                .Not => if truth_of(v) is .Some(truth) { truth_value(!truth) } else { .Null },
+                .Negate => arithmetic(.Subtract, .Integer(0), v),
+                .BitNot => if v is .Null { .Null } else { .Integer(-1 - integer_of(v)) },
+            }
+        }
+        .Binary { op: .And, left, right } => {
+            let a = truth_of(left.value(row)?)
+            if a is .Some(false) { return .Integer(0) }
+            // `NULL AND x` is unknown, unless x is false.
+            let b = truth_of(right.value(row)?)
+            if b is .Some(false) { .Integer(0) } else if a.is_none() || b.is_none() { .Null } else { .Integer(1) }
+        }
+        .Binary { op: .Or, left, right } => {
+            let a = truth_of(left.value(row)?)
+            if a is .Some(true) { return .Integer(1) }
+            let b = truth_of(right.value(row)?)
+            if b is .Some(true) { .Integer(1) } else if a.is_none() || b.is_none() { .Null } else { .Integer(0) }
+        }
+        .Binary { op: .Concat, left, right } => {
+            let (a, b) = (left.value(row)?, right.value(row)?)
+            if a is .Null || b is .Null { return .Null }
+            let bytes = bytes_of(a)
+            bytes.push_bytes(bytes_of(b))
+            text_value(move bytes)?
+        }
+        .Binary { op, left, right } => arithmetic(op, left.value(row)?, right.value(row)?),
+        .Compare { op, left, right, rule } => compare(op, left.value(row)?, right.value(row)?, rule),
+        .IsTruth { value, truth } => truth_value(truth_of(value.value(row)?) == .Some(truth)),
+        .Between { value, low, high, low_rule, high_rule } => {
+            let v = value.value(row)?
+            let above = truth_of(compare(.GreaterOrEqual, v.clone(), low.value(row)?, low_rule))
+            let below = truth_of(compare(.LessOrEqual, v, high.value(row)?, high_rule))
+            if above is .Some(false) || below is .Some(false) { .Integer(0) } else if above.is_none() || below.is_none() { .Null } else { .Integer(1) }
+        }
+        .InList { value, list, rule } => {
+            if list.is_empty() { return .Integer(0) }
+            let v = value.value(row)?
+            if v is .Null { return .Null }
+            let unknown = false
+            for item in list {
+                match truth_of(compare(.Equal, v.clone(), item.value(row)?, rule)) {
+                    .Some(true) => return .Integer(1),
+                    .Some(false) => {}
+                    .None => unknown = true,
+                }
+            }
+            if unknown { .Null } else { .Integer(0) }
+        }
+        .Case { base, branches, otherwise } => {
+            let wanted: Option<Value> = if base is .Some(f) { .Some(f.value(row)?) } else { .None }
+            for branch in branches {
+                let when = branch.when.value(row)?
+                let found = if wanted is .Some(v) { compare(.Equal, v.clone(), when, branch.rule) } else { when }
+                if truth_of(found) is .Some(true) { return branch.then.value(row)? }
+            }
+            if otherwise is .Some(f) { f.value(row)? } else { .Null }
+        }
+        .Cast { value, affinity } => cast(value.value(row)?, affinity)?,
+        // These stop at the first argument that is enough.
+        .Call { function: .Coalesce, arguments, .. } => {
+            for argument in arguments {
+                let v = argument.value(row)?
+                if !(v is .Null) { return v }
+            }
+            .Null
+        }
+        .Call { function, arguments, collation } => call(function, [argument.value(row)? for argument in arguments], collation)?,
+    }
+}
+
+/// Whether the value is the same for every row.
+pub fn Formula.is_constant(formula: Formula) -> bool {
+    match formula {
+        .Constant(_) => true,
+        .Column(_) => false,
+        .Unary { operand, .. } => operand.is_constant(),
+        .Binary { left, right, .. } | .Compare { left, right, .. } => left.is_constant() && right.is_constant(),
+        .IsTruth { value, .. } | .Cast { value, .. } => value.is_constant(),
+        .Between { value, low, high, .. } => value.is_constant() && low.is_constant() && high.is_constant(),
+        .InList { value, list, .. } => value.is_constant() && list.view_of().all { f => f.is_constant() },
+        .Case { base, branches, otherwise } => {
+            for branch in branches { if !branch.when.is_constant() || !branch.then.is_constant() { return false } }
+            (if base is .Some(f) { f.is_constant() } else { true }) && (if otherwise is .Some(f) { f.is_constant() } else { true })
+        }
+        .Call { arguments, .. } => arguments.view_of().all { f => f.is_constant() },
+    }
+}
+
+// --- Three-valued logic ---
+
+/// Whether a value counts as true. `None` is unknown, the truth of NULL.
+pub fn truth_of(v: Value) -> Option<bool> {
+    match v { .Null => .None, .Integer(n) => .Some(n != 0), _ => .Some(real_of(v) != 0.0) }
+}
+
+fn truth_value(truth: bool) -> Value { .Integer(if truth { 1 } else { 0 }) }
+
+/// Compares two values. The result is unknown if one of them is NULL, but not for IS.
+fn compare(op: BinaryOp, move a: Value, move b: Value, rule: Rule) -> Value {
+    if a is .Null || b is .Null {
+        return if op == .Is { truth_value(a is .Null && b is .Null) } else { .Null }
+    }
+    if rule.affinity.is_number() {
+        a = number_if_whole(move a)
+        b = number_if_whole(move b)
+    } else if rule.affinity == .Text && (a is .Text(_) || b is .Text(_)) {
+        a = Affinity.Text.convert(move a)
+        b = Affinity.Text.convert(move b)
+    }
+    let order = compare_values(a, b, rule.collation)
+    truth_value(match op {
+        .Equal | .Is => order == .Equal,
+        .NotEqual => order != .Equal,
+        .Less => order == .Less,
+        .LessOrEqual => order != .Greater,
+        .Greater => order == .Greater,
+        _ => order != .Less,
+    })
+}
+
+// --- Conversions. They never fail: a text without a number at its start counts as 0. ---
+
+/// The value as an integer or a real.
+pub fn number_of(v: Value) -> Value {
+    match v { .Integer(_) | .Real(_) => v.clone(), .Null => .Integer(0), _ => number_in(bytes_of(v)).value }
+}
+
+pub fn integer_of(v: Value) -> i64 {
+    match v { .Integer(n) => n, .Real(r) => real_to_integer(r), .Null => 0, _ => integer_in(bytes_of(v)) }
+}
+
+pub fn real_of(v: Value) -> f64 {
+    match number_of(v) { .Integer(n) => n.to_f64(), .Real(r) => r, _ => 0.0 }
+}
+
+/// The bytes of a text or a blob, or a number written as text.
+pub fn bytes_of(v: Value) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    match v {
+        .Null => {}
+        .Integer(n) => bytes.push_i64(n),
+        .Real(r) => bytes.push_str(real_text(r)),
+        .Text(text) => bytes.push_str(text),
+        .Blob(blob) => bytes.push_bytes(blob),
+    }
+    bytes
+}
+
+/// Bytes as a text. SQLite accepts all bytes, but a text of bqlite is always UTF-8.
+pub fn text_value(move bytes: std.bytes.Bytes) -> Value fails { Refused } {
+    .Text(try { bytes.to_str()? } catch { std.Malformed { .. } => fail Refused { reason: "a blob that is not UTF-8 was used as text, and bqlite does not support that" } })
+}
+
+fn cast(move v: Value, affinity: Affinity) -> Value fails { Refused } {
+    if v is .Null { return .Null }
+    match affinity {
+        .Text => text_value(bytes_of(v))?,
+        .Blob => .Blob(bytes_of(v).into_vec()),
+        .Integer => .Integer(integer_of(v)),
+        .Real => .Real(real_of(v)),
+        .Numeric => {
+            if v is .Integer(_) | .Real(_) { return v }
+            let number = number_of(v)
+            // Only a small real without a fraction becomes an integer here, up to 2^51.
+            if number is .Real(r) && r.abs() <= 2251799813685248.0 && exact_integer(r) is .Some(n) { .Integer(n) } else { number }
+        }
+    }
+}
+
+// --- Arithmetic ---
+
+fn arithmetic(op: BinaryOp, a: Value, b: Value) -> Value {
+    if a is .Null || b is .Null { return .Null }
+    match op {
+        .BitAnd => return .Integer(integer_of(a) & integer_of(b)),
+        .BitOr => return .Integer(integer_of(a) | integer_of(b)),
+        .ShiftLeft => return .Integer(shift_left(integer_of(a), integer_of(b))),
+        .ShiftRight => return .Integer(shift_left(integer_of(a), integer_of(b).saturating_mul(-1))),
+        _ => {}
+    }
+    let (x, y) = (number_of(a), number_of(b))
+    if op == .Remainder {
+        let (n, by) = (integer_of(a), integer_of(b))
+        if by == 0 { return .Null }
+        // The smallest integer % -1 would trap, and everything % -1 is 0.
+        let rest = if by == -1 { 0 } else { n % by }
+        return if x is .Integer(_) && y is .Integer(_) { .Integer(rest) } else { .Real(rest.to_f64()) }
+    }
+    if x is .Integer(n) && y is .Integer(m) {
+        if op == .Divide && m == 0 { return .Null }
+        let exact: Option<i64> = try {
+            .Some(match op { .Add => n.checked_add(m)?, .Subtract => n.checked_sub(m)?, .Multiply => n.checked_mul(m)?, _ => n.checked_div(m)? })
+        } catch { std.Overflow { .. } | std.DivByZero { .. } => .None }
+        // A result that does not fit in 64 bits is computed again with reals.
+        if exact is .Some(result) { return .Integer(result) }
+    }
+    let (r, s) = (real_of(x), real_of(y))
+    if op == .Divide && s == 0.0 { return .Null }
+    let result = match op { .Add => r + s, .Subtract => r - s, .Multiply => r * s, _ => r / s }
+    // Infinity minus infinity is not a number, and SQL has no such value.
+    if result.is_nan() { .Null } else { .Real(result) }
+}
+
+/// Shifts to the left, or to the right if `by` is negative. Bits that leave are lost, and the sign stays when shifting right.
+fn shift_left(n: i64, by: i64) -> i64 {
+    if by >= 64 { return 0 }
+    if by >= 0 { return (n.cast_unsigned() << by.to_u64()).cast_signed() }
+    n >> std.num.min(-std.num.max(by, -63), 63)
+}

@@ -1,0 +1,30 @@
+namespace bqlite
+
+priv fn schema_from(sql: str) -> Schema fails { Refused } {
+    let .Some(.CreateTable(create)) = parse(sql)? else { fail Refused { reason: "not a CREATE TABLE" } }
+    schema_of(create)?
+}
+
+test "CREATE TABLE says what each column means" {
+    let schema = schema_from("CREATE TABLE t(Id integer primary key, name VARCHAR(8) COLLATE nocase DEFAULT 'x', price REAL DEFAULT -5, other)")?
+    assert schema.rowid_column == .Some(0)
+    assert schema.read_only.is_none()
+    assert [column.affinity for column in schema.columns] == [Affinity.Integer, .Text, .Real, .Blob]
+    assert schema.columns[1].collation == .NoCase
+    assert schema.columns[1].default == .Some(.Text("x"))
+    assert schema.columns[2].default == .Some(.Real(-5.0))
+    assert schema.find_column("NAME") == .Some(1)
+    assert schema.find_column("rowid") == .None
+}
+
+test "only INTEGER PRIMARY KEY is the rowid" {
+    let cases = [
+        ("a INTEGER PRIMARY KEY", true, true), ("a INTEGER, PRIMARY KEY (a)", true, true), ("a INTEGER PRIMARY KEY AUTOINCREMENT", true, false),
+        ("a INT PRIMARY KEY", false, false), ("a INTEGER PRIMARY KEY DESC", false, false), ("a TEXT PRIMARY KEY", false, false), ("a INTEGER, b, PRIMARY KEY (a, b)", false, false),
+    ]
+    for (columns, is_rowid, can_write) in cases {
+        let schema = schema_from("CREATE TABLE t($columns)")?
+        assert schema.rowid_column.is_some() == is_rowid
+        assert schema.read_only.is_none() == can_write
+    }
+}

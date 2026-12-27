@@ -13,8 +13,17 @@ It needs macOS on Apple silicon.
 ```sh
 tools/fetch-blood                      # once: download the pinned Blood release
 tools/blood run -- create . school.db
-tools/blood run -- shell school.db     # then type: help
+tools/blood run -- shell school.db     # then type SQL, or .help
 ```
+
+```sql
+CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+INSERT INTO people(name, age) VALUES ('Ann', 30), ('Bob', 25);
+SELECT name FROM people WHERE age > 26 ORDER BY name;
+EXPLAIN SELECT name FROM people WHERE id = 1;    -- the steps of the query
+```
+
+`shell school.db < file.sql` runs a file. It prints what `sqlite3 school.db < file.sql` prints.
 
 ## Test it
 
@@ -22,13 +31,15 @@ tools/blood run -- shell school.db     # then type: help
 tools/test-all    # everything below, in about a minute
 ```
 
-`tests/compare_parser.py` needs the public sqllogictest files, which are not in this repository. Without them it stops and says where to get them.
+`tests/compare_parser.py` and `tests/compare_slt.py` need the public sqllogictest files, which are not in this repository. Without them they stop and say where to get them.
 
 It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power losses). Then it runs the scripts that compare bqlite with the real `sqlite3`:
 
 | Script | Compares |
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
+| `tests/compare_sql.py` | Random statements on random tables print the same and leave the same rows |
+| `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |

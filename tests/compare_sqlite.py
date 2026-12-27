@@ -14,7 +14,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from programs import change, check, refused, shell, sqlite
+from programs import PROGRAMS, both, check, refused, run_bqlite, sqlite
 
 SEEDS = range(3)
 # (page size, reserved bytes per page) of the files that sqlite3 makes.
@@ -49,27 +49,19 @@ def most_bytes(row):
     return 20 + sum(3 + (len(v.encode()) if isinstance(v, str) else len(v) if isinstance(v, bytes) else 8) for v in row)
 
 
-def for_bqlite(v):
+def literal(v):
+    """The value as SQL."""
     if v is None:
-        return "null"
+        return "NULL"
     if isinstance(v, bytes):
         return f"X'{v.hex()}'"
     if isinstance(v, str):
         return "'" + v.replace("'", "''") + "'"
-    return repr(v).replace("inf", "1e999")
+    return repr(v).replace("inf", "9e999")
 
 
-def for_sqlite(v):
-    # Hexadecimal forms, so that no text or number parser stands between the test and the file.
-    if v is None:
-        return "null"
-    if isinstance(v, bytes):
-        return f"x'{v.hex()}'"
-    if isinstance(v, str):
-        return f"cast(x'{v.encode().hex()}' as text)"
-    if isinstance(v, float):
-        return f"ieee754_from_blob(x'{struct.pack('>d', v).hex()}')"
-    return str(v) if v > -(2**63) else "(-9223372036854775807 - 1)"
+def name(text):
+    return '"' + text.replace('"', '""') + '"'
 
 
 def exact(rows):
@@ -80,43 +72,16 @@ def exact(rows):
 # --- Reading a table with both programs ---
 
 
-VALUE = re.compile(rb"\|(?:(NULL)|X'([0-9A-F]*)'|'((?:[^']|'')*)'|([^|\n]+))")
-
-
-def rows_from_bqlite(db, table):
-    out, errors = shell(db, [f"select {name_for_bqlite(table)}"])
-    check(errors == "", f"bqlite cannot read {table} in {db}", errors)
-    rows, at = [], 0
-    while at < len(out):
-        rowid = re.compile(rb"-?\d+").match(out, at)
-        at, values = rowid.end(), []
-        while out[at : at + 1] == b"|":
-            found = VALUE.match(out, at)
-            null, blob, text, number = found.groups()
-            if null:
-                values.append(None)
-            elif blob is not None:
-                values.append(bytes.fromhex(blob.decode()))
-            elif text is not None:
-                values.append(text.decode().replace("''", "'"))
-            else:
-                values.append(int(number) if re.fullmatch(rb"-?\d+", number) else float(number))
-            at = found.end()
-        check(out[at : at + 1] == b"\n", "bqlite printed a row that cannot be read back", out[at : at + 80])
-        at += 1
-        rows.append((int(rowid[0]), values))
-    return rows
-
-
 def rows_from_sqlite(db, table, columns):
     """Reads the rows, and checks the whole file with `integrity_check` first."""
+    # Hexadecimal forms, so that no printed number stands between the test and the file.
     fields = [
         f"typeof({c}) || ':' || case typeof({c}) when 'integer' then {c} when 'real' then hex(ieee754_to_blob({c})) else hex(cast({c} as blob)) end"
-        for c in map(name_for_sqlite, columns)
+        for c in map(name, columns)
     ]
     # `null || text` is null, so a null value prints nothing after its type.
     fields = [f"coalesce({f}, 'null:')" for f in fields]
-    health, *lines = sqlite(db, f"pragma integrity_check; select rowid, {', '.join(fields)} from {name_for_sqlite(table)} order by rowid;")
+    health, *lines = sqlite(db, f"pragma integrity_check; select rowid, {', '.join(fields)} from {name(table)} order by rowid;")
     check(health == "ok", f"integrity_check fails for {db}", health)
     rows = []
     for line in lines:
@@ -135,50 +100,30 @@ def rows_from_sqlite(db, table, columns):
     return rows
 
 
-def name_for_sqlite(name):
-    return '"' + name.replace('"', '""') + '"'
-
-
-def name_for_bqlite(name):
-    return "'" + name.replace("'", "''") + "'"
-
-
 def agree(db, table, columns, expected, when):
-    """Both programs must read exactly the expected rows, and sqlite3 must find the file healthy."""
+    """sqlite3 must find the file healthy and read exactly the expected rows. bqlite must print the same as sqlite3."""
     wanted = exact(sorted(expected.items()))
-    for program, rows in (("sqlite3", rows_from_sqlite(db, table, columns)), ("bqlite", rows_from_bqlite(db, table))):
-        got = exact(rows)
-        wrong = next((pair for pair in zip(got, wanted) if pair[0] != pair[1]), (len(got), len(wanted)))
-        check(got == wanted, f"{program} reads other rows of {table} {when} in {db}", f"got:    {wrong[0]}", f"wanted: {wrong[1]}")
+    got = exact(rows_from_sqlite(db, table, columns))
+    wrong = next((pair for pair in zip(got, wanted) if pair[0] != pair[1]), (len(got), len(wanted)))
+    check(got == wanted, f"sqlite3 reads other rows of {table} {when} in {db}", f"got:    {wrong[0]}", f"wanted: {wrong[1]}")
+    both(db, f"SELECT rowid, {', '.join(f'quote({name(column)})' for column in columns)} FROM {name(table)};")
 
 
 # --- Changing a table with one program, and the expected rows with it ---
 
 
-def bqlite_insert(db, table, expected, rows):
-    out = change(db, [" ".join(["insert", name_for_bqlite(table), *map(for_bqlite, row)]) for row in rows])
-    for row, line in zip(rows, out, strict=True):
-        rowid = max(expected, default=0) + 1
-        check(line == f"inserted row {rowid}", "bqlite chose another rowid", line, f"wanted {rowid}")
-        expected[rowid] = row
+def insert(db, program, table, expected, rows, rowids=None):
+    """Adds rows. Without rowids, the program must choose the next ones."""
+    sql = "BEGIN;\n"
+    for number, row in enumerate(rows):
+        values = ", ".join(map(literal, row))
+        sql += f"INSERT INTO {name(table)} VALUES({values});\n" if rowids is None else f"INSERT INTO {name(table)}(rowid, a, b) VALUES({rowids[number]}, {values});\n"
+        expected[max(expected, default=0) + 1 if rowids is None else rowids[number]] = row
+    PROGRAMS[program](db, sql + "COMMIT;")
 
 
-def sqlite_insert(db, table, expected, rows):
-    sql = "begin;"
-    for row in rows:
-        sql += f"insert into {name_for_sqlite(table)} values({', '.join(map(for_sqlite, row))});\n"
-        expected[max(expected, default=0) + 1] = row
-    sqlite(db, sql + "commit;")
-
-
-def bqlite_delete(db, table, expected, rowids):
-    change(db, [f"delete {name_for_bqlite(table)} {rowid}" for rowid in rowids])
-    for rowid in rowids:
-        del expected[rowid]
-
-
-def sqlite_delete(db, table, expected, rowids):
-    sqlite(db, "begin;" + "".join(f"delete from {name_for_sqlite(table)} where rowid = {rowid};" for rowid in rowids) + "commit;")
+def delete(db, program, table, expected, rowids):
+    PROGRAMS[program](db, "BEGIN;\n" + "".join(f"DELETE FROM {name(table)} WHERE rowid = {rowid};\n" for rowid in rowids) + "COMMIT;")
     for rowid in rowids:
         del expected[rowid]
 
@@ -211,18 +156,18 @@ def bqlite_writes(folder, seed):
     new_file(db, None)
     tables = {"select": ["order", "group by"], "表 'a' \"b\"": ["名", 'x", "y', "'", "é", "É"], "t": [f"c{i}" for i in range(rng.randint(130, 200))]}
     for table, columns in tables.items():
-        change(db, [" ".join(["table", name_for_bqlite(table), *map(name_for_bqlite, columns)])])
+        run_bqlite(db, f"CREATE TABLE {name(table)}({', '.join(map(name, columns))});")
     for table, columns in tables.items():
         expected = {}
         agree(db, table, columns, expected, "after creating the table")
         longest = 3 if table == "t" else 40
-        bqlite_insert(db, table, expected, [random_row(rng, len(columns), longest) for _ in range(3 if table == "t" else 12)])
+        insert(db, "bqlite", table, expected, [random_row(rng, len(columns), longest) for _ in range(3 if table == "t" else 12)])
         agree(db, table, columns, expected, "after inserts")
-        bqlite_delete(db, table, expected, some(rng, expected))
+        delete(db, "bqlite", table, expected, some(rng, expected))
         agree(db, table, columns, expected, "after deletes")
-        bqlite_insert(db, table, expected, [random_row(rng, len(columns), longest) for _ in range(40)])
+        insert(db, "bqlite", table, expected, [random_row(rng, len(columns), longest) for _ in range(40)])
         agree(db, table, columns, expected, "with several pages")
-        bqlite_delete(db, table, expected, list(expected))
+        delete(db, "bqlite", table, expected, list(expected))
         agree(db, table, columns, expected, "after deleting every row")
 
 
@@ -235,24 +180,23 @@ def sqlite_writes(folder, seed, shape):
     rng = random.Random(f"{seed} {shape}")
     db = folder / f"sqlite-{seed}-{page_size}-{reserved}.db"
     new_file(db, shape)
-    columns = ["a", "b", "c"]
-    sqlite(db, "create table t(a, b, c); create view v as select 1; create index i on t(b) where a is 7;")
+    sqlite(db, "create table t(a, b); create view v as select 1; create index i on t(b) where a is 7;")
     expected, room = {}, page_size - reserved - 8
     longest = 10 if page_size < 4096 else 400
-    while room > 0 and len(expected) < 300:
-        row = random_row(rng, 3, longest)
+    rows = {}
+    while room > 0 and len(rows) < 300:
+        row = random_row(rng, 2, longest)
         room -= most_bytes(row)
         if room > 0:
-            expected[rng.getrandbits(rng.randint(1, 63)) * rng.choice([1, -1])] = row
-    values = ", ".join(f"({rowid}, {', '.join(map(for_sqlite, row))})" for rowid, row in expected.items())
-    sqlite(db, f"insert into t(rowid, a, b, c) values {values};")
-    agree(db, "t", columns, expected, "after sqlite3 wrote it")
-    sqlite_delete(db, "t", expected, some(rng, expected))
+            rows[rng.getrandbits(rng.randint(1, 63)) * rng.choice([1, -1])] = row
+    insert(db, "sqlite3", "t", expected, list(rows.values()), list(rows))
+    agree(db, "t", ["a", "b"], expected, "after sqlite3 wrote it")
+    delete(db, "sqlite3", "t", expected, some(rng, expected))
     root = int(sqlite(db, "select rootpage from sqlite_schema where name = 't';")[0])
     has_free_block = db.read_bytes()[(root - 1) * page_size :][1:3] != b"\0\0"
     free_blocks_read += has_free_block
-    agree(db, "t", columns, expected, "after sqlite3 deleted rows")
-    refused(db, "insert t 1 2 3", "index i")
+    agree(db, "t", ["a", "b"], expected, "after sqlite3 deleted rows")
+    refused(db, "INSERT INTO t VALUES(1, 2);", "index i")
 
 
 def take_turns(folder, seed, shape):
@@ -261,12 +205,12 @@ def take_turns(folder, seed, shape):
     new_file(db, shape)
     page_size, reserved = shape or (4096, 0)
     columns, expected = ["a", "b"], {}
-    change(db, ["table people a b", "table other x"])
+    run_bqlite(db, "CREATE TABLE people(a, b); CREATE TABLE other(x);")
     agree(db, "people", columns, expected, "after bqlite created it")
     check(db.read_bytes()[44:60] == bytes([0, 0, 0, 4, *[0] * 11, 1]), "a file with a table must name schema format 4 and UTF-8")
     for turn in range(8):
-        insert, delete = (bqlite_insert, bqlite_delete) if turn % 2 else (sqlite_insert, sqlite_delete)
-        delete(db, "people", expected, some(rng, expected))
+        program = ("sqlite3", "bqlite")[turn % 2]
+        delete(db, program, "people", expected, some(rng, expected))
         rows, room = [], page_size - reserved - 8 - sum(map(most_bytes, expected.values()))
         while len(rows) < 20:
             row = random_row(rng, len(columns), 10 if page_size < 4096 else 200)
@@ -274,104 +218,182 @@ def take_turns(folder, seed, shape):
             if room < 0:
                 break
             rows.append(row)
-        if rows:
-            insert(db, "people", expected, rows)
+        insert(db, program, "people", expected, rows)
         agree(db, "people", columns, expected, f"after turn {turn}")
         if turn == 4:
-            # sqlite3 keeps the short old rows, and gives the new column the value null.
-            sqlite(db, 'alter table people add column "c";')
+            # sqlite3 keeps the short old rows, and gives the new column its default value.
+            sqlite(db, "alter table people add column c default 'new';")
             columns.append("c")
             for row in expected.values():
-                row.append(None)
+                row.append("new")
             agree(db, "people", columns, expected, "after sqlite3 added a column")
-    sqlite(db, "drop table other; create table later(x); vacuum;")
+    PROGRAMS[rng.choice(["bqlite", "sqlite3"])](db, "DROP TABLE other; CREATE TABLE later(x);")
+    sqlite(db, "vacuum;")
     # VACUUM gives the rows new rowids, from 1 on.
     expected = dict(enumerate((row for _, row in sorted(expected.items())), start=1))
     agree(db, "people", columns, expected, "after sqlite3 rebuilt the file")
-    change(db, ["table last x"])
+    run_bqlite(db, "CREATE TABLE last(x);")
     agree(db, "last", ["x"], {}, "after bqlite added a table again")
+
+
+def drop_tables(folder, shape):
+    """DROP TABLE must give back every page, and DROP and UPDATE must do the same in both programs."""
+    db = folder / f"drop-{shape}.db"
+    new_file(db, shape)
+    fill = "INSERT INTO {0} VALUES(1, X'00'), (2, 'x');\n" + "INSERT INTO {0} SELECT NULL, a || b FROM {0};\n" * 9 + "UPDATE {0} SET b = zeroblob(id * 20) WHERE id % 50 = 0;\n"
+    fill = fill.replace("a || b", "'some text ' || id")
+    for program, other in (("bqlite", "sqlite3"), ("sqlite3", "bqlite")):
+        PROGRAMS[program](db, "CREATE TABLE gone(id INTEGER PRIMARY KEY, b);\n" + fill.format("gone"))
+        PROGRAMS[other](db, "CREATE TABLE stays(id INTEGER PRIMARY KEY, b);\n" + fill.format("stays"))
+        both(db, "SELECT id, quote(b) FROM gone;")
+        check(both(db, "SELECT * FROM gone;") == both(db, "SELECT * FROM stays;"), "the programs filled two tables in different ways")
+        for table in ("stays", "gone"):
+            PROGRAMS[program](db, f"DROP TABLE {table};")
+            check(sqlite(db, "pragma integrity_check;") == ["ok"], f"integrity_check fails after {program} dropped {table}")
+        pages, free = map(int, sqlite(db, "pragma page_count; pragma freelist_count;"))
+        check(pages > 20 and free == pages - 1, f"{program} did not give back all pages of the dropped tables", pages, free)
+    refused(db, "DROP TABLE gone;", "no table gone")
+    run_bqlite(db, "DROP TABLE IF EXISTS gone;")
 
 
 def refusals(folder):
     db = folder / "refusals.db"
     new_file(db, None)
-    change(db, ["table people name age", "insert people 'Ann' 30"])
-    for command, reason in [
-        ("insert people 'Ann'", "has 2 columns"),
-        ("insert people 'Ann' 30 1", "has 2 columns"),
-        ("insert people Ann 30", "not a value"),
-        ("insert people 'Ann 30", "a quote is not closed"),
-        ("insert nobody 1", "no table nobody"),
-        ("select nobody", "no table nobody"),
-        ("delete people 2", "no row 2"),
-        ("delete people x", "not a rowid"),
-        ("delete people", "needs one rowid"),
-        ("get people 2", "no row 2"),
-        ("get people x", "not a rowid"),
-        ("get people", "needs one rowid"),
-        ("table PEOPLE a", "exists already"),
-        ("table sqlite_people a", "belong to SQLite"),
-        ("table pets a b A", "appears twice"),
-        ("table pets", "1 to 2000 columns"),
-        ("drop people", "no command drop"),
+    run_bqlite(db, "CREATE TABLE people(id INTEGER PRIMARY KEY, name); INSERT INTO people VALUES(1, 'Ann');")
+    for sql, reason in [
+        ("INSERT INTO people VALUES('Ann');", "has 2 columns but 1 values were supplied"),
+        ("INSERT INTO people(name) VALUES('Ann', 30);", "2 values for 1 columns"),
+        ("INSERT INTO people(age) VALUES(30);", "no column named age"),
+        ("INSERT INTO people VALUES(1, 'Bob');", "UNIQUE constraint failed: people.id"),
+        ("INSERT INTO people VALUES('x', 'Bob');", "datatype mismatch"),
+        ("INSERT INTO people VALUES(2, 'Bob'), (3, 'Eve'), (1, 'Dan');", "UNIQUE constraint failed: people.id"),
+        ("INSERT OR IGNORE INTO people VALUES(1, 'Bob');", "OR IGNORE"),
+        ("INSERT INTO nobody VALUES(1);", "no table nobody"),
+        ("UPDATE people SET id = NULL;", "datatype mismatch"),
+        ("UPDATE people SET age = 3;", "no column named age"),
+        ("SELECT * FROM nobody;", "no table nobody"),
+        ("SELECT age FROM people;", "no column age"),
+        ("SELECT people.age FROM people;", "no column people.age"),
+        ("SELECT count(*) FROM people;", "count yet"),
+        ("SELECT * FROM people, people AS p;", "more than one table"),
+        ("SELECT (SELECT 1);", "a query inside an expression"),
+        ("SELECT 1 UNION SELECT 2;", "UNION"),
+        ("SELECT random();", "know the function random"),
+        ("SELECT abs(1, 2);", "does not take 2 arguments"),
+        ("SELECT 1 LIMIT 'x';", "datatype mismatch"),
+        ("SELECT 1 ORDER BY 2;", "does not name a result column"),
+        ("CREATE TABLE PEOPLE(a);", "exists already"),
+        ("CREATE TABLE sqlite_people(a);", "belong to SQLite"),
+        ("CREATE TABLE pets(a, b, A);", "appears twice"),
+        ("CREATE TABLE pets(a NOT NULL);", "NOT NULL"),
+        ("CREATE TABLE pets(a UNIQUE);", "UNIQUE"),
+        ("CREATE TABLE pets(a TEXT PRIMARY KEY);", "PRIMARY KEY"),
+        ("CREATE TABLE pets(a CHECK (a > 1));", "CHECK"),
+        ("CREATE TABLE pets(a REFERENCES people);", "REFERENCES"),
+        ("CREATE INDEX i ON people(name);", "CREATE INDEX"),
+        ("DELETE FROM sqlite_schema;", "belongs to SQLite"),
+        ("COMMIT;", "no transaction is open"),
+        ("SELEC 1;", "SELEC"),
+        (".nothing", "no command .nothing"),
     ]:
-        refused(db, command, reason)
+        refused(db, sql, reason)
 
     wide = folder / "wide.db"
     new_file(wide, (65536, 0))
     names = [f"c{i}" for i in range(2001)]
-    refused(wide, f"table t {' '.join(names)}", "1 to 2000 columns")
-    change(wide, [f"table t {' '.join(names[:2000])}", f"insert t {' '.join(['7'] * 2000)}"])
-    check(rows_from_bqlite(wide, "t") == [(1, [7] * 2000)], "bqlite reads another row with 2000 columns")
-    check(sqlite(wide, "select c0, c1999 from t; pragma integrity_check;") == ["7|7", "ok"], "sqlite3 reads another row with 2000 columns")
+    refused(wide, f"CREATE TABLE t({', '.join(names)});", "2000 columns")
+    run_bqlite(wide, f"CREATE TABLE t({', '.join(names[:2000])}); INSERT INTO t VALUES({', '.join('7' * 2000)});")
+    check(both(wide, "SELECT * FROM t; SELECT c0, c1999 FROM t WHERE c1998 = 7;") == ["|".join("7" * 2000), "7|7"], "the row with 2000 columns is wrong")
+    check(sqlite(wide, "pragma integrity_check;") == ["ok"], "integrity_check fails with 2000 columns")
 
     # Tables and files that sqlite3 made and bqlite must not change, or cannot read.
-    only_reads = "Change this table with sqlite3"
     for number, (sql, read_reason, write_reason) in enumerate([
-        ("create table t(a, b);", None, only_reads),
-        ('create table "t"("a" text, "b");', None, only_reads),
-        ('create table "t"("a",  "b");', None, only_reads),
-        ('create table "t"("a", "b", unique("a"));', None, "index sqlite_autoindex"),
-        ('create table "t"("a", "b"); create index i on t(a);', None, "index i"),
-        ('create table "t"("a", "b"); create trigger g after insert on T begin select 1; end;', None, "trigger g"),
-        ('create table "t"("a" primary key, "b") without rowid;', "WITHOUT ROWID", only_reads),
-        ("create virtual table t using fts5(a, b);", "no page in the file", only_reads),
-        ("""create table "t"("a", "b"); insert into t values(1, cast(x'ff' as text));""", "not UTF-8", None),
-        ('pragma encoding = "UTF-16le"; create table "t"("a", "b");', "UTF-16", "UTF-16"),
-        ('pragma journal_mode = wal; create table "t"("a", "b");', "WAL", "WAL"),
-        ('create view t as select 1; create table "u"("a");', "no table t", "no table t"),
-        ('create table "t"("a", "b"); insert into t(rowid) values(9223372036854775807);', None, "largest possible rowid"),
+        ("create table t(a, b, unique(a));", None, "UNIQUE"),
+        ("create table t(a text primary key, b);", None, "PRIMARY KEY"),
+        ("create table t(a integer primary key autoincrement, b);", None, "AUTOINCREMENT"),
+        ("create table t(a not null, b);", None, "NOT NULL"),
+        ("create table t(a, b, check (a > 1));", None, "CHECK"),
+        ("create table t(a, b references u);", None, "REFERENCES"),
+        ("create table t(a int, b any) strict;", None, "STRICT"),
+        ("create table t(a, b default (1 + 2));", None, "DEFAULT"),
+        ("create table t(a, b); create index i on t(a);", None, "index i"),
+        ("create table t(a, b); create trigger g after insert on T begin select 1; end;", None, "trigger g"),
+        ("create table t(a primary key, b) without rowid;", "WITHOUT ROWID", "WITHOUT ROWID"),
+        ("create table t(a, b as (a + 1));", "computed columns", "computed columns"),
+        ("create virtual table t using fts5(a, b);", "no page in the file", "no page in the file"),
+        ("create table t(a, b); insert into t values(1, cast(x'ff' as text));", "not UTF-8", None),
+        ("pragma encoding = 'UTF-16le'; create table t(a, b);", "UTF-16", "UTF-16"),
+        ("pragma journal_mode = wal; create table t(a, b);", "WAL", "WAL"),
+        ("create view t as select 1; create table u(a);", "views", "views"),
+        ("create table t(a, b); insert into t(rowid) values(9223372036854775807);", None, "largest possible rowid"),
     ]):
         made = folder / f"made-{number}.db"
         sqlite(made, sql)
         if read_reason:
-            refused(made, "select t", read_reason)
+            refused(made, "SELECT * FROM t;", read_reason)
         else:
-            shell(made, ["select t"])
+            both(made, "SELECT * FROM t;")
         if write_reason:
-            refused(made, "insert t 1 2", write_reason)
+            refused(made, "INSERT INTO t VALUES(1, 2);", write_reason)
             if "rowid" not in write_reason:
-                refused(made, "delete t 1", write_reason)
+                refused(made, "DELETE FROM t;", write_reason)
+                refused(made, "DROP TABLE t;", write_reason)
         else:
-            change(made, ["insert t 1 2"])
+            run_bqlite(made, "INSERT INTO t VALUES(1, 2);")
             check(sqlite(made, "pragma integrity_check;") == ["ok"], "integrity_check fails after an insert")
 
     names = folder / "names.db"
     sqlite(names, "create table t(a); create index i on t(a); create view v as select 1; create trigger g after insert on t begin select 1; end;")
-    for name in ("T", "I", "V"):
-        refused(names, f"table {name} a", "exists already")
-    change(names, ["table g a", "insert g 1"])
+    for table in ("T", "I", "V"):
+        refused(names, f"CREATE TABLE {table}(a);", "exists already")
+    run_bqlite(names, "CREATE TABLE g(a); INSERT INTO g VALUES(1);")
     agree(names, "g", ["a"], {1: [1]}, "with the name of a trigger")
 
     vacuum = folder / "vacuum.db"
-    sqlite(vacuum, 'pragma auto_vacuum = full; create table "t"("a");')
-    refused(vacuum, "table u a", "auto-vacuum")
-    change(vacuum, ["insert t 1"])
+    sqlite(vacuum, "pragma auto_vacuum = full; create table t(a);")
+    refused(vacuum, "CREATE TABLE u(a);", "auto-vacuum")
+    run_bqlite(vacuum, "INSERT INTO t VALUES(1);")
     agree(vacuum, "t", ["a"], {1: [1]}, "in an auto-vacuum file")
 
     cut = folder / "cut.db"
     cut.write_bytes(db.read_bytes()[:4096])
-    refused(cut, "select people", "ends after 1")
+    refused(cut, "SELECT * FROM people;", "ends after 1")
+
+
+SCRIPT = """
+-- Several statements on a line, one on several lines, and comments between them.
+CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT DEFAULT 'none', r REAL); INSERT INTO t(r) VALUES(1), (2.5);
+SELECT a,
+       r /* a ; in a comment */ , 'a ; in a text
+on two lines'
+  FROM t
+  ;
+-- An error ends the rest of its line, and the next line runs.
+SELECT 1; SELECT nothing; SELECT 2;
+SELECT 3;
+INSERT INTO t VALUES(5, 'five', 5), (1, 'one', 1);
+UPDATE t SET id = id + 1;
+BEGIN; INSERT INTO t VALUES(9, 'nine', 9);
+INSERT INTO t VALUES(10, 'ten', 10), (9, 'nine', 9);
+UPDATE t SET id = 9 WHERE id < 3; SELECT 'a statement that fails while it runs does not end the line';
+COMMIT;
+BEGIN; DELETE FROM t; SELECT 'none' FROM t; ROLLBACK;
+SELECT * FROM t;
+SELECT char(7, 27, 13, 65), 'tab\t', X'41FF0042', NULL, 1e100, -0.0;
+SELECT * FROM t WHERE id = 'x' OR id = 2.0
+"""
+
+
+def same_script(folder):
+    """One file with SQL must give the same output, the same rows, and the same exit status."""
+    runs = []
+    for command, db in (([programs.bqlite, "shell"], folder / "script-bqlite.db"), ([part for part in programs.SQLITE if part != "-bail"], folder / "script-sqlite3.db")):
+        new_file(db, (4096, 0))
+        done = subprocess.run([*command, str(db)], input=SCRIPT.encode(), capture_output=True)
+        lines = re.findall(r"near line (\d+)", done.stderr.decode())
+        runs.append((done.stdout, lines, done.returncode, sqlite(db, "select * from t; pragma integrity_check;")))
+    check(runs[0] == runs[1], "a script gives another result", *runs)
+    check(len(runs[0][1]) == 5 and runs[0][2] == 1, "the script must have five errors", runs[0])
 
 
 def main():
@@ -379,7 +401,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bqlite-judge-") as name:
         folder = pathlib.Path(name)
         programs.build(folder)
-        jobs = [(refusals, folder)]
+        jobs = [(refusals, folder), (same_script, folder)]
+        jobs += [(drop_tables, folder, shape) for shape in SHAPES[:4]]
         for seed in SEEDS:
             jobs.append((bqlite_writes, folder, seed))
             jobs += [(sqlite_writes, folder, seed, shape) for shape in SHAPES]

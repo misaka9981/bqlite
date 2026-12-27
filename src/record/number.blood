@@ -1,0 +1,218 @@
+namespace bqlite
+
+// Numbers and their texts, as SQLite sees them. `'12 apples' + 1` is 13, and `1.0 / 3` prints 17 digits.
+
+/// The number at the start of a text.
+pub struct NumberInText {
+    /// An integer, or a real if the text has a point or an exponent, or if it does not fit in 64 bits. 0 if there is no number.
+    pub value: Value,
+    /// Whether the text holds this number and nothing else. Spaces around it do not count.
+    pub whole: bool,
+}
+
+pub fn number_in(text: [u8]) -> NumberInText {
+    let from = skip_blanks(text, 0)
+    let at = skip_sign(text, from)
+    let first = at
+    at = skip_decimals(text, at)
+    let digits = at - first
+    let is_real = false
+    if at < text.len() && text[at] == '.' {
+        let end = skip_decimals(text, at + 1)
+        // A point alone is not a number.
+        if digits + (end - at - 1) > 0 {
+            digits += end - at - 1
+            at = end
+            is_real = true
+        }
+    }
+    if digits == 0 { return NumberInText { value: .Integer(0), whole: false } }
+    if at < text.len() && (text[at] == 'e' || text[at] == 'E') {
+        let power = skip_sign(text, at + 1)
+        let end = skip_decimals(text, power)
+        if end > power {
+            at = end
+            is_real = true
+        }
+    }
+    let number: str = try { std.bytes.to_str(text[from..at])? } catch { std.Malformed { .. } => "0" }
+    let whole = skip_blanks(text, at) == text.len()
+    if !is_real {
+        let integer: Option<i64> = try { .Some(std.num.parse_i64(number)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+        if integer is .Some(n) { return NumberInText { value: .Integer(n), whole } }
+    }
+    NumberInText { value: .Real(parse_real(number) ?? 0.0), whole }
+}
+
+/// The integer at the start of a text, or 0. One that does not fit in 64 bits becomes the nearest that does.
+pub fn integer_in(text: [u8]) -> i64 {
+    let from = skip_blanks(text, 0)
+    let at = skip_sign(text, from)
+    let negative = at > from && text[from] == '-'
+    let n: i64 = 0
+    while at < text.len() && std.text.is_ascii_digit(text[at]) {
+        let digit = (text[at] - '0').to_i64()
+        n = n.saturating_mul(10).saturating_add(if negative { -digit } else { digit })
+        at += 1
+    }
+    n
+}
+
+/// Cuts off the fraction. A number outside 64 bits becomes the nearest integer.
+pub fn real_to_integer(r: f64) -> i64 { r.to_i64() }
+
+/// The integer with exactly the same value, if there is one.
+pub fn exact_integer(r: f64) -> Option<i64> {
+    if r >= -9223372036854775808.0 && r < 9223372036854775808.0 && r == r.trunc() { .Some(r.to_i64()) } else { .None }
+}
+
+/// The real number that a decimal text means. SQLite uses only the first 19 or 20 digits, and counts the others as 0.
+pub fn parse_real(number: str) -> f64 fails { std.Malformed } {
+    let used = ""
+    let digits: u64 = 0
+    for at in 0..number.len() {
+        let b = number.byte(at)
+        if b == 'e' || b == 'E' {
+            used.push(number[at..])
+            break
+        }
+        let too_many = std.text.is_ascii_digit(b) && digits >= 1844674407370954160
+        if std.text.is_ascii_digit(b) && !too_many { digits = digits * 10 + (b - '0').to_u64() }
+        used.push(if too_many { "0" } else { number[at..at + 1] })
+    }
+    std.num.parse_f64(used)?
+}
+
+fn skip_blanks(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text[at] == ' ' || text[at] >= 9 && text[at] <= 13) { at += 1 }
+    at
+}
+
+fn skip_sign(text: [u8], at: u64) -> u64 { if at < text.len() && (text[at] == '-' || text[at] == '+') { at + 1 } else { at } }
+
+fn skip_decimals(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && std.text.is_ascii_digit(text[at]) { at += 1 }
+    at
+}
+
+/// The decimal digits of a positive real number: 0.d1 d2 d3 ... times 10 to the power `point`.
+struct Digits { digits: Vec<u8>, point: i64 }
+
+/// The first 18 or 19 digits, computed exactly as SQLite does. So the last digits are the same, even where SQLite's are not the best ones.
+fn Digits.of(r: f64) -> Digits {
+    // r = bits * 2^exponent, and the highest of the 64 bits is 1.
+    let raw = r.to_bits()
+    let bits = if raw >> 52 == 0 { raw } else { raw & 0xFFFFFFFFFFFFF | 0x10000000000000 }
+    let exponent = std.num.max((raw >> 52).to_i64(), 1) - 1075 - bits.leading_zeros().to_i64()
+    bits = bits << bits.leading_zeros()
+    // 78913 / 2^18 is the logarithm of 2 to the base 10. With this power of 10, 18 or 19 digits stand before the point.
+    let power = 17 - (((exponent + 63) * 78913) >> 18)
+    let (ten, ten_exponent) = power_of_10(power)
+    let twice = std.u64.mul_hi(bits, ten) >> (-(exponent + ten_exponent + 65)).to_u64()
+    let digits = [b - '0' for b in std.bytes.of_str("${(twice + 1) / 2}")]
+    Digits { digits, point: digits.len().to_i64() - power }
+}
+
+/// Returns `(bits, exponent)`, so that `bits * 2^exponent` is the power of 10 without what comes after its first 64 bits.
+fn power_of_10(power: i64) -> (u64, i64) {
+    let n = std.bigint.BigInt.from_u64(10).pow(power.abs().to_u32())
+    let exponent: i64 = 0
+    if power < 0 {
+        // 1 / n, with 64 bits or more
+        exponent = -(n.bit_len().to_i64() + 64)
+        n = std.bigint.BigInt.one().shl((-exponent).to_u64()).div(n) ?? n
+    }
+    let size = n.bit_len().to_i64()
+    let first = if size > 64 { n.shr((size - 64).to_u64()) } else { n.shl((64 - size).to_u64()) }
+    (first.to_u64_wrapping(), exponent + size - 64)
+}
+
+/// Keeps the first `count` digits. The next one says whether to round up.
+fn Digits.round(mut d: Digits, count: u64) {
+    if count < d.digits.len() {
+        let up = d.digits[count] >= 5
+        d.digits.truncate(count)
+        let i = count
+        while up && i > 0 {
+            i -= 1
+            up = d.digits[i] == 9
+            d.digits[i] = if up { 0 } else { d.digits[i] + 1 }
+        }
+        if up {
+            d.digits.insert(0, 1) ?? ()
+            d.point += 1
+        }
+    }
+    while d.digits.len() > 1 && d.digits[d.digits.len() - 1] == 0 { d.digits.truncate(d.digits.len() - 1) }
+}
+
+/// Reads the first `count` digits as a number, with 1 added to the last one if `up`.
+fn Digits.read(d: Digits, count: u64, up: bool) -> f64 {
+    let n: u64 = 0
+    for i in 0..count { n = n * 10 + d.digits[i].to_u64() }
+    if up { n += 1 }
+    parse_real("${n}e${d.point - count.to_i64()}") ?? 0.0
+}
+
+/// How many digits to print. 17 are always enough to read the same number back. If the digits end in a row of
+/// 9 or 0, fewer can be enough too: 49.47 and not 49.469999999999999.
+fn Digits.enough(d: Digits, r: f64) -> u64 {
+    let z = d.digits
+    let nines = z[14] == 9 && z[15] == 9
+    let zeros = z[13] == 0 && z[14] == 0 && z[15] == 0
+    if !nines && !zeros { return 17 }
+    let count: u64 = if nines { 14 } else { 13 }
+    while count > 0 && z[count - 1] == (if nines { 9 } else { 0 }) { count -= 1 }
+    if d.read(count, nines) == r { count + 1 } else { 17 }
+}
+
+/// A real number as text, with the same digits as SQLite. There is always a point: 3.0, 1.0e+100.
+pub fn real_text(r: f64) -> str {
+    if r == 0.0 { return "0.0" }
+    if r == std.f64.INFINITY { return "Inf" }
+    if r == -std.f64.INFINITY { return "-Inf" }
+    let d = Digits.of(r.abs())
+    d.round(d.enough(r.abs()))
+
+    let text = if r < 0.0 { "-" } else { "" }
+    let exponent = d.point - 1
+    let small = exponent < -4
+    let large = exponent > 16
+    // How many digits stand before the point.
+    let before = if small || large { 1 } else { d.point }
+    if before <= 0 { text.push("0.${"0".repeat((-before).to_u64())}") }
+    for i in 0..d.digits.len() {
+        text.push_u64(d.digits[i].to_u64())
+        if i.to_i64() + 1 == before { text.push(".") }
+    }
+    let missing = before - d.digits.len().to_i64()
+    if missing > 0 { text.push("${"0".repeat(missing.to_u64())}.") }
+    if missing >= 0 { text.push("0") }
+    if small || large {
+        text.push(if small { "e-" } else { "e+" })
+        if exponent.abs() < 10 { text.push("0") }
+        text.push_i64(exponent.abs())
+    }
+    text
+}
+
+/// Rounds to `places` digits after the point, half away from zero, as SQLite's `round`.
+pub fn round_real(r: f64, places: i64) -> f64 {
+    // From 2^52 on, no real number has a fraction.
+    if r == 0.0 || r.abs() > 4503599627370496.0 { return r }
+    if places <= 0 {
+        let whole = r.trunc()
+        return if (r - whole).abs() < 0.5 { whole } else if r > 0.0 { whole + 1.0 } else { whole - 1.0 }
+    }
+    let d = Digits.of(r.abs())
+    let count = d.point + std.num.min(places, 30)
+    let rounded = if count < 0 || count == 0 && d.digits[0] < 5 {
+        0.0
+    } else {
+        d.round(count.to_u64())
+        d.read(std.num.min(d.digits.len(), 19), false)
+    }
+    if r < 0.0 { -rounded } else { rounded }
+}

@@ -77,23 +77,24 @@ pub fn Tree.largest_rowid(t: Tree, mut p: Pager) -> Option<i64> needs { std.sys.
     .Some(leaf.cell(leaf.len() - 1)?.rowid)
 }
 
-/// Adds a row at its place in rowid order.
-pub fn Tree.insert(t: Tree, mut p: Pager, rowid: i64, record: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+/// Adds a row at its place in rowid order. Returns false, and changes nothing, if the table has the rowid already.
+pub fn Tree.insert(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let path = t.path_to(mut p, rowid)?
     let last = path.len() - 1
     let at = path[last].at
-    if at < path[last].page.len() && path[last].page.cell(at)?.rowid == rowid { fail Refused { reason: "row $rowid exists already" } }
+    if at < path[last].page.len() && path[last].page.cell(at)?.rowid == rowid { return false }
     let overflow = p.write_overflow(record)?
     let cell = row_cell(rowid, record, overflow, p.header.usable())
     if path[last].page.insert(at, cell)? {
         p.write_page(path[last].number, path[last].page.bytes.clone())
-        return
+        return true
     }
     let at_end = true
     for step in path { at_end = at_end && step.at == step.page.len() }
     let cells = path[last].page.loose_cells(path[last].max)?
     cells.insert(at, cell) ?? fail damaged("page ${path[last].number} has no place for row $rowid")
     store(mut p, mut path, mut cells, at_end)?
+    true
 }
 
 /// Removes a row and gives back its overflow pages. Returns false if the table does not have the row.
@@ -114,6 +115,27 @@ pub fn Tree.delete(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs
     let cells = path[last].page.loose_cells(path[last].max)?
     store(mut p, mut path, mut cells, false)?
     true
+}
+
+/// Gives back all pages of the table, the root and the overflow pages too.
+pub fn Tree.free(t: Tree, mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let path: Vec<Step> = []
+    let root = open_page(mut p, path, t.root, std.i64.MIN, std.i64.MAX)?
+    path.push(root)
+    while !path.is_empty() {
+        let last = path.len() - 1
+        let i = path[last].at
+        path[last].at += 1
+        if !path[last].page.is_leaf() && i <= path[last].page.len() {
+            // Everything below a page goes before the page itself.
+            let child = open_child(mut p, path, i)?
+            path.push(child)
+            continue
+        }
+        if path[last].page.is_leaf() { for j in 0..path[last].page.len() { p.free_overflow(path[last].page.cell(j)?)? } }
+        p.free_page(path[last].number)?
+        path.truncate(last)
+    }
 }
 
 /// The pages from the root down to the leaf page that has the rowid, or that would have it.

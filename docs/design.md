@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 4, and 5a.
+Done: blocks 1 to 4, 5a, and 5b.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -67,7 +67,7 @@ record:| header size (varint) | one type code per column (varints) | the values,
 | `src/main.blood` | Adds `shell PATH`, which reads one command per line |
 | `tests/compare_sqlite.py` | Compares bqlite with the real `sqlite3`, in both directions |
 
-- **Shell commands** are not SQL. SQL is block 5. They are: `table people name age`, `insert people 'Ann' 30`, `select people`, `delete people 2` (by rowid), `help`, `exit`. `select` prints `rowid|value|value`.
+- **Shell commands** were not SQL yet, for example `insert people 'Ann' 30`. Block 5 replaced them with SQL.
 - **Every table owns one page.** A new table's page is added at the end of the file. A full page, or a row too long for a page, is refused with a clear message, and nothing is written. Block 4 removes this limit.
 - **Page 1 is a leaf page too.** It starts at byte 100, and its rows are `type, name, tbl_name, rootpage, sql`. Creating a table inserts one such row. So the list of tables uses the same code as every table.
 - **The stored SQL quotes every name:** `CREATE TABLE "people"("name", "age")`, so that a keyword is safe as a name. Names that start with `sqlite_`, duplicate tables, and duplicate columns are refused, ignoring case.
@@ -202,8 +202,10 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 | File | Owns |
 |---|---|
 | `src/catalog/schema.blood` | What a stored `CREATE TABLE` means: columns, their affinity, the column that is the rowid |
-| `src/exec/expr.blood` | The value of an expression for one row |
-| `src/exec/plan.blood` | A syntax tree into a tree of operators. Finds which column each name means |
+| `src/record/compare.blood`, `number.blood` | How two values compare, and how text and numbers turn into each other |
+| `src/exec/bind.blood` | An expression into a formula: each name becomes a position in the row, and each comparison gets its rule |
+| `src/exec/expr.blood`, `function.blood` | The value of a formula for one row |
+| `src/exec/plan.blood` | A syntax tree into a tree of operators |
 | `src/exec/operator.blood` | The operators: scan, filter, project, sort, distinct, limit |
 | `src/exec/change.blood` | `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP TABLE` |
 | `tests/compare_slt.py` | Runs sqllogictest files, and counts what passes, what is refused, and why |
@@ -215,6 +217,8 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **Rowid conditions** (`rowid = 5`, `BETWEEN`) go to the scan as a range, so that finding one row stays at one page per level. Other choices between plans wait for blocks 7 and 10.
 - **A table whose rules bqlite cannot keep is read-only,** as before: constraints (block 6), indexes (block 7), triggers.
 - **A failed statement** changes nothing, even after many rows.
+- **Measured:** 119,309 of the 154,705 public queries are right, none is wrong, and the rest is refused by name. A scan of 1,000,000 rows with a `WHERE` takes 0.3 seconds, against 0.07 in sqlite3.
+- **Not covered:** functions for dates, JSON, mathematics, and `printf`. `ORDER BY` on the rowid still sorts, although the scan already gives that order.
 
 ### 5c: joins, aggregates, and subqueries
 

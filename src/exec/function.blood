@@ -1,0 +1,342 @@
+namespace bqlite
+
+/// The functions that compute one value from the values of one row.
+@derive(Copy, Eq)
+pub enum Function {
+    Abs, Char, Coalesce, Concat, ConcatWs, Glob, Hex, Instr, Length, Like, Lower, Ltrim, Max, Min, Nullif, OctetLength,
+    Quote, Replace, Round, Rtrim, Sign, Substr, Trim, Typeof, Unhex, Unicode, Upper, Zeroblob,
+}
+
+struct Signature { name: str, function: Function, least: u64, most: u64 }
+
+const MANY: u64 = 1000
+
+const FUNCTIONS: [Signature; 30] = [
+    Signature { name: "abs", function: .Abs, least: 1, most: 1 },
+    Signature { name: "char", function: .Char, least: 0, most: MANY },
+    Signature { name: "coalesce", function: .Coalesce, least: 2, most: MANY },
+    Signature { name: "concat", function: .Concat, least: 1, most: MANY },
+    Signature { name: "concat_ws", function: .ConcatWs, least: 2, most: MANY },
+    Signature { name: "glob", function: .Glob, least: 2, most: 2 },
+    Signature { name: "hex", function: .Hex, least: 1, most: 1 },
+    Signature { name: "ifnull", function: .Coalesce, least: 2, most: 2 },
+    Signature { name: "instr", function: .Instr, least: 2, most: 2 },
+    Signature { name: "length", function: .Length, least: 1, most: 1 },
+    Signature { name: "like", function: .Like, least: 2, most: 3 },
+    Signature { name: "lower", function: .Lower, least: 1, most: 1 },
+    Signature { name: "ltrim", function: .Ltrim, least: 1, most: 2 },
+    // With one argument, max and min are aggregates.
+    Signature { name: "max", function: .Max, least: 2, most: MANY },
+    Signature { name: "min", function: .Min, least: 2, most: MANY },
+    Signature { name: "nullif", function: .Nullif, least: 2, most: 2 },
+    Signature { name: "octet_length", function: .OctetLength, least: 1, most: 1 },
+    Signature { name: "quote", function: .Quote, least: 1, most: 1 },
+    Signature { name: "replace", function: .Replace, least: 3, most: 3 },
+    Signature { name: "round", function: .Round, least: 1, most: 2 },
+    Signature { name: "rtrim", function: .Rtrim, least: 1, most: 2 },
+    Signature { name: "sign", function: .Sign, least: 1, most: 1 },
+    Signature { name: "substr", function: .Substr, least: 2, most: 3 },
+    Signature { name: "substring", function: .Substr, least: 2, most: 3 },
+    Signature { name: "trim", function: .Trim, least: 1, most: 2 },
+    Signature { name: "typeof", function: .Typeof, least: 1, most: 1 },
+    Signature { name: "unhex", function: .Unhex, least: 1, most: 2 },
+    Signature { name: "unicode", function: .Unicode, least: 1, most: 1 },
+    Signature { name: "upper", function: .Upper, least: 1, most: 1 },
+    Signature { name: "zeroblob", function: .Zeroblob, least: 1, most: 1 },
+]
+
+// Both functions take the name in lower case.
+
+/// Whether the function computes one value from many rows.
+pub fn is_aggregate(name: str, arguments: u64) -> bool {
+    match name {
+        "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" => true,
+        "max" | "min" => arguments == 1,
+        _ => false,
+    }
+}
+
+pub fn function_named(name: str, arguments: u64) -> Function fails { Refused } {
+    for signature in FUNCTIONS {
+        if signature.name != name { continue }
+        if arguments < signature.least || arguments > signature.most { fail Refused { reason: "the function $name does not take $arguments arguments" } }
+        return signature.function
+    }
+    fail Refused { reason: "bqlite does not know the function $name" }
+}
+
+/// Runs a function. Coalesce is not here, because it does not need all its arguments.
+fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fails { Refused } {
+    // A wrong text after ESCAPE is an error, even if the rest is NULL.
+    let escape: Option<u32> = .None
+    if function == .Like && args.len() == 3 && !(args[2] is .Null) {
+        let chars = characters(text_of(args[2])?)
+        if chars.len() != 1 { fail Refused { reason: "the text after ESCAPE must be one character" } }
+        escape = .Some(chars[0])
+    }
+    // Most functions of NULL are NULL.
+    let takes_null = match function { .Char | .Concat | .ConcatWs | .Hex | .Nullif | .Quote | .Replace | .Typeof | .Zeroblob => true, _ => false }
+    if !takes_null { for v in args { if v is .Null { return .Null } } }
+    match function {
+        .Abs => match args[0] {
+            .Integer(std.i64.MIN) => fail Refused { reason: "integer overflow: the absolute value of ${std.i64.MIN} does not fit in 64 bits" },
+            .Integer(n) => .Integer(n.abs()),
+            _ => .Real(real_of(args[0]).abs()),
+        },
+        .Char => {
+            let text = ""
+            for v in args {
+                let code = integer_of(v)
+                // What is not a character becomes the replacement character.
+                let known = code >= 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)
+                std.text.push_scalar(mut text, if known { code.to_u32() } else { 0xFFFD })
+            }
+            .Text(text)
+        }
+        .Coalesce => .Null,
+        .Concat => concat("", args)?,
+        .ConcatWs => if args[0] is .Null { .Null } else { concat(text_of(args[0])?, args.view_of()[1..])? },
+        .Glob => .Integer(if matches(text_of(args[1])?, glob_parts(text_of(args[0])?), false) { 1 } else { 0 }),
+        .Hex => .Text(std.text.ascii_upper_str(std.enc.hex_str(bytes_of(args[0])))),
+        .Instr => instr(args[0], args[1]),
+        .Length => .Integer(match args[0] {
+            .Text(text) => std.text.char_count(up_to_zero(text)).to_i64(),
+            _ => bytes_of(args[0]).len().to_i64(),
+        }),
+        .Like => .Integer(if matches(text_of(args[1])?, like_parts(text_of(args[0])?, escape), true) { 1 } else { 0 }),
+        .Lower => .Text(std.text.ascii_lower_str(text_of(args[0])?)),
+        .Upper => .Text(std.text.ascii_upper_str(text_of(args[0])?)),
+        .Max | .Min => {
+            let best: u64 = 0
+            for i in 1..args.len() {
+                let order = compare_values(args[i], args[best], collation)
+                // Of equal values, max keeps the first one, and min the last one.
+                if function == .Max && order == .Greater || function == .Min && order != .Greater { best = i }
+            }
+            args[best].clone()
+        }
+        .Nullif => if compare_values(args[0], args[1], collation) == .Equal { .Null } else { args[0].clone() },
+        .OctetLength => .Integer(bytes_of(args[0]).len().to_i64()),
+        .Quote => .Text(match args[0] {
+            // Infinity has no text in SQL, but a number that is too large reads as infinity.
+            .Real(r) if !r.is_infinite() => real_text(r),
+            .Text(text) => quoted(up_to_zero(text), "'"),
+            _ => "${args[0]}",
+        }),
+        .Replace => {
+            if args[0] is .Null || args[1] is .Null { return .Null }
+            let (text, old) = (text_of(args[0])?, text_of(args[1])?)
+            // Nothing to look for. Then even a NULL as the new text does not matter.
+            if up_to_zero(old).is_empty() { return .Text(text) }
+            if args[2] is .Null { .Null } else { .Text(text.replace(old, text_of(args[2])?)) }
+        }
+        .Round => .Real(round_real(real_of(args[0]), if args.len() == 2 { integer_of(args[1]) } else { 0 })),
+        .Sign => {
+            // A text that is not a number has no sign.
+            let v = number_if_whole(args[0].clone())
+            if v is .Integer(_) | .Real(_) { let r = real_of(v); .Integer(if r > 0.0 { 1 } else if r < 0.0 { -1 } else { 0 }) } else { .Null }
+        }
+        .Substr => substr(args)?,
+        .Trim | .Ltrim | .Rtrim => {
+            let text = text_of(args[0])?
+            let gone = if args.len() == 2 { characters(up_to_zero(text_of(args[1])?)) } else { characters(" ") }
+            let chars = characters(text)
+            let from: u64 = 0
+            let to = chars.len()
+            while function != .Rtrim && from < to && gone.contains(chars[from]) { from += 1 }
+            while function != .Ltrim && to > from && gone.contains(chars[to - 1]) { to -= 1 }
+            .Text(text_from(chars.view_of()[from..to]))
+        }
+        .Typeof => .Text(match args[0] { .Null => "null", .Integer(_) => "integer", .Real(_) => "real", .Text(_) => "text", .Blob(_) => "blob" }),
+        .Unhex => {
+            let ignored = if args.len() == 2 { text_of(args[1])? } else { "" }
+            unhex(up_to_zero(text_of(args[0])?), up_to_zero(ignored))
+        }
+        .Unicode => {
+            for c in up_to_zero(text_of(args[0])?).chars() { return .Integer(c.to_i64()) }
+            .Null
+        }
+        .Zeroblob => {
+            let size = std.num.max(integer_of(args[0]), 0).to_u64()
+            if size > LONGEST_RECORD { fail Refused { reason: "a value can have at most $LONGEST_RECORD bytes" } }
+            .Blob(Vec.filled<u8>(size, 0))
+        }
+    }
+}
+
+/// The value as text. For NULL, this is the empty text.
+fn text_of(v: Value) -> str fails { Refused } { if text_value(bytes_of(v))? is .Text(text) { text.clone() } else { "" } }
+
+fn characters(text: view str) -> Vec<u32> {
+    let chars: Vec<u32> = []
+    for c in text.chars() { chars.push(c + 0) }
+    chars
+}
+
+fn text_from(chars: [u32]) -> str {
+    let text = ""
+    for c in chars { std.text.push_scalar(mut text, c) }
+    text
+}
+
+/// Many functions of SQLite take a zero byte as the end of a text.
+pub fn up_to_zero(text: str) -> view str { text[..text.find("\0") ?? text.len()] }
+
+/// The texts of all values that are not NULL, with `between` between them.
+fn concat(between: str, args: [Value]) -> Value fails { Refused } {
+    let texts: Vec<str> = []
+    for v in args { if !(v is .Null) { texts.push(text_of(v)?) } }
+    .Text(std.text.join(texts, between))
+}
+
+/// The place of `needle` in `hay`, counted from 1 in characters, or in bytes for two blobs. 0 if it is not there.
+fn instr(hay: Value, needle: Value) -> Value {
+    let (a, b) = (bytes_of(hay), bytes_of(needle))
+    let count_bytes = hay is .Blob(_) && needle is .Blob(_)
+    let place = 1i64
+    for i in 0..a.len() + 1 {
+        // A byte 10xxxxxx continues a character.
+        let starts = count_bytes || i == a.len() || a.byte(i) & 0xC0 != 0x80
+        if i > 0 && starts { place += 1 }
+        if starts && a.view_of()[i..].starts_with(b.view_of()) { return .Integer(place) }
+    }
+    .Integer(0)
+}
+
+/// `substr(text, from, count)`. Places count from 1. A negative `from` counts from the end, and a negative `count` goes to the left.
+fn substr(args: Vec<Value>) -> Value fails { Refused } {
+    let (chars, bytes): (Vec<u32>, Vec<u8>) = ([], [])
+    if args[0] is .Blob(blob) { bytes = blob.clone() } else { chars = characters(up_to_zero(text_of(args[0])?)) }
+    let size = (chars.len() + bytes.len()).to_i64()
+    let from = integer_of(args[1])
+    let count = if args.len() == 3 { integer_of(args[2]) } else { std.i64.MAX }
+    // The place before the first character that is wanted, counted from 0. It can be outside the text.
+    let begin = if from > 0 { from - 1 } else if from < 0 { from.saturating_add(size) } else { 0 }
+    // Place 0 is before the first character, so it uses up one of `count`.
+    if from == 0 && count > 0 { count -= 1 }
+    let end = begin.saturating_add(count)
+    if args.len() == 2 { end = size }
+    let low = std.num.clamp(std.num.min(begin, end), 0, size).to_u64()
+    let high = std.num.clamp(std.num.max(begin, end), 0, size).to_u64()
+    if args[0] is .Blob(_) { .Blob(bytes.view_of()[low..high].to_vec()) } else { .Text(text_from(chars.view_of()[low..high])) }
+}
+
+/// The bytes that hex digits stand for. `ignored` holds characters that may stand between two bytes.
+fn unhex(text: str, ignored: str) -> Value {
+    let digits = ""
+    for c in text.chars() {
+        let is_digit = c < 128 && std.text.is_ascii_hexdigit(c.to_u8())
+        if !is_digit && (digits.len() % 2 == 1 || !characters(ignored).contains(c)) { return .Null }
+        if is_digit { std.text.push_scalar(mut digits, c) }
+    }
+    try { .Blob(std.enc.hex_decode_vec(digits)?) } catch { std.Malformed { .. } => .Null }
+}
+
+// --- LIKE and GLOB ---
+
+/// One piece of a pattern.
+enum Part {
+    /// This character.
+    One(u32),
+    /// Any one character.
+    Any,
+    /// Any number of characters.
+    Many,
+    /// One character that is in one of the ranges, or in none of them.
+    Set { ranges: Vec<(u32, u32)>, inside: bool },
+    /// The pattern is broken here, so nothing matches.
+    Never,
+}
+
+fn like_parts(pattern: str, escape: Option<u32>) -> Vec<Part> {
+    let chars = characters(up_to_zero(pattern))
+    let parts: Vec<Part> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        if escape == .Some(chars[i]) {
+            i += 1
+            parts.push(if i < chars.len() { .One(chars[i]) } else { .Never })
+        } else {
+            parts.push(if chars[i] == 37 { .Many } else if chars[i] == 95 { .Any } else { .One(chars[i]) })
+        }
+        i += 1
+    }
+    parts
+}
+
+fn glob_parts(pattern: str) -> Vec<Part> {
+    // * ? [ ] ^ - in this order
+    let (star, question, open, close, not, dash) = (42u32, 63u32, 91u32, 93u32, 94u32, 45u32)
+    let chars = characters(up_to_zero(pattern))
+    let parts: Vec<Part> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        if c != open {
+            parts.push(if c == star { .Many } else if c == question { .Any } else { .One(c) })
+            continue
+        }
+        let inside = !(i < chars.len() && chars[i] == not)
+        if !inside { i += 1 }
+        let ranges: Vec<(u32, u32)> = []
+        let first = i
+        let can_be_range = false
+        // A ] at the first place is a character of the set.
+        while i < chars.len() && (chars[i] != close || i == first) {
+            if chars[i] == dash && can_be_range && i + 1 < chars.len() && chars[i + 1] != close {
+                ranges.push((chars[i - 1], chars[i + 1]))
+                i += 2
+                can_be_range = false
+            } else {
+                ranges.push((chars[i], chars[i]))
+                can_be_range = chars[i] != close
+                i += 1
+            }
+        }
+        parts.push(if i < chars.len() { .Set { ranges, inside } } else { .Never })
+        i += 1
+    }
+    parts
+}
+
+/// Whether the whole text matches. After a mismatch, only the last `Many` can take one more character:
+/// if an earlier one took more, the later one would only have less to choose from.
+fn matches(text: str, parts: Vec<Part>, ignore_case: bool) -> bool {
+    let chars = characters(up_to_zero(text))
+    let (at, part): (u64, u64) = (0, 0)
+    let retry: Option<(u64, u64)> = .None
+    loop {
+        if part < parts.len() && parts[part] is .Many {
+            part += 1
+            retry = .Some((at, part))
+            continue
+        }
+        if part == parts.len() && at == chars.len() { return true }
+        if part < parts.len() && at < chars.len() && parts[part].takes(chars[at], ignore_case) {
+            at += 1
+            part += 1
+            continue
+        }
+        let .Some(last) = retry else { return false }
+        if last.0 >= chars.len() { return false }
+        at = last.0 + 1
+        part = last.1
+        retry = .Some((at, part))
+    }
+}
+
+fn Part.takes(part: Part, c: u32, ignore_case: bool) -> bool {
+    match part {
+        .One(wanted) => c == wanted || ignore_case && lower(c) == lower(wanted),
+        .Any => true,
+        .Set { ranges, inside } => {
+            for range in ranges { if c >= range.0 && c <= range.1 { return inside } }
+            !inside
+        }
+        .Many | .Never => false,
+    }
+}
+
+/// Only A to Z have a lower case here, as in SQLite.
+fn lower(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }

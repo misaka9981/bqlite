@@ -13,14 +13,13 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from compare_sqlite import SHAPES, agree, bqlite_delete, bqlite_insert, name_for_sqlite, new_file, some, sqlite_delete, sqlite_insert
-from programs import change, check, refused, sqlite
+import compare_sqlite
+from compare_sqlite import SHAPES, agree, name, new_file, some
+from programs import PROGRAMS, both, check, refused, run_bqlite, sqlite
 
 LONGEST_VALUE = 200_000
 # The same number as in src/storage/overflow.blood.
 LONGEST_RECORD = 100_000_000
-
-PROGRAMS = {"bqlite": (bqlite_insert, bqlite_delete), "sqlite3": (sqlite_insert, sqlite_delete)}
 
 # The most trunk pages that each program made in one list of free pages.
 trunks_made = {"bqlite": 0, "sqlite3": 0}
@@ -79,7 +78,7 @@ def insert(db, program, expected, rows, usable):
     """Inserts rows. The file may grow only by the pages that the free ones do not cover."""
     global reused
     pages, free, _ = page_counts(db)
-    PROGRAMS[program][0](db, "t", expected, rows)
+    compare_sqlite.insert(db, program, "t", expected, rows)
     needed = sum(chain_pages(row, usable) for row in rows)
     now = page_counts(db)[:2]
     check(now == (pages + max(0, needed - free), max(0, free - needed)), f"{program} used other pages in {db}", f"{needed} needed, {free} free, {pages} pages before, {now} after")
@@ -91,7 +90,7 @@ def delete(db, program, expected, rowids, usable):
     """Deletes rows. All their overflow pages must become free, and the file keeps its size."""
     pages, free, _ = page_counts(db)
     freed = sum(chain_pages(expected[rowid], usable) for rowid in rowids)
-    PROGRAMS[program][1](db, "t", expected, rowids)
+    compare_sqlite.delete(db, program, "t", expected, rowids)
     *now, trunks = page_counts(db)
     check(now == [pages, free + freed], f"{program} freed other pages in {db}", f"{freed} freed, {free} free, {pages} pages before, {now} after")
     trunks_made[program] = max(trunks_made[program], trunks)
@@ -124,7 +123,7 @@ def boundaries(folder, shape, maker, deleter):
     usable = page_size - reserved
     db = folder / f"boundaries-{page_size}-{reserved}-{maker}.db"
     new_file(db, shape)
-    change(db, ["table t a b"])
+    run_bqlite(db, "CREATE TABLE t(a, b);")
     rng, expected = random.Random(str(shape)), {}
     sizes = sizes_to_try(usable)
     check(len(sizes) > 15, "too few sizes", sizes)
@@ -140,7 +139,7 @@ def take_turns(folder, shape, seed):
     rng = random.Random(f"{shape} {seed}")
     db = folder / f"turns-{page_size}-{reserved}-{seed}.db"
     new_file(db, shape)
-    change(db, ["table t a b"])
+    run_bqlite(db, "CREATE TABLE t(a, b);")
     expected = {}
     for _ in range(10):
         if expected:
@@ -166,56 +165,59 @@ def long_table_definitions(folder, shape):
     # The definition fills two overflow pages, and 100 bytes or so stay in page 1.
     names = [f"column {i} " + "x" * 90 for i in range(2 * shape[0] // 100)]
     row = [None] * (len(names) - 1) + ["the last value"]
-    command = " ".join(["table", "ours", *(f"'{name}'" for name in names)])
-    change(db, [command, command.replace("ours", "gone")])
-    sqlite(db, f'CREATE TABLE "theirs"({", ".join(map(name_for_sqlite, names))});')
+    create = f"CREATE TABLE {{}}({', '.join(map(name, names))});"
+    run_bqlite(db, create.format("ours") + create.format("gone"))
+    sqlite(db, create.format("theirs"))
     for table in ("ours", "theirs"):
         expected = {}
-        bqlite_insert(db, table, expected, [row])
+        compare_sqlite.insert(db, "bqlite", table, expected, [row])
         agree(db, table, names, expected, "with a long definition")
     pages = page_counts(db)[0]
-    sqlite(db, "drop table gone;")
-    check(page_counts(db)[1] > 1, "sqlite3 freed too few pages, so this test shows nothing")
-    change(db, [command.replace("ours", "gone")])
-    check(page_counts(db)[:2] == (pages, 0), "bqlite did not use the pages of a dropped table", page_counts(db))
-    agree(db, "gone", names, {}, "in the pages of a dropped table")
+    freed = set()
+    for program in ("sqlite3", "bqlite"):
+        PROGRAMS[program](db, "DROP TABLE gone;")
+        freed.add(page_counts(db)[1])
+        run_bqlite(db, create.format("gone"))
+        check(page_counts(db)[:2] == (pages, 0), "bqlite did not use the pages of a dropped table", page_counts(db))
+        agree(db, "gone", names, {}, "in the pages of a dropped table")
+    check(len(freed) == 1 and freed.pop() > 1, "the two programs must free the same number of pages for a long definition", freed)
 
 
 def limits(folder):
     db = folder / "limits.db"
     new_file(db, None)
-    change(db, ["table t a"])
+    run_bqlite(db, "CREATE TABLE t(a);")
     # The header of this record takes 5 bytes.
     size = LONGEST_RECORD - 5
-    change(db, [f"insert t '{'x' * size}'"])
-    check(sqlite(db, f"pragma integrity_check; select length(a), trim(a, 'x') = '' from t;") == ["ok", f"{size}|1"], "sqlite3 reads another longest row")
-    out = programs.shell(db, ["select t"])[0]
-    check(out == b"1|'" + b"x" * size + b"'\n", "bqlite reads another longest row", len(out))
+    run_bqlite(db, f"INSERT INTO t VALUES('{'x' * size}');")
+    check(sqlite(db, "pragma integrity_check;") == ["ok"], "integrity_check fails with the longest row")
+    check(both(db, "SELECT rowid, length(a), replace(a, 'xxxx', '') FROM t; SELECT a FROM t;") == [f"1|{size}|{'x' * (size % 4)}", "x" * size], "the longest row is wrong")
     pages = page_counts(db)[0]
-    change(db, ["delete t 1", f"insert t '{'y' * size}'"])
+    run_bqlite(db, f"DELETE FROM t; INSERT INTO t VALUES('{'y' * size}');")
     check(page_counts(db)[:2] == (pages, 0), "the longest row did not use its own pages again")
-    refused(db, f"insert t '{'x' * (size + 1)}'", f"bqlite stores rows up to {LONGEST_RECORD} bytes")
+    refused(db, f"INSERT INTO t VALUES('{'x' * (size + 1)}');", f"bqlite stores rows up to {LONGEST_RECORD} bytes")
     sqlite(db, f"update t set a = zeroblob({size + 1});")
-    refused(db, "select t", f"bqlite reads rows up to {LONGEST_RECORD} bytes")
+    refused(db, "SELECT * FROM t;", f"bqlite reads rows up to {LONGEST_RECORD} bytes")
     db.unlink()
 
 
 def auto_vacuum(folder):
     """These files need a note for every page that changes its use. bqlite does not write such notes."""
     db = folder / "auto-vacuum.db"
-    sqlite(db, 'pragma auto_vacuum = full; CREATE TABLE "t"("a", "b"); insert into t values(zeroblob(9000), null);')
+    sqlite(db, "pragma auto_vacuum = full; create table t(a, b); insert into t values(zeroblob(9000), null);")
     expected = {1: [bytes(9000), None]}
     agree(db, "t", ["a", "b"], expected, "in an auto-vacuum file")
-    refused(db, "delete t 1", "auto-vacuum")
-    refused(db, f"insert t '{'x' * 5000}' null", "auto-vacuum")
-    bqlite_insert(db, "t", expected, [["short", None]])
+    refused(db, "DELETE FROM t;", "auto-vacuum")
+    refused(db, "DROP TABLE t;", "auto-vacuum")
+    refused(db, f"INSERT INTO t VALUES('{'x' * 5000}', NULL);", "auto-vacuum")
+    compare_sqlite.insert(db, "bqlite", "t", expected, [["short", None]])
     agree(db, "t", ["a", "b"], expected, "after a short insert in an auto-vacuum file")
 
 
 def main():
     began = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="bqlite-long-") as name:
-        folder = pathlib.Path(name)
+    with tempfile.TemporaryDirectory(prefix="bqlite-long-") as path:
+        folder = pathlib.Path(path)
         programs.build(folder)
         jobs = [(limits, folder), (auto_vacuum, folder)]
         jobs += [(long_table_definitions, folder, shape) for shape in [(1024, 0), (4096, 12)]]

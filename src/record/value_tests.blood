@@ -1,26 +1,9 @@
 namespace bqlite
 
-test "a printed value reads back as the same value" {
-    let values: Vec<Value> = [
-        .Null, .Integer(0), .Integer(-30), .Integer(std.i64.MIN), .Real(1.5), .Real(30.0), .Real(1e300), .Real(5e-324),
-        .Real(std.f64.INFINITY), .Real(-std.f64.INFINITY), .Blob([]), .Blob([0, 255]),
+test "a value prints as SQL that means the same" {
+    let cases: Vec<(Value, str)> = [
+        (.Null, "NULL"), (.Integer(-30), "-30"), (.Real(30.0), "30.0"), (.Real(std.f64.INFINITY), "9.0e+999"), (.Blob([0, 255]), "X'00FF'"),
+        (.Text("it's 北京"), "'it''s 北京'"), (.Text(""), "''"),
     ]
-    for v in values { assert parse_value("$v")? == v }
-    assert "${Value.Text("it's 北京")}" == "'it''s 北京'"
-}
-
-test "a word that is not a value is refused" {
-    for word in ["Ann", "nan", "infinity", "-", "3x", "X'0'", "X'zz'", "'", "9223372036854775808"] {
-        assert try { let _ = parse_value(word)?; false } catch { Refused { .. } => true }
-    }
-}
-
-test "read_quoted undoes quoted" {
-    for text in ["", "'", "''", "a'b", "it''s", "', '", "名'"] {
-        let .Some(back) = read_quoted("x${quoted(text, "'")} y", 1, "'") else { assert false; return }
-        assert back.text == text
-        assert back.next == quoted(text, "'").len() + 1
-    }
-    assert read_quoted("'open", 0, "'").is_none()
-    assert read_quoted("'open''", 0, "'").is_none()
+    for (value, text) in cases { assert "$value" == text }
 }

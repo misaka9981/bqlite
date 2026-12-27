@@ -1,0 +1,101 @@
+namespace bqlite
+
+test "a changed row is found under its new rowid" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        // Each row moves behind the others. A scan that saw its own changes would never end.
+        let _ = run(mut db, "UPDATE numbers SET id = id + 5000, half = id")?
+        assert run(mut db, "SELECT id, half FROM numbers LIMIT 2")? == ["5001|1.0", "5002|2.0"]
+        assert run(mut db, "SELECT id FROM numbers")?.len() == 1000
+        let _ = run(mut db, "UPDATE numbers SET half = id, id = half WHERE id = 5001")?
+        assert run(mut db, "SELECT id, half FROM numbers LIMIT 1")? == ["1|5001.0"]
+        let _ = run(mut db, "INSERT INTO numbers SELECT id + 1000, half, word FROM numbers WHERE id > 5000")?
+        assert run(mut db, "SELECT id FROM numbers")?.len() == 1999
+        let _ = run(mut db, "DELETE FROM numbers WHERE id % 2")?
+        assert run(mut db, "SELECT id FROM numbers")?.len() == 1000
+    }
+}
+
+test "a statement that fails changes nothing" {
+    // The first 499 rows are changed before the statement fails.
+    let statements = [
+        "UPDATE numbers SET half = 0, id = CASE id WHEN 500 THEN 501 ELSE id END",
+        "UPDATE numbers SET half = CASE id WHEN 500 THEN abs(-9223372036854775808) ELSE 0 END",
+        "INSERT INTO numbers SELECT CASE id WHEN 500 THEN 1 ELSE id + 1000 END, half, word FROM numbers",
+    ]
+    for commit_first in [true, false] {
+        provide { std.sys.MemFs } {
+            let db = new_database()?
+            defer db.close()
+            make_numbers(mut db)?
+            if commit_first { db.commit()?; db.begin()? }
+            let old = std.sys.Fs.read(DB)?
+            let _ = run(mut db, "INSERT INTO numbers(half) VALUES (7)")?
+            let before = run(mut db, "SELECT * FROM numbers")?
+            let pages = db.header.page_count
+            for sql in statements {
+                assert why_not(mut db, sql)? != ""
+                assert run(mut db, "SELECT * FROM numbers")? == before
+                assert db.header.page_count == pages
+            }
+            assert std.sys.Fs.read(DB)? == old
+            // What the transaction did before the failed statements is still there.
+            db.commit()?
+            db.begin()?
+            assert run(mut db, "SELECT * FROM numbers")? == before
+        }
+    }
+}
+
+test "INSERT fills the columns that it does not name" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'none', n INT)")?
+        for sql in ["DEFAULT VALUES", "(n) VALUES ('12')", "VALUES (NULL, 5, 'x')", "(rowid, name) VALUES (-3, NULL)"] { let _ = run(mut db, "INSERT INTO t $sql")? }
+        assert run(mut db, "SELECT quote(id), quote(name), quote(n) FROM t")? == ["-3|NULL|NULL", "1|'none'|NULL", "2|'none'|12", "3|'5'|'x'"]
+        assert why_not(mut db, "INSERT INTO t(id) VALUES (2)")?.starts_with("UNIQUE constraint failed: t.id")
+        assert why_not(mut db, "UPDATE t SET id = 1 WHERE id = 2")?.starts_with("UNIQUE constraint failed: t.id")
+        assert why_not(mut db, "INSERT INTO t(id) VALUES ('x')")?.starts_with("datatype mismatch")
+        for sql in ["INSERT INTO t VALUES (1)", "INSERT INTO t(nothing) VALUES (1)", "UPDATE t SET nothing = 1", "INSERT OR IGNORE INTO t VALUES (9, 9, 9)"] { assert why_not(mut db, sql)? != "" }
+        assert run(mut db, "SELECT id FROM t")?.len() == 4
+    }
+}
+
+test "DROP TABLE gives all pages back" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_table(mut db, "other", ["a"])?
+        let before = db.header.page_count
+        make_numbers(mut db)?
+        // One row with a chain of overflow pages.
+        let _ = run(mut db, "INSERT INTO numbers(word) VALUES (hex(zeroblob(10000)))")?
+        let used = db.header.page_count - before
+        assert used > 50
+        let _ = run(mut db, "DROP TABLE numbers")?
+        assert db.header.free_pages == used
+        assert why_not(mut db, "SELECT * FROM numbers")? != ""
+        assert why_not(mut db, "DROP TABLE numbers")? != ""
+        assert run(mut db, "DROP TABLE IF EXISTS numbers")?.is_empty()
+        // The next table uses these pages again.
+        make_numbers(mut db)?
+        assert db.header.page_count == before + used
+        assert run(mut db, "SELECT id FROM numbers")?.len() == 1000
+    }
+}
+
+test "a table with rules that bqlite does not check is not created" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for columns in ["a UNIQUE", "a NOT NULL", "a CHECK (a > 1)", "a REFERENCES t(a)", "a TEXT PRIMARY KEY", "a, UNIQUE (a)", "a INTEGER PRIMARY KEY AUTOINCREMENT"] {
+            assert why_not(mut db, "CREATE TABLE t($columns)")? != ""
+        }
+        assert why_not(mut db, "CREATE TABLE t(a VARCHAR(8), b)")? == ""
+        assert why_not(mut db, "CREATE TABLE t(a)")? != ""
+        assert why_not(mut db, "CREATE TABLE IF NOT EXISTS t(a)")? == ""
+    }
+}

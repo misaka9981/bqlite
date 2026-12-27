@@ -90,188 +90,246 @@ fn describe_statements(sql: str) -> str {
     answer
 }
 
-const HELP: str = r#"commands:
-  table NAME COLUMN COLUMN ...   create a table, as in: table people name age
-  insert NAME VALUE VALUE ...    add a row, as in: insert people 'Ann' 30
-  select NAME                    show all rows as rowid|value|value
-  get NAME ROWID                 show one row, as in: get people 2
-  delete NAME ROWID              remove one row, as in: delete people 2
-  begin                          start a transaction: the changes after it belong together
-  commit                         save all changes since begin
-  rollback                       forget all changes since begin
-  stats                          show how many pages were used since the last stats
-  help                           show this list
-  exit                           leave the shell
-Without begin, each command is saved at once.
-A value is null, a number (30 or 1.5), text ('Ann' or 'it''s'), or bytes (X'00FF').
+const HELP: str = r#"Type SQL, and end each statement with ; as in: SELECT * FROM people;
+A line that starts with a dot is a command of this shell:
+  .tables       show the names of the tables
+  .schema       show the CREATE statements that made this database
+  .nullvalue X  print X for NULL, which is empty otherwise
+  .stats        show how many pages were used since the last .stats
+  .help         show this list
+  .exit         leave the shell
+To see the steps of a query, put EXPLAIN before it.
 "#
 
-/// Runs one command per line until `exit` or the end of the input. Returns the exit status.
-fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    // This says what the file is, and stops here if it is not a database.
-    let status = run_info(path)?
-    if status != 0 { return status }
-    let pager = Pager.open(path)?
-    defer pager.close()
-    let end = run_commands(mut pager, path)?
-    if pager.in_transaction() {
-        std.sys.Stdio.eprintln("the open transaction was rolled back. To keep its changes, run commit before you leave.")
-    }
-    end
+/// What the shell remembers between two lines.
+struct Shell {
+    pager: Pager,
+    path: str,
+    /// Whether a person types the lines. A file with SQL gets no greeting and no prompt.
+    typing: bool,
+    /// The lines of a statement that has no `;` yet, and the number of the first one.
+    waiting: str,
+    first_line: u64,
+    /// What to print for NULL.
+    null_text: str,
+    failed: bool,
 }
 
-fn run_commands(mut pager: Pager, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Runs SQL and dot commands until `.exit` or the end of the input. Returns the exit status.
+fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let typing = std.sys.Stdio.is_tty(0)
+    if typing {
+        // This says what the file is, and stops here if it is not a database.
+        let status = run_info(path)?
+        if status != 0 { return status }
+        std.sys.Stdio.write_out("For help, type .help\n")?
+    }
+    let pager = try { Pager.open(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot read $path: $kind")
+            return 1
+        },
+    }
+    let shell = Shell { pager, path: path.clone(), typing, waiting: "", first_line: 1, null_text: "", failed: false }
+    defer shell.close()
+    shell.run_lines()?
+    if shell.pager.in_transaction() {
+        std.sys.Stdio.eprintln("the open transaction was rolled back. To keep its changes, run COMMIT; before you leave.")
+    }
+    // A person saw the errors already.
+    if shell.failed && !typing { 1 } else { 0 }
+}
+
+fn Shell.close(move shell: Shell) needs { std.sys.Fs } {
+    let Shell { pager, .. } = move shell
+    pager.close()
+}
+
+fn Shell.run_lines(mut shell: Shell) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     // Room for the longest row, with each byte as two hex digits.
     let input = std.io.StdinLineReader.new(std.io.Options.bounded(2 * LONGEST_RECORD + 1000000))
-    let typing = std.sys.Stdio.is_tty(0)
-    loop {
-        if typing { std.sys.Stdio.write_out("bqlite> ")? }
+    let number: u64 = 0
+    let more = true
+    while more {
+        number += 1
+        if shell.waiting.is_empty() { shell.first_line = number }
+        if shell.typing { std.sys.Stdio.write_out(if shell.waiting.is_empty() { "bqlite> " } else { "   ...> " })? }
         try {
-            let .Some(line) = input.next_line()? else { return 0 }
-            let words = split_words(line)?
-            if words.is_empty() { continue }
-            if words[0].text == "exit" { return 0 }
-            let answer = run_command(mut pager, words)?
-            std.sys.Stdio.write_out(answer)?
+            if input.next_line()? is .Some(line) {
+                more = shell.take_line(line)?
+            } else {
+                more = false
+                // As in sqlite3, the last statement does not need a `;`.
+                let sql = std.mem.replace(mut shell.waiting, "")
+                shell.run_sql(sql)?
+            }
         } catch {
-            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: cannot use $path: $kind"),
-            std.Malformed { .. } => std.sys.Stdio.eprintln("error: that line is not UTF-8 text, so it was not run."),
-            std.io.TooLong { max } => {
-                std.sys.Stdio.eprintln("error: a line can have at most $max bytes. The shell stops here.")
-                return 1
-            },
-            Refused { reason } => std.sys.Stdio.eprintln("error: $reason"),
+            std.sys.IoError { kind, .. } => shell.report("cannot use ${shell.path}: $kind"),
+            Refused { reason } => shell.report(reason),
+            // Without the bad line, the rest of its statement could mean something else.
+            std.Malformed { .. } => { more = false; shell.report("the text is not UTF-8. The shell stops here.") },
+            std.io.TooLong { max } => { more = false; shell.report("a line can have at most $max bytes. The shell stops here.") },
         }
     }
 }
 
-/// Runs one command and returns what to print. Only rows are printed at once, because there can be many.
-fn run_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let command = words[0].text.clone()
-    if command == "help" { return HELP }
-    if command == "stats" {
-        let answer = "pages used: ${pager.pages_used}, read from the file: ${pager.pages_read}\n"
-        pager.pages_used = 0
-        pager.pages_read = 0
-        return answer
-    }
-    if command == "begin" || command == "commit" || command == "rollback" {
-        if words.len() > 1 { fail Refused { reason: "$command stands alone. Run: $command" } }
-        return run_transaction_command(mut pager, command)?
-    }
-    if command != "table" && command != "insert" && command != "select" && command != "get" && command != "delete" {
-        fail Refused { reason: "there is no command $command. To see all commands, run: help" }
-    }
-    if pager.in_transaction() { return run_table_command(mut pager, words)? }
-
-    // Without `begin`, the command is a transaction of its own.
-    pager.begin()?
-    errdefer pager.rollback()
-    let answer = run_table_command(mut pager, words)?
-    pager.commit()?
-    answer
+fn Shell.report(mut shell: Shell, reason: str) needs { std.sys.Stdio } {
+    shell.failed = true
+    // A person sees the line that was wrong. In a file it needs a number.
+    std.sys.Stdio.eprintln(if shell.typing { "error: $reason" } else { "error near line ${shell.first_line}: $reason" })
 }
 
-fn run_transaction_command(mut pager: Pager, command: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if command == "begin" {
-        if pager.in_transaction() { fail Refused { reason: "a transaction is open already. End it with commit or rollback first." } }
-        pager.begin()?
-        return "began a transaction\n"
+/// Returns false if the line ends the shell.
+fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    if shell.waiting.is_empty() {
+        // A comment between two statements does not start a new one.
+        if next_token(line, 0).kind == .End { return true }
+        if line.starts_with(".") { return shell.run_dot_command(std.text.trim(line).clone())? }
     }
-    if !pager.in_transaction() { fail Refused { reason: "no transaction is open. To start one, run: begin" } }
-    if command == "commit" {
-        pager.commit()?
-        return "committed\n"
+    shell.waiting.push(line)
+    shell.waiting.push("\n")
+    // Only a line with a `;` can end a statement. Without this check, a long text would be read again for each line.
+    if line.contains(";") && ends_complete(shell.waiting) {
+        let sql = std.mem.replace(mut shell.waiting, "")
+        shell.run_sql(sql)?
     }
-    pager.rollback()
-    "rolled back\n"
+    true
 }
 
-fn run_table_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let command = words[0].text.clone()
-    if words.len() < 2 { fail Refused { reason: "$command needs the name of a table. To see an example, run: help" } }
-    let name = words[1].text.clone()
-    let rest = words.view_of()[2..]
+/// Whether the text ends after a `;` and not inside a statement.
+fn ends_complete(sql: str) -> bool {
+    let from: u64 = 0
+    while statement_end(sql, from) is .Some(end) { from = end }
+    next_token(sql, from).kind == .End
+}
 
-    if command == "table" {
-        create_table(mut pager, name, [word.text.clone() for word in rest])?
-        "created table $name\n"
-    } else if command == "insert" {
-        let values: Vec<Value> = []
-        for word in rest { values.push(if word.quoted { .Text(word.text.clone()) } else { parse_value(word.text)? }) }
-        "inserted row ${insert(mut pager, name, values)?}\n"
-    } else if command == "select" {
-        if !rest.is_empty() { fail Refused { reason: "select shows all rows and takes only a table name. Run: select $name" } }
-        print_rows(mut pager, name)?
-        ""
+/// Returns false for `.exit`.
+fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    if command == ".exit" || command == ".quit" { return false }
+    if command.starts_with(".nullvalue ") {
+        shell.null_text = std.text.trim(command[11..]).clone()
+        return true
+    }
+    let answer = ""
+    if command == ".help" {
+        answer = HELP
+    } else if command == ".stats" {
+        answer = "pages used: ${shell.pager.pages_used}, read from the file: ${shell.pager.pages_read}\n"
+        shell.pager.pages_used = 0
+        shell.pager.pages_read = 0
+    } else if command == ".tables" || command == ".schema" {
+        let alone = !shell.pager.in_transaction()
+        if alone { shell.pager.begin()? }
+        defer { if alone { shell.pager.rollback() } }
+        for listed in read_list(mut shell.pager)? {
+            if command == ".schema" && !listed.sql.is_empty() { answer.push("${listed.sql};\n") }
+            if command == ".tables" && listed.kind == "table" { answer.push("${listed.name}\n") }
+        }
     } else {
-        if rest.len() != 1 { fail Refused { reason: "$command needs one rowid, as in: $command $name 2" } }
-        let rowid = try { std.num.parse_i64(rest[0].text)? } catch {
-            std.Malformed { .. } | std.Overflow { .. } => fail Refused { reason: "${rest[0].text} is not a rowid. Give the number that select shows first, as in: $command $name 2" },
+        fail Refused { reason: "there is no command $command. To see all commands, run: .help" }
+    }
+    std.sys.Stdio.write_out(answer)?
+    true
+}
+
+/// Runs all statements of a text. As in sqlite3, one with wrong SQL ends it, but one that fails while it runs does not.
+fn Shell.run_sql(mut shell: Shell, sql: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let from: u64 = 0
+    while from < sql.len() {
+        let end = statement_end(sql, from) ?? sql.len()
+        let statement = parse(sql[from..end].clone())?
+        if statement is .Some(statement) { shell.run_statement(statement)? }
+        from = end
+    }
+}
+
+fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let alone = !shell.pager.in_transaction()
+    match statement {
+        .Begin(mode) => {
+            if !alone { return shell.report("a transaction is open already. End it with COMMIT or ROLLBACK first.") }
+            if mode == .Exclusive { fail Refused { reason: "bqlite does not support BEGIN EXCLUSIVE. Use BEGIN IMMEDIATE to keep other writers away." } }
+            shell.pager.begin()?
+            errdefer shell.pager.rollback()
+            if mode == .Immediate { shell.pager.start_writing()? }
+            return
         }
-        if command == "get" {
-            let rows = scan_range(mut pager, name, rowid, rowid)?
-            let .Some(row) = rows.next(mut pager)? else { fail Refused { reason: "$name has no row $rowid. To see its rows, run: select $name" } }
-            return line_of(row)
+        .Commit | .Rollback => {
+            if alone { return shell.report("no transaction is open. To start one, run: BEGIN;") }
+            if statement is .Commit { shell.pager.commit()? } else { shell.pager.rollback() }
+            return
         }
-        delete(mut pager, name, rowid)?
-        "deleted row $rowid\n"
+        _ => {}
+    }
+    // Without BEGIN, the statement is a transaction of its own.
+    if alone { shell.pager.begin()? }
+    errdefer { if alone && shell.pager.in_transaction() { shell.pager.rollback() } }
+    let work = plan_statement(mut shell.pager, statement)?
+    try {
+        match move work {
+            .Print(plan) => shell.print_rows(move plan)?,
+            .Change(plan) => run_change(mut shell.pager, move plan)?,
+            .Explain(text) => std.sys.Stdio.write_out(text)?,
+        }
+        if alone { shell.pager.commit()? }
+    } catch {
+        Refused { reason } => {
+            if alone && shell.pager.in_transaction() { shell.pager.rollback() }
+            shell.report(reason)
+        },
+        e => fail e,
+    }
+}
+
+/// A statement that is ready to run.
+enum Work { Print(Operator), Change(ChangePlan), Explain(str) }
+
+fn plan_statement(mut pager: Pager, statement: Statement) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match statement {
+        .Select(select) => .Print(plan_select(mut pager, select)?),
+        .Explain(.Select(select)) => .Explain(plan_select(mut pager, select)?.tree("")),
+        .Explain(inner) => .Explain(plan_change(mut pager, inner)?.tree()),
+        _ => .Change(plan_change(mut pager, statement)?),
     }
 }
 
 /// Prints the rows while it reads them, so that a long table does not fill the memory.
-fn print_rows(mut pager: Pager, table: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let rows = scan(mut pager, table)?
-    let lines = ""
+fn Shell.print_rows(mut shell: Shell, move plan: Operator) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let lines = std.bytes.Bytes.new()
     loop {
-        let row = try { rows.next(mut pager)? } catch {
+        let row = try { plan.next(mut shell.pager)? } catch {
             // The rows before the damaged one are good.
             e => { std.sys.Stdio.write_out(lines)?; fail e }
         }
-        if row is .Some(row) { lines.push(line_of(row)) }
+        if row is .Some(row) { push_line(mut lines, row, shell.null_text) }
         // One write for many short rows is faster than one for each.
         if row.is_none() || lines.len() > 65536 {
             std.sys.Stdio.write_out(lines)?
-            lines = ""
+            lines = std.bytes.Bytes.new()
         }
         if row.is_none() { return }
     }
 }
 
-fn line_of(row: Row) -> str {
-    let line = "${row.rowid}"
-    for value in row.values { line.push("|$value") }
-    line.push("\n")
-    line
-}
-
-struct Word {
-    text: str,
-    /// Whether it was in single quotes. `30` is a number, and `'30'` is text.
-    quoted: bool,
-}
-
-/// Splits a line at spaces. Spaces in single quotes stay, and '' in them stands for one quote.
-fn split_words(line: str) -> Vec<Word> fails { Refused } {
-    let words: Vec<Word> = []
-    let at: u64 = 0
-    while at < line.len() {
-        if std.text.is_ascii_space(line.byte(at)) { at += 1; continue }
-        if line.byte(at) == '"' { fail Refused { reason: "use single quotes, as in 'Ann', not double quotes" } }
-        if line.byte(at) == '\'' {
-            let .Some(word) = read_quoted(line, at, "'") else {
-                fail Refused { reason: "a quote is not closed. End the text with ', and write a quote inside it as ''." }
+/// Prints a row as sqlite3 does: `value|value`.
+fn push_line(mut lines: std.bytes.Bytes, row: Vec<Value>, null_text: str) {
+    for i in 0..row.len() {
+        if i > 0 { lines.push_byte('|') }
+        if row[i] is .Null { lines.push_str(null_text) }
+        let bytes = bytes_of(row[i])
+        for at in 0..bytes.len() {
+            let b = bytes.byte(at)
+            // sqlite3 ends a text at a zero byte.
+            if b == 0 && row[i] is .Text(_) { break }
+            let ends_line = b == 13 && at + 1 < bytes.len() && bytes.byte(at + 1) == 10
+            if b < 32 && b != 9 && b != 10 && !ends_line {
+                // A control character could change the terminal, so it is shown as ^A.
+                lines.push_byte('^')
+                lines.push_byte(b + 64)
+            } else {
+                lines.push_byte(b)
             }
-            words.push(Word { text: word.text.clone(), quoted: true })
-            at = word.next
-            if at < line.len() && !std.text.is_ascii_space(line.byte(at)) {
-                fail Refused { reason: "put a space after the text '${word.text}'. Write a quote inside text as ''." }
-            }
-        } else {
-            let from = at
-            while at < line.len() && !std.text.is_ascii_space(line.byte(at)) { at += 1 }
-            words.push(Word { text: line[from..at].clone(), quoted: false })
         }
     }
-    words
+    lines.push_byte('\n')
 }

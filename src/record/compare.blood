@@ -1,0 +1,136 @@
+namespace bqlite
+
+// How SQLite compares two values, and which conversions it does before.
+
+/// The rule for comparing two texts.
+@derive(Copy, Eq)
+pub enum Collation {
+    /// Byte by byte.
+    Binary,
+    /// The letters A to Z count as a to z.
+    NoCase,
+    /// Spaces at the end do not count.
+    Rtrim,
+}
+
+pub fn collation_named(name: str) -> Collation fails { Refused } {
+    match std.text.ascii_upper_str(name) {
+        "BINARY" => .Binary,
+        "NOCASE" => .NoCase,
+        "RTRIM" => .Rtrim,
+        _ => fail Refused { reason: "there is no collation $name. Use BINARY, NOCASE, or RTRIM" },
+    }
+}
+
+/// Every two values have an order: NULL, then numbers, then texts, then blobs.
+pub fn compare_values(a: Value, b: Value, collation: Collation) -> Ordering {
+    match (a, b) {
+        (.Integer(x), .Integer(y)) => x.cmp(y),
+        (.Real(x), .Real(y)) => compare_reals(x, y),
+        (.Integer(x), .Real(y)) => compare_integer_and_real(x, y),
+        (.Real(x), .Integer(y)) => compare_integer_and_real(y, x).reverse(),
+        (.Text(x), .Text(y)) => match collation {
+            .Binary => std.text.cmp(x, y),
+            .NoCase => std.text.cmp(std.text.ascii_lower_str(x), std.text.ascii_lower_str(y)),
+            .Rtrim => std.text.cmp(without_end_spaces(x), without_end_spaces(y)),
+        },
+        (.Blob(x), .Blob(y)) => std.bytes.cmp(x, y),
+        _ => rank(a).cmp(rank(b)),
+    }
+}
+
+fn rank(v: Value) -> u64 {
+    match v { .Null => 0, .Integer(_) | .Real(_) => 1, .Text(_) => 2, .Blob(_) => 3 }
+}
+
+fn compare_reals(x: f64, y: f64) -> Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+
+/// Compares exactly. Turning the integer into a real first would make 9007199254740993 equal to 9007199254740992.0.
+fn compare_integer_and_real(x: i64, y: f64) -> Ordering {
+    if y < -9223372036854775808.0 { return .Greater }
+    if y >= 9223372036854775808.0 { return .Less }
+    let whole = y.to_i64()
+    if x != whole { x.cmp(whole) } else { compare_reals(0.0, y - y.trunc()) }
+}
+
+fn without_end_spaces(text: str) -> view str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == ' ' { end -= 1 }
+    text[..end]
+}
+
+/// Appends bytes that are the same for two values if the values are equal, and only then. For a set of values that were seen.
+pub fn push_key(mut key: std.bytes.Bytes, v: Value, collation: Collation) {
+    match v {
+        .Null => key.push_byte(0),
+        .Integer(n) => {
+            key.push_byte(1)
+            key.push_u64_be(n.cast_unsigned())
+        }
+        .Real(r) => {
+            // 1.0 equals 1, so it needs the same key.
+            if exact_integer(r) is .Some(n) { return push_key(mut key, .Integer(n), collation) }
+            key.push_byte(2)
+            key.push_u64_be(r.to_bits())
+        }
+        .Text(text) => {
+            let same = match collation { .Binary => text.clone(), .NoCase => std.text.ascii_lower_str(text), .Rtrim => "${without_end_spaces(text)}" }
+            key.push_byte(3)
+            push_varint(mut key, same.len())
+            key.push_str(same)
+        }
+        .Blob(bytes) => {
+            key.push_byte(4)
+            push_varint(mut key, bytes.len())
+            key.push_bytes(bytes)
+        }
+    }
+}
+
+/// The kind of value that a column prefers. A value of another kind is converted if nothing gets lost.
+@derive(Copy, Eq)
+pub enum Affinity {
+    /// No conversion.
+    Blob,
+    Text, Numeric, Integer, Real,
+}
+
+/// Finds the affinity in the words of a type. `VARCHAR(10)` has CHAR in it, so it means text.
+pub fn affinity_of(type_name: str) -> Affinity {
+    let words = std.text.ascii_upper_str(type_name)
+    if words.contains("INT") { return .Integer }
+    if words.contains("CHAR") || words.contains("CLOB") || words.contains("TEXT") { return .Text }
+    if words.contains("BLOB") { return .Blob }
+    if words.contains("REAL") || words.contains("FLOA") || words.contains("DOUB") { return .Real }
+    .Numeric
+}
+
+pub fn Affinity.is_number(affinity: Affinity) -> bool { affinity == .Numeric || affinity == .Integer || affinity == .Real }
+
+/// Converts a value before it is stored in a column.
+pub fn Affinity.convert(affinity: Affinity, move v: Value) -> Value {
+    if affinity == .Blob { return v }
+    if affinity == .Text {
+        return match v { .Integer(n) => .Text("$n"), .Real(r) => .Text(real_text(r)), _ => v }
+    }
+    if v is .Text(_) { v = number_if_whole(move v) }
+    match v {
+        .Real(r) if affinity != .Real => if whole_number(r) is .Some(n) { .Integer(n) } else { v },
+        .Integer(n) if affinity == .Real => .Real(n.to_f64()),
+        _ => v,
+    }
+}
+
+/// A text that is a number becomes this number. Other values stay.
+pub fn number_if_whole(move v: Value) -> Value {
+    if v is .Text(text) {
+        let number = number_in(std.bytes.of_str(text))
+        if number.whole { return number.value }
+    }
+    v
+}
+
+/// SQLite does not turn a real into the largest or the smallest integer, because rounding could have made them equal.
+fn whole_number(r: f64) -> Option<i64> {
+    if exact_integer(r) is .Some(n) && n != std.i64.MAX && n != std.i64.MIN { .Some(n) } else { .None }
+}

@@ -1,0 +1,103 @@
+namespace bqlite
+
+/// What the `CREATE TABLE` of a table means.
+pub struct Schema {
+    pub name: str,
+    pub columns: Vec<Column>,
+    /// The column declared `INTEGER PRIMARY KEY`. It is the rowid under another name, and its value in the record is null.
+    pub rowid_column: Option<u64>,
+    /// Why bqlite must not change the table: it could break a rule that it does not check.
+    pub read_only: Option<str>,
+}
+
+pub struct Column {
+    pub name: str,
+    pub affinity: Affinity,
+    pub collation: Collation,
+    /// `None` if the default is an expression that bqlite does not compute.
+    pub default: Option<Value>,
+}
+
+/// Refuses a table that bqlite cannot even read.
+pub fn schema_of(create: CreateTable) -> Schema fails { Refused } {
+    let schema = Schema { name: create.name.text.clone(), columns: [], rowid_column: .None, read_only: .None }
+    for def in create.columns { schema.add_column(def, create.strict)? }
+    for constraint in create.constraints {
+        match constraint {
+            .PrimaryKey { columns, autoincrement: false, on_conflict: .None } if columns.len() == 1 && is_integer(create, columns[0].column) => {
+                schema.rowid_column = schema.find_column(columns[0].column.text)
+            }
+            .PrimaryKey { columns, .. } => {
+                // This one is the rowid too, but with a rule that bqlite does not know.
+                if columns.len() == 1 && is_integer(create, columns[0].column) { schema.rowid_column = schema.find_column(columns[0].column.text) }
+                schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY")
+            }
+            .Unique { .. } => schema.forbid("UNIQUE"),
+            .Check(_) => schema.forbid("CHECK"),
+            .ForeignKey { .. } => schema.forbid("FOREIGN KEY"),
+        }
+    }
+    if create.without_rowid { fail Refused { reason: "bqlite does not support WITHOUT ROWID, which ${schema.name} has" } }
+    if create.strict { schema.forbid("STRICT") }
+    schema
+}
+
+fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool) fails { Refused } {
+    let is_any = strict && std.text.eq_ignore_ascii_case(def.type_name, "ANY")
+    let affinity: Affinity = if def.type_name.is_empty() || is_any { .Blob } else { affinity_of(def.type_name) }
+    let column = Column { name: def.name.text.clone(), affinity, collation: .Binary, default: .Some(.Null) }
+    for constraint in def.constraints {
+        match constraint {
+            .PrimaryKey { descending: false, autoincrement, on_conflict } if std.text.eq_ignore_ascii_case(def.type_name, "INTEGER") => {
+                schema.rowid_column = .Some(schema.columns.len())
+                if autoincrement { schema.forbid("AUTOINCREMENT") }
+                if on_conflict.is_some() { schema.forbid("ON CONFLICT") }
+            }
+            .PrimaryKey { .. } => schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY"),
+            .NotNull(_) => schema.forbid("NOT NULL"),
+            .Unique(_) => schema.forbid("UNIQUE"),
+            .Check(_) => schema.forbid("CHECK"),
+            .References(_) => schema.forbid("REFERENCES"),
+            .Collate(name) => column.collation = collation_named(name.text)?,
+            .Default(value) => {
+                column.default = plain_value(value)
+                if column.default is .Some(v) { column.default = .Some(affinity.convert(v.clone())) } else { schema.forbid("a DEFAULT that is not a plain value") }
+            }
+            .Generated { .. } => fail Refused { reason: "bqlite does not support computed columns such as ${schema.name}.${column.name}" },
+        }
+    }
+    schema.columns.push(move column)
+}
+
+/// Remembers the first rule that bqlite cannot keep.
+fn Schema.forbid(mut schema: Schema, what: str) {
+    if schema.read_only.is_none() { schema.read_only = .Some("bqlite does not support $what yet") }
+}
+
+fn is_integer(create: CreateTable, name: Name) -> bool {
+    for def in create.columns { if std.text.eq_ignore_ascii_case(def.name.text, name.text) { return std.text.eq_ignore_ascii_case(def.type_name, "INTEGER") } }
+    false
+}
+
+/// The value of an expression such as `5`, `-1.5`, or `'x'`.
+fn plain_value(e: Expr) -> Option<Value> {
+    match e {
+        .Literal(v) => .Some(v.clone()),
+        .Unary { op: .Negate, operand: .Literal(.Integer(n)) } if n != std.i64.MIN => .Some(.Integer(-n)),
+        .Unary { op: .Negate, operand: .Literal(.Real(r)) } => .Some(.Real(-r)),
+        .Unary { op: .Plus, operand: .Literal(v) } => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+/// The position of a column. Upper and lower case count as the same name.
+pub fn Schema.find_column(schema: Schema, name: str) -> Option<u64> {
+    for i in 0..schema.columns.len() { if std.text.eq_ignore_ascii_case(schema.columns[i].name, name) { return .Some(i) } }
+    .None
+}
+
+/// Whether this name means the rowid in a table without a column of this name.
+pub fn is_rowid_name(name: str) -> bool {
+    for word in ["rowid", "_rowid_", "oid"] { if std.text.eq_ignore_ascii_case(name, word) { return true } }
+    false
+}

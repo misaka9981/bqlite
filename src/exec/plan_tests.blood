@@ -1,0 +1,78 @@
+namespace bqlite
+
+/// Runs one statement inside the open transaction. Returns its rows, or the lines of EXPLAIN.
+priv fn run(mut db: Pager, sql: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(statement) = parse(sql)? else { return [] }
+    let printed = std.bytes.Bytes.new()
+    match plan_statement(mut db, statement)? {
+        .Print(plan) => { while plan.next(mut db)? is .Some(row) { push_line(mut printed, row, "NULL") } }
+        .Change(change) => run_change(mut db, move change)?,
+        .Explain(text) => printed.push_str(text),
+    }
+    let text = std.bytes.to_str(printed.into_vec()) ?? ""
+    [line.to_owned() for line in std.text.split_views(text, "\n") if !line.is_empty()]
+}
+
+/// The reason why a statement is refused, or an empty text.
+priv fn why_not(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = run(mut db, sql)?; "" } catch { Refused { reason } => reason, _ => ? }
+}
+
+/// 1000 rows with the rowids 1 to 1000, on about 60 pages.
+priv fn make_numbers(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let _ = run(mut db, "CREATE TABLE numbers(id INTEGER PRIMARY KEY, half REAL, word TEXT)")?
+    for i in 1..=1000 { let _ = run(mut db, "INSERT INTO numbers VALUES ($i, $i / 2.0, '${"x".repeat(200)}')")? }
+}
+
+test "EXPLAIN shows the steps and the rowids that they read" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY, name, age)")?
+        assert run(mut db, "EXPLAIN SELECT DISTINCT name AS n FROM people WHERE id > 3 AND age = 4 ORDER BY n, age LIMIT 5 OFFSET 2")? == [
+            "limit 5, offset 2", "`-- sort by n, age", "    `-- distinct", "        `-- project name", "            `-- filter ((id > 3) AND (age = 4))", "                `-- scan people: rowids from 4",
+        ]
+        let cases = [
+            ("id = 7", "only rowid 7"), ("7 = rowid", "only rowid 7"), ("id = '7'", "only rowid 7"), ("id BETWEEN 2 AND 5", "rowids from 2 to 5"), ("5 > id", "rowids up to 4"), ("id >= 2.5 AND id < 9", "rowids from 2 to 8"),
+            ("id = 2.5", "no rows"), ("id = NULL", "no rows"), ("id > 9223372036854775807", "no rows"), ("id > 5 AND id < 3", "no rows"),
+            ("id = 7 OR age = 1", "all rows"), ("NOT id = 7", "all rows"), ("id = age", "all rows"), ("+id = 7", "all rows"), ("age = 7", "all rows"),
+        ]
+        for (condition, range) in cases {
+            let lines = run(mut db, "EXPLAIN DELETE FROM people WHERE $condition")?
+            assert lines[lines.len() - 1] == "    `-- scan people: $range"
+        }
+    }
+}
+
+test "a query reads only the pages that it needs" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        let cases = [("SELECT * FROM numbers LIMIT 1", 1u64, 5u64), ("SELECT * FROM numbers WHERE id = 700", 1, 5), ("SELECT * FROM numbers WHERE id > 990", 10, 6), ("SELECT * FROM numbers LIMIT 0", 0, 3)]
+        for (sql, rows, pages) in cases {
+            db.pages_used = 0
+            assert run(mut db, sql)?.len() == rows
+            assert db.pages_used <= pages
+        }
+        db.pages_used = 0
+        assert run(mut db, "SELECT id FROM numbers WHERE half = 350")? == ["700"]
+        assert db.pages_used > 50
+    }
+}
+
+test "ORDER BY, DISTINCT, and LIMIT work together" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a, b TEXT COLLATE NOCASE)")?
+        let _ = run(mut db, "INSERT INTO t VALUES (3, 'x'), (1, 'B'), (NULL, 'b'), (1.0, 'a'), (2, 'X')")?
+        let cases: Vec<(str, str)> = [
+            ("a FROM t ORDER BY a LIMIT 2", "NULL 1"), ("a FROM t ORDER BY a DESC LIMIT 2", "3 2"), ("a FROM t ORDER BY a NULLS LAST LIMIT 1 OFFSET 4", "NULL"),
+            ("DISTINCT a FROM t", "3 1 NULL 2"), ("DISTINCT b FROM t", "x B a"), ("b FROM t ORDER BY b, a", "a b B X x"), ("b FROM t ORDER BY b COLLATE BINARY", "B X a b x"),
+            ("-a AS a FROM t ORDER BY a LIMIT 1 OFFSET 1", "-3"), ("a, b FROM t ORDER BY 2, 1 LIMIT 1", "1.0|a"), ("a FROM t WHERE b = 'X' LIMIT -1", "3 2"), ("t.*, rowid FROM t AS t WHERE a IS NULL", "NULL|b|3"),
+        ]
+        for (query, wanted) in cases { assert std.text.join(run(mut db, "SELECT $query")?, " ") == wanted }
+        for query in ["a FROM t ORDER BY 2", "c FROM t", "a FROM u", "u.a FROM t", "*", "a FROM t LIMIT 'x'"] { assert why_not(mut db, "SELECT $query")? != "" }
+    }
+}

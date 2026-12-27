@@ -11,8 +11,7 @@ pub enum Value {
     Blob(Vec<u8>),
 }
 
-/// Prints a value the way a command writes it, so the text '1' and the number 1 look different.
-/// SQLite's `quote()` uses the same forms.
+/// Prints a value as SQL, so the text '1' and the number 1 look different.
 impl Show for Value {
     fn show(x: Self, mut s: str) {
         match x {
@@ -32,50 +31,8 @@ impl Show for Value {
     }
 }
 
-/// Reads a value that is written without quotes: `null`, `30`, `1.5`, or `X'00FF'`.
-pub fn parse_value(word: str) -> Value fails { Refused } {
-    if std.text.eq_ignore_ascii_case(word, "null") { return .Null }
-    if (word.starts_with("X'") || word.starts_with("x'")) && word.len() > 2 && word.ends_with("'") {
-        return .Blob(try { std.enc.hex_decode_vec(word[2..word.len() - 1])? } catch {
-            std.Malformed { .. } => fail Refused { reason: "$word is not a blob. Write two hex digits for each byte, as in X'00FF'." },
-        })
-    }
-    // `parse_f64` also accepts "nan" and "infinity", so a number must have a digit.
-    let has_digit = std.bytes.of_str(word).any { b => std.text.is_ascii_digit(b) }
-    if !has_digit { fail not_a_value(word) }
-    try { .Integer(std.num.parse_i64(word)?) } catch {
-        std.Overflow { .. } => fail Refused { reason: "$word does not fit in 64 bits. The largest integer is 9223372036854775807." },
-        std.Malformed { .. } => .Real(try { std.num.parse_f64(word)? } catch {
-            std.Malformed { .. } => fail not_a_value(word),
-        }),
-    }
-}
-
-fn not_a_value(word: str) -> Refused {
-    Refused { reason: "$word is not a value. Write text in single quotes ('Ann'), a number (30 or 1.5), or null." }
-}
-
 /// Puts `mark` around `text`. A mark inside the text is written twice.
 pub fn quoted(text: str, mark: str) -> str {
     let doubled = text.replace(mark, "$mark$mark")
     "$mark$doubled$mark"
-}
-
-pub struct QuotedText {
-    pub text: str,
-    /// The position after the closing mark.
-    pub next: u64,
-}
-
-/// Undoes `quoted` for the text whose opening mark is at `at`. `None` if there is no closing mark.
-pub fn read_quoted(s: str, at: u64, mark: str) -> Option<QuotedText> {
-    let text = ""
-    let from = at + 1
-    loop {
-        let end = try { s.find_from(mark, from)? } catch { NotFound { .. } => return .None }
-        text.push(s[from..end])
-        if !s[end + 1..].starts_with(mark) { return .Some(QuotedText { text, next: end + 1 }) }
-        text.push(mark)
-        from = end + 2
-    }
 }

@@ -1,0 +1,174 @@
+namespace bqlite
+
+/// Turns a query into operators. The rows flow upwards: scan, filter, project, distinct, sort, limit.
+pub fn plan_select(mut pager: Pager, select: Select) -> Operator needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !select.rest.is_empty() { fail not_yet("UNION, INTERSECT, and EXCEPT") }
+    let query = match select.first {
+        // SQLite has no ORDER BY and no LIMIT after VALUES.
+        .Values(rows) => return Operator.values([formulas_of(Scope.none().bind_all(row)?) for row in rows]),
+        .Query(query) => query,
+    }
+    if !query.group_by.is_empty() { fail not_yet("GROUP BY") }
+    if query.having.is_some() { fail not_yet("HAVING") }
+
+    let scope = Scope.none()
+    let table: Option<Table> = .None
+    if query.from is .Some(from) {
+        if !from.joins.is_empty() { fail not_yet("a query on more than one table") }
+        let .Table { name, alias } = from.first else { fail not_yet("a query in FROM") }
+        let opened = open_table(mut pager, name.text)?
+        scope = scope_of(opened, name, alias)
+        table = .Some(opened)
+    }
+    let results = expand(query.columns, scope)?
+    let columns = [scope.bind(result.value)? for result in results]
+    let width = columns.len()
+    let collations = [column.collation() for column in columns]
+    for result in results { if result.alias is .Some(alias) { scope.aliases.push(Alias { name: alias.text.clone(), value: result.value.clone() }) } }
+
+    let plan = if table is .Some(table) { plan_rows(table, scope, query.where)? } else { with_filter(Operator.values([[]]), scope, query.where)? }
+    let formulas = formulas_of(columns)
+    // What ORDER BY needs beyond the result goes after the result columns, and the sort takes it away.
+    let keys: Vec<SortKey> = []
+    for term in select.order_by {
+        let (position, collation) = if order_position(term.value, results)? is .Some(i) {
+            (i, chosen_collation(term.value)? ?? collations[i])
+        } else {
+            let bound = scope.bind(term.value)?
+            formulas.push(bound.formula.clone())
+            (formulas.len() - 1, bound.collation())
+        }
+        keys.push(SortKey { position, collation, descending: term.descending, nulls_first: term.nulls_first })
+    }
+    plan = plan.project(formulas, std.text.join(["${result.value}" for result in results], ", "))
+    if query.distinct { plan = plan.distinct(collations) }
+    if !keys.is_empty() { plan = plan.sort(keys, width, std.text.join(["$term" for term in select.order_by], ", ")) }
+    if select.limit is .Some(limit) {
+        let count = limit_value(limit.count)?
+        let offset = if limit.offset is .Some(e) { std.num.max(limit_value(e)?, 0) } else { 0 }
+        // A negative number means that there is no limit.
+        plan = plan.limit(if count < 0 { .None } else { .Some(count.to_u64()) }, offset.to_u64())
+    }
+    plan
+}
+
+/// Scans the rows of a table for which the condition is true. Their rowid is the last value.
+pub fn plan_rows(table: Table, scope: Scope, where: Option<Expr>) -> Operator fails { Refused } {
+    let range = Range { from: std.i64.MIN, to: std.i64.MAX }
+    if where is .Some(condition) { scope.bind(condition)?.formula.narrow(mut range, scope.width() - 1) }
+    with_filter(Operator.scan(table.clone(), range), scope, where)?
+}
+
+fn with_filter(move plan: Operator, scope: Scope, where: Option<Expr>) -> Operator fails { Refused } {
+    if where is .Some(condition) { plan.filter(scope.bind(condition)?.formula.clone(), "$condition") } else { plan }
+}
+
+pub fn scope_of(table: Table, name: Name, alias: Option<Name>) -> Scope {
+    let shown = if alias is .Some(other) { other } else { name }
+    Scope { tables: [ScopeTable { name: shown.text.clone(), schema: table.schema.clone(), first: 0 }], aliases: [] }
+}
+
+pub fn formulas_of(bounds: Vec<Bound>) -> Vec<Formula> { [bound.formula.clone() for bound in bounds] }
+
+pub fn not_yet(what: str) -> Refused { Refused { reason: "bqlite does not support $what yet" } }
+
+// --- Result columns, ORDER BY, and LIMIT ---
+
+struct Result { value: Expr, alias: Option<Name> }
+
+/// Replaces each `*` by the columns that it means.
+fn expand(columns: Vec<ResultColumn>, scope: Scope) -> Vec<Result> fails { Refused } {
+    let results: Vec<Result> = []
+    for column in columns {
+        let wanted: Option<Name> = match column {
+            .One { value, alias } => {
+                results.push(Result { value: value.clone(), alias: alias.clone() })
+                continue
+            }
+            .All => .None,
+            .AllOf(name) => .Some(name.clone()),
+        }
+        let found = false
+        for table in scope.tables {
+            if wanted is .Some(name) && !std.text.eq_ignore_ascii_case(name.text, table.name) { continue }
+            found = true
+            for column in table.schema.columns {
+                // With these quotes, a name has no other meaning.
+                results.push(Result { value: .Column { table: .None, name: Name { text: column.name.clone(), quotes: .Other, at: 0 } }, alias: .None })
+            }
+        }
+        if !found { fail Refused { reason: if wanted is .Some(name) { "there is no table ${name.text} in this query" } else { "* needs a table, as in SELECT * FROM people" } } }
+    }
+    results
+}
+
+/// The result column that a term of ORDER BY names, by its number or its alias.
+fn order_position(term: Expr, results: Vec<Result>) -> Option<u64> fails { Refused } {
+    if term is .Collate { value, .. } { return order_position(value, results)? }
+    if term is .Column { table: .None, name } {
+        for i in 0..results.len() { if results[i].alias is .Some(alias) && std.text.eq_ignore_ascii_case(alias.text, name.text) { return .Some(i) } }
+    }
+    let .Some(.Integer(n)) = plain_value(term) else { return .None }
+    if n < 1 || n > results.len().to_i64() { fail Refused { reason: "ORDER BY $n does not name a result column. Use a number from 1 to ${results.len()}" } }
+    .Some(n.to_u64() - 1)
+}
+
+fn chosen_collation(term: Expr) -> Option<Collation> fails { Refused } {
+    if term is .Collate { collation, .. } { .Some(collation_named(collation.text)?) } else { .None }
+}
+
+fn limit_value(e: Expr) -> i64 fails { Refused } {
+    let v = Affinity.Integer.convert(Scope.none().bind(e)?.formula.value([])?)
+    if v is .Integer(n) { n } else { fail Refused { reason: "datatype mismatch: LIMIT and OFFSET need an integer, but $e is $v" } }
+}
+
+// --- The range of a scan ---
+
+/// Makes the range smaller if the condition can only be true for some rowids. The filter stays, so the range may be too wide.
+fn Formula.narrow(condition: Formula, mut range: Range, rowid: u64) {
+    match condition {
+        .Binary { op: .And, left, right } => {
+            left.narrow(mut range, rowid)
+            right.narrow(mut range, rowid)
+        }
+        .Compare { op, left: .Column(i), right, .. } if i == rowid => range.narrow(op, right),
+        .Compare { op, left, right: .Column(i), .. } if i == rowid => range.narrow(match op {
+            .Less => .Greater, .LessOrEqual => .GreaterOrEqual, .Greater => .Less, .GreaterOrEqual => .LessOrEqual, _ => op,
+        }, left),
+        .Between { value: .Column(i), low, high, .. } if i == rowid => {
+            range.narrow(.GreaterOrEqual, low)
+            range.narrow(.LessOrEqual, high)
+        }
+        _ => {}
+    }
+}
+
+/// Applies `rowid op limit`.
+fn Range.narrow(mut range: Range, op: BinaryOp, limit: Formula) {
+    if op == .NotEqual || !limit.is_constant() { return }
+    // If the value cannot be computed, the filter says why.
+    let value: Option<Value> = try limit.value([])
+    let .Some(v) = value else { return }
+    let (from, to) = (range.from, range.to)
+    match number_if_whole(v) {
+        .Integer(n) => match op {
+            .Equal | .Is => { from = n; to = n }
+            // Without a rowid on this side, the range becomes empty.
+            .Less => if n == std.i64.MIN { from = 1; to = 0 } else { to = n - 1 },
+            .LessOrEqual => to = n,
+            .Greater => if n == std.i64.MAX { from = 1; to = 0 } else { from = n + 1 },
+            _ => from = n,
+        },
+        .Real(r) => match op {
+            .Equal | .Is => if exact_integer(r) is .Some(n) { from = n; to = n } else { from = 1; to = 0 },
+            .Less | .LessOrEqual => to = r.ceil().to_i64(),
+            _ => from = r.floor().to_i64(),
+        },
+        // A comparison with NULL is never true.
+        .Null => { from = 1; to = 0 }
+        // Every text and every blob is larger than every number.
+        .Text(_) | .Blob(_) => if op != .Less && op != .LessOrEqual { from = 1; to = 0 },
+    }
+    range.from = std.num.max(range.from, from)
+    range.to = std.num.min(range.to, to)
+}

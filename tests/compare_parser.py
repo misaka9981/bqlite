@@ -20,11 +20,10 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from programs import ROOT, check
+from programs import check
 
 FULL = "--full" in sys.argv
-PUBLIC = ROOT / ".toolchain" / "slt"
-PUBLIC_FILES, PUBLIC_QUERIES = 36, 154_705
+PUBLIC_QUERIES = 154_705
 
 # What bqlite refuses, although SQLite reads it. The message must name the part.
 UNSUPPORTED = "bqlite does not support "
@@ -81,13 +80,8 @@ def new_database(setup=()):
 
 def read_public(path):
     """The statements and queries that SQLite would run, as (kind, sql)."""
-    for record in re.split(r"\n\s*\n", path.read_text()):
-        lines = [line for line in record.split("\n") if not line.startswith("#")]
-        wanted = True
-        while lines and lines[0].startswith(("skipif ", "onlyif ")):
-            condition, program = lines.pop(0).split()[:2]
-            wanted = wanted and (condition == "onlyif") == (program == "sqlite")
-        if wanted and lines and lines[0].startswith(("statement ", "query ")):
+    for lines in programs.public_records(path):
+        if lines[0].startswith(("statement ", "query ")):
             yield lines[0].split()[0], "\n".join(lines[1:]).split("\n----")[0]
 
 
@@ -629,14 +623,7 @@ def compare_deep(bqlite):
 
 def main():
     started = time.monotonic()
-    files = sorted((path for path in PUBLIC.rglob("*.test") if path.stat().st_size), key=lambda path: -path.stat().st_size)
-    if len(files) != PUBLIC_FILES:
-        sys.exit(
-            f"This check needs {PUBLIC_FILES} public test files of sqllogictest in .toolchain/slt, but it found {len(files)}.\n"
-            "They are not a part of this repository. Copy them from the folder test/ of https://www.sqlite.org/sqllogictest/ with the same folders:\n"
-            "select1.test to select5.test; from evidence/, the files in*.test and slt_lang_*.test; from random/*/ and index/*/10 and index/*/1000,\n"
-            "each time only slt_good_0.test, without index/view/10."
-        )
+    files = programs.public_files()
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor() as pool:
         programs.build(pathlib.Path(folder))
         bqlite = programs.bqlite

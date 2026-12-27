@@ -4,11 +4,14 @@ import concurrent.futures
 import fcntl
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+PUBLIC = ROOT / ".toolchain" / "slt"
+PUBLIC_FILES = 36
 SQLITE = ["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null"]
 
 checks = 0
@@ -46,11 +49,35 @@ def unit_test_files(folder, variable, test):
     return files
 
 
+def public_files():
+    """The files of sqllogictest, the largest first."""
+    files = sorted((path for path in PUBLIC.rglob("*.test") if path.stat().st_size), key=lambda path: -path.stat().st_size)
+    if len(files) != PUBLIC_FILES:
+        sys.exit(
+            f"This check needs {PUBLIC_FILES} public test files of sqllogictest in .toolchain/slt, but it found {len(files)}.\n"
+            "They are not a part of this repository. Copy them from the folder test/ of https://www.sqlite.org/sqllogictest/ with the same folders:\n"
+            "select1.test to select5.test; from evidence/, the files in*.test and slt_lang_*.test; from random/*/ and index/*/10 and index/*/1000,\n"
+            "each time only slt_good_0.test, without index/view/10."
+        )
+    return files
+
+
+def public_records(path):
+    """The records of such a file that are meant for SQLite, as lists of lines."""
+    for record in re.split(r"\n\s*\n", path.read_text()):
+        lines = [line for line in record.split("\n") if line and not line.startswith("#")]
+        wanted = True
+        while lines and lines[0].startswith(("skipif ", "onlyif ")):
+            condition, program = lines.pop(0).split()[:2]
+            wanted = wanted and (condition == "onlyif") == (program == "sqlite")
+        if wanted and lines:
+            yield lines
+
+
 def run_together(jobs):
     """Runs (function, arguments...) tuples at the same time. The first difference ends the program."""
     with concurrent.futures.ThreadPoolExecutor(12) as pool:
-        for job in [pool.submit(*job) for job in jobs]:
-            job.result()
+        return [job.result() for job in [pool.submit(*job) for job in jobs]]
 
 
 def sqlite(db, sql):
@@ -60,23 +87,35 @@ def sqlite(db, sql):
     return done.stdout.decode().splitlines()
 
 
-def shell(db, commands):
-    """Runs commands in one bqlite shell and returns what it printed, without the greeting."""
-    done = subprocess.run([bqlite, "shell", str(db)], input="\n".join(commands).encode(), capture_output=True)
-    check(done.returncode == 0, f"the bqlite shell stopped on {db}", commands[-1][:300], done.stderr.decode()[:500])
-    return done.stdout.split(b"\n", 1)[1], done.stderr.decode()
+def shell(db, sql):
+    """Runs SQL in one bqlite shell. Returns the bytes that it printed, and its errors."""
+    done = subprocess.run([bqlite, "shell", str(db)], input=sql.encode(), capture_output=True)
+    check(done.returncode == (1 if "error" in done.stderr.decode() else 0), f"the bqlite shell stopped on {db}", sql[-300:], done.stderr.decode()[:500])
+    return done.stdout, done.stderr.decode()
 
 
-def change(db, commands):
-    """Runs commands that must all work."""
-    out, errors = shell(db, commands)
-    check(errors == "", f"bqlite refused a good command on {db}", errors)
+def run_bqlite(db, sql):
+    """Runs SQL that must work in bqlite, and returns its output lines."""
+    out, errors = shell(db, sql)
+    check(errors == "", f"bqlite refused good SQL on {db}", sql[:300], errors[:500])
     return out.decode().splitlines()
 
 
-def refused(db, command, reason):
-    """Runs a command that must be refused for `reason`, without changing the file."""
+def both(db, sql):
+    """Runs queries that must print the same in both programs, and returns the lines."""
+    lines, wanted = run_bqlite(db, sql), sqlite(db, sql)
+    different = next((pair for pair in zip(lines, wanted) if pair[0] != pair[1]), (len(lines), len(wanted)))
+    check(lines == wanted, f"bqlite and sqlite3 print other rows on {db}", sql[:300], f"bqlite:  {different[0]}", f"sqlite3: {different[1]}")
+    return lines
+
+
+# Both take SQL that changes a file, so one test can let the two programs take turns.
+PROGRAMS = {"bqlite": run_bqlite, "sqlite3": sqlite}
+
+
+def refused(db, sql, reason):
+    """Runs a statement that must be refused for `reason`, without changing the file."""
     before = db.read_bytes()
-    out, errors = shell(db, [command])
-    check(out == b"" and errors.startswith("error: ") and reason in errors, f"expected a refusal: {command[:100]}", f"wanted: {reason}", out[:200], errors)
-    check(db.read_bytes() == before, f"a refused command changed the file: {command[:100]}")
+    out, errors = shell(db, sql)
+    check(out == b"" and errors.startswith("error near line 1: ") and reason in errors, f"expected a refusal: {sql[:100]}", f"wanted: {reason}", out[:200], errors)
+    check(db.read_bytes() == before, f"a refused statement changed the file: {sql[:100]}")

@@ -15,7 +15,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from programs import change, check, refused, shell, sqlite
+from programs import both, check, refused, run_bqlite, shell, sqlite
 
 MAGIC = bytes.fromhex("d9d505f920a163d7")
 BUSY = "another program is using the file"
@@ -45,22 +45,20 @@ def files(db):
 class Session:
     """A program that stays open, so that its transaction does too."""
 
-    def __init__(self, db, command, marker, answer):
-        self.marker, self.answer = marker, answer
+    def __init__(self, db, command):
         self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.run(None)
 
-    def run(self, line):
-        """Runs a line and returns what the program printed for it, errors too."""
-        self.process.stdin.write(((line + "\n" if line else "") + self.marker + "\n").encode())
+    def run(self, sql):
+        """Runs SQL and returns what the program printed for it, errors too."""
+        self.process.stdin.write(f"{sql}\nSELECT 'end of answer';\n".encode())
         self.process.stdin.flush()
         out = b""
-        while not out.endswith(self.answer):
+        while not out.endswith(b"end of answer\n"):
             byte = self.process.stdout.read(1)
             if not byte:
-                check(False, "a program stopped too early", line, out.decode())
+                check(False, "a program stopped too early", sql, out.decode())
             out += byte
-        return out[: -len(self.answer)].decode()
+        return out.decode().removesuffix("end of answer\n")
 
     def leave(self):
         self.process.stdin.close()
@@ -68,11 +66,11 @@ class Session:
 
 
 def sqlite_session(db):
-    return Session(db, [arg for arg in programs.SQLITE if arg != "-bail"], ".print end-of-answer", b"end-of-answer\n")
+    return Session(db, [arg for arg in programs.SQLITE if arg != "-bail"])
 
 
 def bqlite_session(db):
-    return Session(db, [programs.bqlite, "shell"], "end-of-answer", b"error: there is no command end-of-answer. To see all commands, run: help\n")
+    return Session(db, [programs.bqlite, "shell"])
 
 
 # --- Power losses inside a bqlite commit ---
@@ -84,14 +82,14 @@ NEW = ["1|'Ann'|30", "2|'Bob'|31", "rooms"]
 
 def crash_image(image):
     for_sqlite, for_bqlite = (copy(image / "school.db", image / program) for program in ("sqlite3", "bqlite"))
-    health, *rows = sqlite(for_sqlite, """pragma integrity_check;
-        select rowid || '|' || quote(name) || '|' || quote(age) from people; select rowid || '|' || quote(name) || '|' || quote(owner) from pets;
-        select name from sqlite_schema where name = 'rooms';""")
-    check(health == "ok" and rows in (OLD, NEW), f"sqlite3 finds a mixture in {image}", health, rows)
-    out, errors = shell(for_bqlite, ["select people", "select pets", "select rooms"])
-    if not errors:
-        out += b"rooms\n"
-    check(out.decode().splitlines() == rows, f"bqlite and sqlite3 disagree about {image}", f"bqlite:  {out}", errors, f"sqlite3: {rows}")
+    sql = """SELECT rowid, quote(name), quote(age) FROM people;
+        SELECT rowid, quote(name), quote(owner) FROM pets;
+        SELECT name FROM sqlite_schema WHERE name = 'rooms';"""
+    # The first command that a program gets makes it repair the file.
+    rows = sqlite(for_sqlite, sql)
+    check(rows in (OLD, NEW), f"sqlite3 finds a mixture in {image}", rows)
+    ours = run_bqlite(for_bqlite, sql)
+    check(ours == rows, f"bqlite and sqlite3 disagree about {image}", f"bqlite:  {ours}", f"sqlite3: {rows}")
     check(files(for_bqlite) == files(for_sqlite), f"bqlite and sqlite3 left other bytes in {image}")
     check(sqlite(for_bqlite, "pragma integrity_check;") == ["ok"], f"integrity_check fails after bqlite repaired {image}")
     seen["old" if rows == OLD else "new"] += 1
@@ -104,7 +102,7 @@ def sqlite_journal(folder, page_size, synchronous):
     """Copies the files of sqlite3 in the middle of a transaction. A small cache makes it write early."""
     db = folder / "left.db"
     folder.mkdir()
-    sqlite(db, f"""pragma page_size={page_size}; create table "people"("name", "age"); insert into people values('Ann', 30);
+    sqlite(db, f"""pragma page_size={page_size}; create table people(name, age); insert into people values('Ann', 30);
         create table big(x); insert into big select randomblob({page_size} / 8) from generate_series(1, 3000);""")
     before = db.read_bytes()
     session = sqlite_session(db)
@@ -120,11 +118,11 @@ def sqlite_journal(folder, page_size, synchronous):
     # Open the file through a link. The journal lies next to the real file.
     link = folder / "link.db"
     link.symlink_to(for_bqlite)
-    check(change(link, ["select people"]) == ["1|'Ann'|30"], f"bqlite does not undo the change of sqlite3 in {for_bqlite}")
+    check(run_bqlite(link, "SELECT * FROM people;") == ["Ann|30"], f"bqlite does not undo the change of sqlite3 in {for_bqlite}")
     check(files(for_bqlite) == (before, None), f"bqlite did not bring back the old file {for_bqlite}")
     sqlite(for_sqlite, "select * from people;")
     check(files(for_sqlite) == (before, None), f"sqlite3 did not bring back the old file {for_sqlite}")
-    change(for_bqlite, ["insert people 'Eve' 32"])
+    run_bqlite(for_bqlite, "INSERT INTO people VALUES('Eve', 32);")
     check(sqlite(for_bqlite, "pragma integrity_check; select count(*) from people;") == ["ok", "2"], "a change after the repair is wrong")
     session.run("rollback;")
     session.leave()
@@ -133,10 +131,11 @@ def sqlite_journal(folder, page_size, synchronous):
 def finished_journal(folder, mode):
     """In these modes, sqlite3 keeps the file of a finished journal. It must not undo anything."""
     db = folder / f"{mode}.db"
-    sqlite(db, f"""pragma journal_mode={mode}; create table "people"("name", "age"); insert into people values('Ann', 30);""")
+    sqlite(db, f"""pragma journal_mode={mode}; create table people(name, age); insert into people values('Ann', 30);""")
     check(journal_of(db).exists(), f"sqlite3 kept no journal in the mode {mode}")
-    change(db, ["select people", "insert people 'Bob' 31"])
-    check(sqlite(db, "pragma integrity_check; select * from people;") == ["ok", "Ann|30", "Bob|31"], f"rows are missing in the mode {mode}")
+    run_bqlite(db, "SELECT * FROM people; INSERT INTO people VALUES('Bob', 31);")
+    check(both(db, "SELECT * FROM people;") == ["Ann|30", "Bob|31"], f"rows are missing in the mode {mode}")
+    check(sqlite(db, "pragma integrity_check;") == ["ok"], f"integrity_check fails in the mode {mode}")
 
 
 # --- Journals made by hand, most of them damaged ---
@@ -196,7 +195,7 @@ def handmade_journals(folder, seed):
 
 def super_journal(folder):
     db = folder / "super.db"
-    sqlite(db, 'create table "t"("a");')
+    sqlite(db, "create table t(a);")
     name = b"/somewhere/super.db-mj0"
     records = made_journal(random.Random(1), db.read_bytes(), 4096)
     journal = records[:8] + bytes(4) + records[12:28] + bytes(484)
@@ -214,53 +213,40 @@ def super_journal(folder):
 def share_a_file(folder):
     db = folder / "shared.db"
     subprocess.run([programs.bqlite, "create", str(folder), db.name], check=True, capture_output=True)
-    change(db, ["table people name age", "insert people 'Ann' 30"])
+    run_bqlite(db, "CREATE TABLE people(name, age); INSERT INTO people VALUES('Ann', 30);")
+    eve = "INSERT INTO people VALUES('Eve', 32);"
 
     # Without syncs, sqlite3 writes a valid journal header at once. Only the lock says that it is not hot.
     other = sqlite_session(db)
     other.run("pragma synchronous=off; begin; insert into people values('Bob', 31);")
     before = files(db)
     check(before[1] and before[1].startswith(MAGIC), "sqlite3 has no valid journal, so this test shows nothing")
-    refused(db, "insert people 'Eve' 32", BUSY)
-    check(change(db, ["select people"]) == ["1|'Ann'|30"], "bqlite must read the old rows while sqlite3 writes")
+    refused(db, eve, BUSY)
+    refused(db, "BEGIN IMMEDIATE;", BUSY)
+    check(run_bqlite(db, "SELECT * FROM people;") == ["Ann|30"], "bqlite must read the old rows while sqlite3 writes")
     check(files(db) == before, "bqlite touched the journal of a running transaction")
     check(other.run("commit;") == "", "sqlite3 cannot commit after bqlite read the file")
-    change(db, ["insert people 'Eve' 32"])
+    run_bqlite(db, eve)
 
     other.run("begin exclusive;")
-    done = subprocess.run([programs.bqlite, "info", str(db)], capture_output=True)
-    check(done.returncode == 1 and BUSY.encode() in done.stderr, "bqlite must not read while sqlite3 has the file for itself")
+    refused(db, "SELECT * FROM people;", BUSY)
     other.run("rollback;")
 
     # A reader stops only the commit. The transaction of bqlite stays open and can commit later.
     ours = bqlite_session(db)
     other.run("begin; select * from people;")
-    ours.run("begin")
-    check(ours.run("insert people 'Dan' 33") == "inserted row 4\n", "bqlite must insert while sqlite3 reads")
-    check(BUSY in ours.run("commit"), "bqlite must not commit while sqlite3 reads")
+    check(ours.run("BEGIN; INSERT INTO people VALUES('Dan', 33);") == "", "bqlite must insert while sqlite3 reads")
+    check(BUSY in ours.run("COMMIT;"), "bqlite must not commit while sqlite3 reads")
     other.run("commit;")
     check("database is locked" in other.run("insert into people values('Zoe', 1);"), "sqlite3 must find the database locked")
-    check(other.run("select count(*) from people;") == "3\n", "sqlite3 must read the old rows until bqlite commits")
-    check(ours.run("commit") == "committed\n", "bqlite cannot commit after the reader is gone")
+    check(other.run("select name from people;") == "Ann\nBob\nEve\n", "sqlite3 must read the old rows until bqlite commits")
+    check(ours.run("COMMIT;") == "", "bqlite cannot commit after the reader is gone")
     check(other.run("insert into people values('Zoe', 1);") == "", "sqlite3 cannot write after bqlite committed")
-    ours.run("begin")
-    ours.run("delete people 1")
+    ours.run("BEGIN; DELETE FROM people;")
     out, status = ours.leave()
-    check(status == 0 and "rolled back" in out, "leaving the shell must say that the transaction was rolled back", out)
+    check(status == 1 and "rolled back" in out, "leaving the shell must say that the transaction was rolled back", out)
     other.leave()
-    names = sqlite(db, "pragma integrity_check; select name from people;")
-    check(names == ["ok", "Ann", "Bob", "Eve", "Dan", "Zoe"], "rows are missing after both programs wrote", names)
-
-
-def transactions(folder):
-    db = folder / "transactions.db"
-    subprocess.run([programs.bqlite, "create", str(folder), db.name], check=True, capture_output=True)
-    change(db, ["table people name age", "table pets name"])
-    change(db, ["begin", "insert people 'Ann' 30", "delete people 1", "insert pets 'Rex'", "rollback"])
-    check(sqlite(db, "select count(*) from people; select count(*) from pets;") == ["0", "0"], "rollback kept a row")
-    out, errors = shell(db, ["begin", "insert people 'Ann' 30", "insert pets 1 2", "table PETS a", "begin", "insert pets 'Rex'", "commit", "commit"])
-    check(errors.count("error: ") == 4 and "is open already" in errors and "no transaction is open" in errors, "expected four refusals", errors)
-    check(sqlite(db, "select name from people union all select name from pets;") == ["Ann", "Rex"], "a refused command undid other changes", out)
+    check(both(db, "SELECT name FROM people;") == ["Ann", "Bob", "Eve", "Dan", "Zoe"], "rows are missing after both programs wrote")
 
 
 def lock_page(folder):
@@ -271,7 +257,7 @@ def lock_page(folder):
         file.seek(28)
         file.write(struct.pack(">I", 2**30 // 65536))
         file.truncate(2**30)
-    change(db, ["table people name", "insert people 'Ann'"])
+    run_bqlite(db, "CREATE TABLE people(name); INSERT INTO people VALUES('Ann');")
     found = sqlite(db, "select rootpage from sqlite_schema where name = 'people'; select name from people;")
     check(found == [str(2**30 // 65536 + 2), "Ann"], "the page with the lock bytes must stay unused", found)
     db.unlink()
@@ -291,7 +277,7 @@ def main():
             for synchronous in ("full", "off")
         ]
         jobs += [(finished_journal, folder, mode) for mode in ("persist", "truncate")]
-        jobs += [(job, folder) for job in (super_journal, share_a_file, transactions, lock_page)]
+        jobs += [(job, folder) for job in (super_journal, share_a_file, lock_page)]
         programs.run_together(jobs)
     check(seen["old"] and seen["new"] and seen["repaired"] and seen["unchanged"], "a kind of result never happened", seen)
     check(seen["segments"] > 2, "sqlite3 left no journal with several segments", seen)

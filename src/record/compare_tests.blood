@@ -1,0 +1,60 @@
+namespace bqlite
+
+/// Groups of equal values, from the smallest to the largest.
+priv fn sorted_values() -> Vec<Vec<Value>> {
+    [
+        [.Null], [.Real(-std.f64.INFINITY)], [.Integer(std.i64.MIN), .Real(-9223372036854775808.0)], [.Integer(-1), .Real(-1.0)], [.Integer(0), .Real(0.0), .Real(-0.0)],
+        [.Real(0.5)], [.Integer(1), .Real(1.0)],
+        // As a real, the second one would be equal to the first.
+        [.Integer(9007199254740992), .Real(9007199254740992.0)], [.Integer(9007199254740993)],
+        [.Integer(std.i64.MAX)], [.Real(9223372036854775808.0)], [.Real(std.f64.INFINITY)],
+        [.Text("")], [.Text("1")], [.Text("A")], [.Text("a")], [.Text("a ")], [.Text("é")], [.Blob([])], [.Blob([0])], [.Blob([97])],
+    ]
+}
+
+test "values have one order, and equal values have the same key" {
+    let groups = sorted_values()
+    for i in 0..groups.len() {
+        for j in 0..groups.len() {
+            for a in groups[i].view_of() {
+                for b in groups[j].view_of() {
+                    assert compare_values(a, b, .Binary) == i.cmp(j)
+                    let one = std.bytes.Bytes.new()
+                    let other = std.bytes.Bytes.new()
+                    push_key(mut one, a, .Binary)
+                    push_key(mut other, b, .Binary)
+                    assert (one.into_vec() == other.into_vec()) == (i == j)
+                }
+            }
+        }
+    }
+}
+
+test "a collation decides which texts are equal" {
+    let cases = [("a", "A", false, true, false), ("a", "a  ", false, false, true), ("é", "É", false, false, false), ("a ", "A", false, false, false), ("a", "a", true, true, true)]
+    for (a, b, binary, no_case, rtrim) in cases {
+        let (x, y) = (Value.Text(a.clone()), Value.Text(b.clone()))
+        for (collation, equal) in [(Collation.Binary, binary), (.NoCase, no_case), (.Rtrim, rtrim)] {
+            assert (compare_values(x, y, collation) == .Equal) == equal
+            let one = std.bytes.Bytes.new()
+            let other = std.bytes.Bytes.new()
+            push_key(mut one, x, collation)
+            push_key(mut other, y, collation)
+            assert (one.into_vec() == other.into_vec()) == equal
+        }
+    }
+}
+
+test "a column converts a value only if nothing gets lost" {
+    let cases: Vec<(str, Value, Value)> = [
+        ("INTEGER", .Text("12"), .Integer(12)), ("INTEGER", .Text("12a"), .Text("12a")), ("INTEGER", .Real(2.0), .Integer(2)), ("INTEGER", .Real(2.5), .Real(2.5)),
+        ("DECIMAL(5,2)", .Text("1e3"), .Integer(1000)), ("DECIMAL(5,2)", .Real(9e30), .Real(9e30)), ("DOUBLE PRECISION", .Integer(3), .Real(3.0)), ("FLOAT", .Text("x"), .Text("x")),
+        ("VARCHAR(8)", .Integer(5), .Text("5")), ("TEXT", .Real(0.5), .Text("0.5")), ("TEXT", .Blob([49]), .Blob([49])), ("BLOB", .Text("5"), .Text("5")), ("", .Real(2.0), .Real(2.0)),
+        // INT is looked for first, so this is not a kind of text.
+        ("CHARINT", .Text("5"), .Integer(5)), ("STRING", .Text("5"), .Integer(5)),
+    ]
+    for (type_name, value, stored) in cases {
+        let affinity: Affinity = if type_name.is_empty() { .Blob } else { affinity_of(type_name) }
+        assert affinity.convert(value.clone()) == stored
+    }
+}

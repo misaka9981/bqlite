@@ -1,59 +1,71 @@
 namespace bqlite
 
+/// A table in the file: its rows, and what they mean.
+pub struct Table {
+    pub schema: Schema,
+    tree: Tree,
+    /// The rowid of the table in the list of tables.
+    listed_at: i64,
+}
+
 pub struct Row {
     pub rowid: i64,
     pub values: Vec<Value>,
 }
 
 /// Reads the rows of a table one at a time, in rowid order.
-pub struct Rows {
-    cursor: Cursor,
-    /// How many values each row has, if bqlite knows the columns.
-    columns: u64,
-}
+pub struct Rows { cursor: Cursor }
 
 /// One row of the list on page 1. Tables, indexes, triggers, and views are all listed there.
-struct Listed {
+pub struct Listed {
+    rowid: i64,
     /// "table", "index", "trigger", or "view".
-    kind: str,
-    name: str,
+    pub kind: str,
+    pub name: str,
     /// The table that an index or a trigger belongs to.
     table: str,
     /// The page with the rows. 0 if the thing has none.
     page: i64,
-    sql: str,
+    pub sql: str,
 }
 
 /// The list of all tables is a table itself. Its root is page 1.
 const LIST: Tree = Tree { root: 1 }
+const LIST_SQL: str = "CREATE TABLE sqlite_master(type TEXT, name TEXT, tbl_name TEXT, rootpage INT, sql TEXT)"
 
-// These operations run inside a transaction of the pager. A refused operation takes back what it did,
-// and earlier changes of the transaction stay.
+// The operations that change something need `Pager.start_writing` before. If one of them fails, the caller must call `Pager.undo`.
 
 /// Adds an empty table.
-pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    check_names(name, columns)?
-    let list = read_list(mut pager)?
-    for other in list {
+pub fn create_table(mut pager: Pager, create: CreateTable) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    check_names(create)?
+    let schema = schema_of(create)?
+    if schema.read_only is .Some(reason) { fail Refused { reason: reason.clone() } }
+    for other in read_list(mut pager)? {
         // A trigger may share its name with a table. An index or a view may not.
-        if other.kind != "trigger" && std.text.eq_ignore_ascii_case(other.name, name) {
+        if other.kind != "trigger" && std.text.eq_ignore_ascii_case(other.name, schema.name) {
+            if create.if_not_exists && other.kind != "index" { return }
             fail Refused { reason: "the ${other.kind} ${other.name} exists already. Choose another name." }
         }
     }
-
-    pager.start_writing()?
-    errdefer pager.undo()
     let root = pager.allocate_page()?
     let empty = Page.empty(0, pager.header.page_size.to_u64(), pager.header.reserved.to_u64())
     pager.write_page(root, move empty.bytes)
-    let all_columns = std.text.join([quoted(column, "\"") for column in columns], ", ")
-    let sql = "CREATE TABLE ${quoted(name, "\"")}($all_columns)"
-    let record = encode_record([.Text("table"), .Text(name.clone()), .Text(name.clone()), .Integer(root.to_i64()), .Text(sql)])
+    let record = encode_record([.Text("table"), .Text(schema.name.clone()), .Text(schema.name.clone()), .Integer(root.to_i64()), .Text(create.sql.clone())])
     let rowid = next_rowid(mut pager, LIST)?
-    LIST.insert(mut pager, rowid, record)?
+    let _ = LIST.insert(mut pager, rowid, record)?
+    count_schema_change(mut pager)?
+}
 
+/// Removes a table and gives back all its pages.
+pub fn Table.drop(table: Table, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    table.tree.free(mut pager)?
+    let _ = LIST.delete(mut pager, table.listed_at)?
+    count_schema_change(mut pager)?
+}
+
+/// Tells other programs that the list of tables changed.
+fn count_schema_change(mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError } requires pager.lock == .Reserved {
     let first = pager.read_page(1)?
-    // The schema cookie tells other programs that the list of tables changed.
     first.put_u32_be(40, std.bytes.load_u32_be(first, 40).wrapping_add(1))
     // A file from sqlite3 that never had a table has 0 for the schema format and the text encoding.
     if std.bytes.load_u32_be(first, 44) == 0 { first.put_u32_be(44, 4) }
@@ -61,75 +73,112 @@ pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.
     pager.write_page(1, move first)
 }
 
-/// Adds a row and returns its rowid.
-pub fn insert(mut pager: Pager, table: str, values: Vec<Value>) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Finds a table by its name. `None` if there is none.
+pub fn find_table(mut pager: Pager, name: str) -> Option<Table> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let list = read_list(mut pager)?
-    let listed = find_table(list, table)?
-    let columns = writable_columns(list, listed)?
-    if values.len() != columns.len() {
-        fail Refused { reason: "${listed.name} has ${columns.len()} columns (${std.text.join(columns, ", ")}), but you gave ${values.len()} values. Give one value for each column." }
+    if std.text.eq_ignore_ascii_case(name, "sqlite_master") || std.text.eq_ignore_ascii_case(name, "sqlite_schema") {
+        return .Some(Table { schema: stored_schema(LIST_SQL)?, tree: LIST, listed_at: 0 })
     }
-    let tree = tree_of(pager, listed)?
-    pager.start_writing()?
-    errdefer pager.undo()
-    let rowid = next_rowid(mut pager, tree)?
-    tree.insert(mut pager, rowid, encode_record(values))?
-    rowid
+    for listed in list.view_of() {
+        if !std.text.eq_ignore_ascii_case(listed.name, name) { continue }
+        if listed.kind == "view" { fail Refused { reason: "bqlite does not support views such as ${listed.name}" } }
+        if listed.kind != "table" { continue }
+        if listed.page < 1 || listed.page > pager.header.page_count.to_i64() { fail Refused { reason: "the table ${listed.name} has no page in the file, so bqlite cannot read it" } }
+        let schema = stored_schema(listed.sql)?
+        for other in list.view_of() {
+            if (other.kind == "index" || other.kind == "trigger") && std.text.eq_ignore_ascii_case(other.table, listed.name) && schema.read_only.is_none() {
+                schema.read_only = .Some("bqlite cannot keep the ${other.kind} ${other.name} up to date")
+            }
+        }
+        return .Some(Table { schema, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid })
+    }
+    .None
 }
 
-/// All rows of a table.
-pub fn scan(mut pager: Pager, table: str) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    scan_range(mut pager, table, std.i64.MIN, std.i64.MAX)?
+/// Finds a table that must exist.
+pub fn open_table(mut pager: Pager, name: str) -> Table needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(table) = find_table(mut pager, name)? else { fail Refused { reason: "there is no table $name" } }
+    table
 }
 
-/// The rows of a table with rowids `from` to `to`, both included.
-pub fn scan_range(mut pager: Pager, table: str, from: i64, to: i64) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let list = read_list(mut pager)?
-    let listed = find_table(list, table)?
-    let columns: u64 = if columns_of(listed) is .Some(names) { names.len() } else { 0 }
-    Rows { cursor: tree_of(pager, listed)?.rows(mut pager, from, to)?, columns }
+/// Refuses a table that bqlite must not change.
+pub fn Table.check_writable(table: Table) fails { Refused } {
+    let name = table.schema.name
+    if is_reserved_name(name) { fail Refused { reason: "the table $name belongs to SQLite and may not be changed" } }
+    if table.schema.read_only is .Some(reason) { fail Refused { reason: "$name is only for reading: $reason. Change this table with sqlite3." } }
 }
 
-/// The next row, or `None` after the last one.
-pub fn Rows.next(mut rows: Rows, mut pager: Pager) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn stored_schema(sql: str) -> Schema fails { Refused } {
+    if parse(sql)? is .Some(.CreateTable(create)) { return schema_of(create)? }
+    fail Refused { reason: "the file is damaged: the list of tables has a table without its CREATE TABLE" }
+}
+
+/// The rows with rowids `from` to `to`, both included.
+pub fn Table.rows(table: Table, mut pager: Pager, from: i64, to: i64) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    Rows { cursor: table.tree.rows(mut pager, from, to)? }
+}
+
+/// The next row, or `None` after the last one. Its values are as the schema of the table says.
+pub fn Rows.next(mut rows: Rows, mut pager: Pager, schema: Schema) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(raw) = rows.cursor.next(mut pager)? else { return .None }
     let values = decode_record(raw.record)?
-    // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest is null.
-    for _ in values.len()..std.num.max(values.len(), rows.columns) { values.push(.Null) }
+    values.truncate(schema.columns.len())
+    // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest has the default value.
+    while values.len() < schema.columns.len() {
+        let column = schema.columns[values.len()]
+        let .Some(value) = column.default else { fail Refused { reason: "bqlite cannot compute the default value of ${schema.name}.${column.name}" } }
+        values.push(value.clone())
+    }
+    for i in 0..values.len() {
+        if schema.columns[i].affinity == .Real && values[i] is .Integer(n) { values[i] = .Real(n.to_f64()) }
+    }
+    if schema.rowid_column is .Some(i) { values[i] = .Integer(raw.rowid) }
     .Some(Row { rowid: raw.rowid, values })
 }
 
-/// Removes a row.
-pub fn delete(mut pager: Pager, table: str, rowid: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let list = read_list(mut pager)?
-    let listed = find_table(list, table)?
-    let _ = writable_columns(list, listed)?
-    let tree = tree_of(pager, listed)?
-    pager.start_writing()?
-    errdefer pager.undo()
-    if !tree.delete(mut pager, rowid)? {
-        fail Refused { reason: "${listed.name} has no row $rowid. To see its rows, run: select ${listed.name}" }
+/// Adds a row with one value per column. Without a rowid, it gets the next one.
+pub fn Table.insert(table: Table, mut pager: Pager, rowid: Option<i64>, move values: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let columns = table.schema.columns
+    for i in 0..values.len() {
+        values[i] = columns[i].affinity.convert(std.mem.replace(mut values[i], .Null))
+        // An integer takes less room. `Rows.next` makes it a real again.
+        if columns[i].affinity == .Real && values[i] is .Real(r) && r.abs() < 140737488355328.0 && r.to_bits() != (-0.0f64).to_bits() {
+            if exact_integer(r) is .Some(n) { values[i] = .Integer(n) }
+        }
+    }
+    if table.schema.rowid_column is .Some(i) { values[i] = .Null }
+    let at = if rowid is .Some(n) { n } else { next_rowid(mut pager, table.tree)? }
+    if !table.tree.insert(mut pager, at, encode_record(values))? {
+        let name = if table.schema.rowid_column is .Some(i) { columns[i].name.clone() } else { "rowid" }
+        fail Refused { reason: "UNIQUE constraint failed: ${table.schema.name}.$name. There is a row $at already." }
     }
 }
 
+/// Removes a row. Returns false if the table does not have it.
+pub fn Table.delete(table: Table, mut pager: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    table.tree.delete(mut pager, rowid)?
+}
+
 /// Refuses names that would make `sqlite3` reject the stored SQL.
-fn check_names(table: str, columns: Vec<str>) fails { Refused } {
-    if table.len() >= 7 && std.text.eq_ignore_ascii_case(table[..table.floor_char_boundary(7)], "sqlite_") {
-        fail Refused { reason: "names that start with sqlite_ belong to SQLite. Choose another name." }
-    }
-    if columns.is_empty() || columns.len() > 2000 { fail Refused { reason: "a table needs 1 to 2000 columns, but you gave ${columns.len()}." } }
-    if table.is_empty() || table.contains("\0") { fail Refused { reason: "a table name cannot be empty or hold a zero byte." } }
+fn check_names(create: CreateTable) fails { Refused } {
+    let table = create.name.text
+    if is_reserved_name(table) { fail Refused { reason: "names that start with sqlite_ belong to SQLite. Choose another name." } }
+    if create.columns.len() > 2000 { fail Refused { reason: "a table can have at most 2000 columns, but this one has ${create.columns.len()}" } }
+    if table.is_empty() { fail Refused { reason: "a table name cannot be empty" } }
+    if create.sql.contains("\0") { fail Refused { reason: "CREATE TABLE cannot have a zero byte, because sqlite3 would stop reading there" } }
     let seen: Set<str> = Set.new<str>()
-    for column in columns {
-        if column.is_empty() || column.contains("\0") { fail Refused { reason: "a column name cannot be empty or hold a zero byte." } }
-        if !seen.insert(std.text.ascii_lower_str(column)) {
-            fail Refused { reason: "the column $column appears twice. Upper and lower case count as the same name." }
+    for column in create.columns {
+        if column.name.text.is_empty() { fail Refused { reason: "a column name cannot be empty" } }
+        if !seen.insert(std.text.ascii_lower_str(column.name.text)) {
+            fail Refused { reason: "the column ${column.name.text} appears twice. Upper and lower case count as the same name." }
         }
     }
 }
 
+fn is_reserved_name(name: str) -> bool { name.len() >= 7 && std.text.eq_ignore_ascii_case(name[..name.floor_char_boundary(7)], "sqlite_") }
+
 /// Reads the list of tables and checks that bqlite understands the file.
-fn read_list(mut pager: Pager) -> Vec<Listed> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn read_list(mut pager: Pager) -> Vec<Listed> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if std.bytes.load_u32_be(pager.read_page(1)?, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
     let list: Vec<Listed> = []
     let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX)?
@@ -137,65 +186,22 @@ fn read_list(mut pager: Pager) -> Vec<Listed> needs { std.sys.Fs } fails { std.s
         let row = decode_record(raw.record)?
         if row.len() != 5 { fail Refused { reason: "the file is damaged: the list of tables has a row without 5 values" } }
         list.push(Listed {
-            kind: text_of(row[0]),
-            name: text_of(row[1]),
-            table: text_of(row[2]),
+            rowid: raw.rowid,
+            kind: text_or_empty(row[0]),
+            name: text_or_empty(row[1]),
+            table: text_or_empty(row[2]),
             page: if row[3] is .Integer(n) { n } else { 0 },
-            sql: text_of(row[4]),
+            sql: text_or_empty(row[4]),
         })
     }
     list
 }
 
 /// The text of a value, or empty text. An index that sqlite3 made for itself has null as its SQL.
-fn text_of(v: Value) -> str { if v is .Text(text) { text.clone() } else { "" } }
-
-fn find_table(list: Vec<Listed>, name: str) -> Listed fails { Refused } {
-    for listed in list {
-        if listed.kind == "table" && std.text.eq_ignore_ascii_case(listed.name, name) { return listed.clone() }
-    }
-    fail Refused { reason: "there is no table $name. To create it, run: table $name COLUMN COLUMN" }
-}
-
-/// The column names, if the stored SQL has exactly the form that `create_table` writes.
-fn columns_of(listed: Listed) -> Option<Vec<str>> {
-    let sql = listed.sql
-    let begin = "CREATE TABLE ${quoted(listed.name, "\"")}("
-    if !sql.starts_with(begin) { return .None }
-    let columns: Vec<str> = []
-    let at = begin.len()
-    while sql[at..].starts_with("\"") {
-        let .Some(column) = read_quoted(sql, at, "\"") else { return .None }
-        columns.push(column.text.clone())
-        at = column.next
-        if sql[at..] == ")" { return .Some(columns) }
-        if !sql[at..].starts_with(", ") { return .None }
-        at += 2
-    }
-    .None
-}
-
-/// The column names of a table that bqlite may change.
-/// Any other table can have rules that bqlite does not know, and would break.
-fn writable_columns(list: Vec<Listed>, listed: Listed) -> Vec<str> fails { Refused } {
-    for other in list {
-        if (other.kind == "index" || other.kind == "trigger") && std.text.eq_ignore_ascii_case(other.table, listed.name) {
-            fail Refused { reason: "${listed.name} has the ${other.kind} ${other.name}, which bqlite cannot keep up to date. Change this table with sqlite3." }
-        }
-    }
-    let .Some(columns) = columns_of(listed) else {
-        fail Refused { reason: "${listed.name} was made with SQL that bqlite does not know, so bqlite only reads it. Change this table with sqlite3." }
-    }
-    columns
-}
+fn text_or_empty(v: Value) -> str { if v is .Text(text) { text.clone() } else { "" } }
 
 fn next_rowid(mut pager: Pager, tree: Tree) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(largest) = tree.largest_rowid(mut pager)? else { return 1 }
-    if largest == std.i64.MAX { fail Refused { reason: "the largest possible rowid is used. Delete row $largest first." } }
+    if largest == std.i64.MAX { fail Refused { reason: "the largest possible rowid is used. Delete row $largest first, or give a rowid." } }
     largest + 1
-}
-
-fn tree_of(pager: Pager, listed: Listed) -> Tree fails { Refused } {
-    if listed.page < 1 || listed.page > pager.header.page_count.to_i64() { fail Refused { reason: "this table has no page in the file, so bqlite cannot read it" } }
-    Tree { root: listed.page.to_u32() }
 }

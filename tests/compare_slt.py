@@ -1,0 +1,129 @@
+"""Runs the public test files of sqllogictest in bqlite. Their right answers come from SQLite.
+
+Each query is right, wrong, or refused. Refused means that bqlite says which part of SQL it does not support yet.
+One wrong answer ends the script with 1. So does another number of right answers than RIGHT.
+
+Run from the repository root: python3 -I tests/compare_slt.py
+"""
+
+import collections
+import concurrent.futures
+import hashlib
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import programs
+from programs import check
+
+# When bqlite learns more SQL, this number grows. It must never get smaller.
+RIGHT = 119_309
+
+ERROR = re.compile(r"error near line \d+: ")
+UNSUPPORTED = re.compile(r"bqlite (?:does not support|cannot keep) (.*?)(?: yet|, because|\.|$)")
+CHANGED_TABLE = re.compile(r"\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(\w+)", re.IGNORECASE)
+CREATED_TABLE = re.compile(r"\s*CREATE\s+(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)", re.IGNORECASE)
+WORDS = re.compile(r"\w+")
+
+
+def answers(bqlite, path, records):
+    """Runs the SQL of all records in one shell. Returns the lines that each one printed."""
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([bqlite, "create", folder, "slt.db"], check=True, capture_output=True)
+        # One transaction that never ends saves a sync for each statement.
+        text = [".nullvalue NULL", "BEGIN;"]
+        for number, lines in enumerate(records):
+            text += [sql_of(lines).rstrip().rstrip(";") + ";", f"SELECT '=== {number}';"]
+        done = subprocess.run([bqlite, "shell", f"{folder}/slt.db"], input="\n".join(text).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    check(done.returncode in (0, 1), f"bqlite stopped in {path}", done.stdout[-1000:])
+    parts = re.split(r"(?:\A|(?<=\n))=== \d+\n", done.stdout.decode())
+    check(len(parts) == len(records) + 1, f"bqlite did not answer everything in {path}")
+    return [part.split("\n")[:-1] for part in parts[:-1]]
+
+
+def sql_of(lines):
+    return "\n".join(lines[1:]).split("\n----")[0]
+
+
+def as_type(letter, value):
+    """A value as sqllogictest prints it: I is an integer, R has three digits after the point, and T is text."""
+    if value == "NULL":
+        return value
+    if letter == "T":
+        return re.sub(r"[^ -~]", "@", value) or "(empty)"
+    number = re.match(r"\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", value)
+    number = number[0] if number else "0"
+    return f"{float(number):.3f}" if letter == "R" else str(int(number) if re.fullmatch(r"\s*[-+]?\d+", number) else int(float(number)))
+
+
+def is_right(lines, printed):
+    """Whether the printed rows are what the record wants."""
+    _, letters, *rest = lines[0].split()
+    order = rest[0] if rest else "nosort"
+    rows = [[as_type(*pair) for pair in zip(letters, line.split("|"), strict=True)] for line in printed]
+    if order == "rowsort":
+        rows.sort()
+    values = [value for row in rows for value in row]
+    if order == "valuesort":
+        values.sort()
+    wanted = lines[lines.index("----") + 1 :] if "----" in lines else []
+    if len(wanted) == 1 and " values hashing to " in wanted[0]:
+        digest = hashlib.md5("".join(f"{value}\n" for value in values).encode()).hexdigest()
+        return wanted[0] == f"{len(values)} values hashing to {digest}"
+    return values == wanted
+
+
+def compare_file(bqlite, path):
+    records = [lines for lines in programs.public_records(path) if lines[0].startswith(("statement ", "query "))]
+    counts, reasons = collections.Counter(files=1), collections.Counter()
+    # The tables that bqlite could not create or change, and why. Queries on them have no right answer.
+    broken = {}
+    for lines, printed in zip(records, answers(bqlite, path, records)):
+        sql = sql_of(lines)
+        error = ERROR.match(printed[-1]) if printed else None
+        unsupported = UNSUPPORTED.search(printed[-1]) if error else None
+        reason = unsupported[1] if unsupported else next((broken[word] for word in WORDS.findall(sql.lower()) if word in broken), None)
+        where = f"{path}:\n{sql[:2000]}"
+        if lines[0].startswith("query "):
+            counts["queries"] += 1
+            if reason:
+                counts["refused"] += 1
+                reasons[reason] += 1
+            else:
+                check(not error and is_right(lines, printed), "WRONG", where, "\n".join(lines)[-1000:], printed[:20])
+                counts["right"] += 1
+                counts["right, with rows"] += bool(printed)
+            continue
+        counts["statements"] += 1
+        if reason:
+            counts["statements refused"] += 1
+            table = CREATED_TABLE.match(sql) or CHANGED_TABLE.match(sql)
+            if table:
+                broken.setdefault(table[1].lower(), reason)
+        else:
+            check(bool(error) == lines[0].startswith("statement error"), "a statement must work, or must fail", where, printed)
+    return counts, reasons
+
+
+def main():
+    started = time.monotonic()
+    files = programs.public_files()
+    counts, reasons = collections.Counter(), collections.Counter()
+    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor() as pool:
+        programs.build(pathlib.Path(folder))
+        for job in concurrent.futures.as_completed([pool.submit(compare_file, programs.bqlite, path) for path in files]):
+            more, why = job.result()
+            counts.update(more)
+            reasons.update(why)
+    print(f"compare_slt: of {counts['queries']:,} public queries, {counts['right']:,} right ({counts['right, with rows']:,} of them have rows), 0 wrong, {counts['refused']:,} refused ({time.monotonic() - started:.0f} s)")
+    for reason, count in reasons.most_common():
+        print(f"  refused {count:,}: {reason}")
+    check(counts["right"] == RIGHT, f"the number of right answers changed from {RIGHT:,} to {counts['right']:,}. If it grew, write the new number into RIGHT.")
+
+
+if __name__ == "__main__":
+    main()

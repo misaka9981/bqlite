@@ -109,7 +109,7 @@ fn Token.value(token: Token, sql: str) -> Value fails { Refused } {
     }
     // An integer that does not fit in 64 bits becomes a real number, as in SQLite.
     try { .Integer(std.num.parse_i64(digits)?) } catch {
-        std.Overflow { .. } | std.Malformed { .. } => .Real(try { std.num.parse_f64(digits)? } catch {
+        std.Overflow { .. } | std.Malformed { .. } => .Real(try { parse_real(digits)? } catch {
             std.Malformed { .. } => fail token.wrong(sql),
         }),
     }

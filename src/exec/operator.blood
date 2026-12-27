@@ -1,0 +1,182 @@
+namespace bqlite
+
+/// One step of a query. It gives its next row when the step above asks, and asks the steps below for theirs.
+/// So a query reads only as much of a table as its answer needs.
+pub struct Operator {
+    /// What EXPLAIN shows.
+    pub label: str,
+    kind: Kind,
+    inputs: Vec<Operator>,
+    state: State,
+}
+
+enum Kind {
+    /// Rows from the SQL text. A SELECT without a table has one empty row.
+    Values(Vec<Vec<Formula>>),
+    /// The rows of a table with the rowid after the last column.
+    Scan { table: Table, range: Range },
+    /// Only the rows for which this is true.
+    Filter(Formula),
+    /// Computes the values of a new row from each row.
+    Project(Vec<Formula>),
+    /// Skips a row if the first `width` values were there before.
+    Distinct(Vec<Collation>),
+    /// Reads all rows, orders them, and keeps the first `width` values. The rest was only for the order.
+    Sort { keys: Vec<SortKey>, width: u64 },
+    Limit { count: Option<u64>, offset: u64 },
+}
+
+/// Rowids from `from` to `to`, both included. Empty if `from` is larger.
+@derive(Copy)
+pub struct Range { pub from: i64, pub to: i64 }
+
+@derive(Copy)
+pub struct SortKey {
+    /// The value at this position of the row.
+    pub position: u64,
+    pub collation: Collation,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// What changes while a query runs. Each kind uses only a part of it.
+struct State {
+    /// How many rows the operator took or gave so far. For Sort, 1 after it read its input.
+    count: u64,
+    /// Where the scan is.
+    rows: Option<Rows>,
+    /// The keys of all rows that Distinct let through.
+    seen: Set<Vec<u8>>,
+    /// The rows of Sort that are still to come, the next one last.
+    sorted: Vec<Vec<Value>>,
+}
+
+fn operator(move label: str, move kind: Kind, move inputs: Vec<Operator>) -> Operator {
+    Operator { label, kind, inputs, state: State { count: 0, rows: .None, seen: Set.new(), sorted: [] } }
+}
+
+pub fn Operator.values(move rows: Vec<Vec<Formula>>) -> Operator {
+    operator("${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }} without a table", .Values(rows), [])
+}
+
+pub fn Operator.scan(move table: Table, range: Range) -> Operator {
+    let bounds = if range.from > range.to {
+        "no rows"
+    } else if range.from == range.to {
+        "only rowid ${range.from}"
+    } else if range.from == std.i64.MIN && range.to == std.i64.MAX {
+        "all rows"
+    } else if range.from == std.i64.MIN {
+        "rowids up to ${range.to}"
+    } else if range.to == std.i64.MAX {
+        "rowids from ${range.from}"
+    } else {
+        "rowids from ${range.from} to ${range.to}"
+    }
+    operator("scan ${table.schema.name}: $bounds", .Scan { table, range }, [])
+}
+
+pub fn Operator.filter(move input: Operator, move condition: Formula, text: str) -> Operator { operator("filter $text", .Filter(condition), [input]) }
+
+pub fn Operator.project(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator { operator("project $text", .Project(formulas), [input]) }
+
+pub fn Operator.distinct(move input: Operator, move collations: Vec<Collation>) -> Operator { operator("distinct", .Distinct(collations), [input]) }
+
+pub fn Operator.sort(move input: Operator, move keys: Vec<SortKey>, width: u64, text: str) -> Operator { operator("sort by $text", .Sort { keys, width }, [input]) }
+
+pub fn Operator.limit(move input: Operator, count: Option<u64>, offset: u64) -> Operator {
+    let first = if count is .Some(n) { "limit $n" } else { "no limit" }
+    operator(if offset > 0 { "$first, offset $offset" } else { first }, .Limit { count, offset }, [input])
+}
+
+/// The number of values in a row of the result of a query.
+pub fn Operator.width(op: Operator) -> u64 {
+    match op.kind {
+        .Values(rows) => rows[0].len(),
+        .Project(formulas) => formulas.len(),
+        .Sort { width, .. } => width,
+        .Scan { table, .. } => table.schema.columns.len() + 1,
+        .Filter(_) | .Distinct(_) | .Limit { .. } => op.inputs[0].width(),
+    }
+}
+
+/// The next row, or `None` after the last one.
+pub fn Operator.next(mut op: Operator, mut pager: Pager) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match op.kind {
+        .Values(rows) => {
+            if op.state.count == rows.len() { return .None }
+            op.state.count += 1
+            .Some([f.value([])? for f in rows[op.state.count - 1]])
+        }
+        .Scan { table, range } => {
+            if range.from > range.to { return .None }
+            let rows = match std.mem.take(mut op.state.rows) { .Some(rows) => rows, .None => table.rows(mut pager, range.from, range.to)? }
+            let next = rows.next(mut pager, table.schema)?
+            op.state.rows = .Some(rows)
+            let .Some(row) = next else { return .None }
+            row.values.push(.Integer(row.rowid))
+            .Some(row.values)
+        }
+        .Filter(condition) => loop {
+            let .Some(row) = op.inputs[0].next(mut pager)? else { return .None }
+            if truth_of(condition.value(row)?) is .Some(true) { return .Some(row) }
+        },
+        .Project(formulas) => {
+            let .Some(row) = op.inputs[0].next(mut pager)? else { return .None }
+            .Some([f.value(row)? for f in formulas])
+        }
+        .Distinct(collations) => loop {
+            let .Some(row) = op.inputs[0].next(mut pager)? else { return .None }
+            let key = std.bytes.Bytes.new()
+            for i in 0..collations.len() { push_key(mut key, row[i], collations[i]) }
+            if op.state.seen.insert(key.into_vec()) { return .Some(row) }
+        },
+        .Sort { keys, width } => {
+            if op.state.count == 0 {
+                op.state.count = 1
+                let rows: Vec<Vec<Value>> = []
+                while op.inputs[0].next(mut pager)? is .Some(row) { rows.push(row) }
+                // Rows with equal keys stay in the order in which they came.
+                rows.sort_by { a, b => compare_rows(a, b, keys) }
+                rows.reverse()
+                op.state.sorted = rows
+            }
+            let row = op.state.sorted.pop() ?? return .None
+            row.truncate(width)
+            .Some(row)
+        }
+        .Limit { count, offset } => {
+            // This stops before it asks for one row too many.
+            if count is .Some(n) && op.state.count >= offset.saturating_add(n) || count == .Some(0) { return .None }
+            while op.state.count < offset {
+                if op.inputs[0].next(mut pager)?.is_none() { return .None }
+                op.state.count += 1
+            }
+            op.state.count += 1
+            op.inputs[0].next(mut pager)?
+        }
+    }
+}
+
+fn compare_rows(a: Vec<Value>, b: Vec<Value>, keys: Vec<SortKey>) -> Ordering {
+    for key in keys {
+        let x = a[key.position]
+        let y = b[key.position]
+        let order: Ordering = if x is .Null || y is .Null {
+            let nulls = compare_values(x, y, .Binary)
+            if key.nulls_first { nulls } else { nulls.reverse() }
+        } else {
+            let order = compare_values(x, y, key.collation)
+            if key.descending { order.reverse() } else { order }
+        }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// The operators as a tree. The rows flow from the bottom to the top. Each line after the first starts with `indent`.
+pub fn Operator.tree(op: Operator, indent: str) -> str {
+    let text = "${op.label}\n"
+    for input in op.inputs { text.push("$indent`-- ${input.tree("$indent    ")}") }
+    text
+}
