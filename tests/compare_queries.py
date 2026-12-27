@@ -316,7 +316,7 @@ def is_known(sql, reason, wanted):
 
 def compare(folder, seed):
     ours, theirs = folder / f"{seed}.db", folder / f"{seed}-sqlite.db"
-    subprocess.run([programs.bqlite, "create", str(folder), ours.name], check=True, capture_output=True)
+    programs.create(ours)
     statements = list(Writer(seed).statements())
     texts = [sql for sql, _ in statements]
     one, our_errors = run([programs.bqlite, "shell", str(ours)], texts)

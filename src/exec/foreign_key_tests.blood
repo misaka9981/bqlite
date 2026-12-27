@@ -21,7 +21,73 @@ test "a foreign key is checked on both sides" {
         assert run(mut db, "SELECT * FROM pets")? == ["1|1", "2|2", "3|3"]
         // The rule counts at the end of the statement, so these are right.
         for right in ["INSERT INTO pets VALUES (4, NULL), (5, '1')", "REPLACE INTO people VALUES (2)", "DELETE FROM pets WHERE owner = 2", "DELETE FROM people WHERE id = 2"] { assert why_not(mut db, right)? == "" }
-        for wrong in ["a REFERENCES people(name)", "a REFERENCES pets(owner)", "a, b, FOREIGN KEY (a, b) REFERENCES people"] { assert why_not(mut db, "CREATE TABLE t($wrong)")?.starts_with("bqlite does not support ") }
+        for wrong in ["a REFERENCES people(a, b)", "a, b, FOREIGN KEY (a, b) REFERENCES people(id)", "a, FOREIGN KEY (b) REFERENCES people"] { assert why_not(mut db, "CREATE TABLE t($wrong)")? != "" }
+    }
+}
+
+test "a foreign key can refer to unique columns" {
+    // The key of the parent, its columns in the child, and whether the child has an index.
+    for (key, columns, index) in [("UNIQUE (a, b)", "(a, b)", ""), ("UNIQUE (b DESC, a)", "(a, b)", "CREATE INDEX i ON child(y, x, z)"), ("PRIMARY KEY (a, b)", "", "CREATE INDEX i ON child(x)")] {
+        provide { std.sys.MemFs } {
+            let db = new_database()?
+            defer db.close()
+            let _ = run(mut db, "CREATE TABLE parent(a TEXT COLLATE NOCASE, b INT, $key)")?
+            let _ = run(mut db, "INSERT INTO parent VALUES ('ann', 1), ('ann', 2), ('bob', 1), (NULL, 5)")?
+            let _ = run(mut db, "CREATE TABLE child(x TEXT, y INT, z, FOREIGN KEY (x, y) REFERENCES parent$columns ON UPDATE CASCADE ON DELETE SET NULL)")?
+            let _ = run(mut db, index)?
+            for right in ["'ann', 1", "'ANN', '2'", "NULL, 9", "'nobody', NULL", "'bob', 1"] { assert why_not(mut db, "INSERT INTO child VALUES ($right, 0)")? == "" }
+            for wrong in ["'ann', 3", "'nobody', 1"] { assert why_not(mut db, "INSERT INTO child VALUES ($wrong, 0)")?.starts_with("FOREIGN KEY constraint failed: child(x, y) refers to a row that parent") }
+            let _ = run(mut db, "UPDATE parent SET b = 10 - b WHERE a = 'ann'")?
+            assert run(mut db, "SELECT x, y FROM child")? == ["ann|9", "ann|8", "NULL|9", "nobody|NULL", "bob|1"]
+            // Only upper and lower case change, so the key stays the same.
+            let _ = run(mut db, "UPDATE parent SET a = 'ANN' WHERE b = 9")?
+            assert run(mut db, "SELECT x FROM child WHERE y = 9")? == ["ann", "NULL"]
+            let _ = run(mut db, "DELETE FROM parent WHERE a = 'ann'")?
+            assert run(mut db, "SELECT x, y FROM child")? == ["NULL|NULL", "NULL|NULL", "NULL|9", "nobody|NULL", "bob|1"]
+        }
+    }
+}
+
+test "without a unique index, a parent cannot be found" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE people(name COLLATE NOCASE)")?
+        let _ = run(mut db, "CREATE TABLE pets(owner REFERENCES people(name))")?
+        for index in ["", "CREATE INDEX i ON people(name)", "CREATE UNIQUE INDEX i ON people(name COLLATE BINARY)", "CREATE UNIQUE INDEX i ON people(name) WHERE name > 'a'"] {
+            let _ = run(mut db, index)?
+            for change in ["INSERT INTO pets VALUES (NULL)", "DELETE FROM pets", "INSERT INTO people VALUES ('Ann')"] { assert why_not(mut db, change)?.starts_with("foreign key mismatch - \"pets\" referencing \"people\"") }
+            let _ = run(mut db, "DROP INDEX IF EXISTS i")?
+        }
+        let _ = run(mut db, "CREATE UNIQUE INDEX i ON people(name)")?
+        for change in ["INSERT INTO people VALUES ('Ann')", "INSERT INTO pets VALUES ('ann')"] { let _ = run(mut db, change)? }
+        assert why_not(mut db, "DELETE FROM people")? != ""
+    }
+}
+
+test "an index on the child finds the children of a parent without a scan" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY)")?
+        let _ = run(mut db, "CREATE TABLE pets(owner INT REFERENCES people ON DELETE CASCADE, name)")?
+        let _ = run(mut db, "INSERT INTO people VALUES (1), (2), (3)")?
+        let _ = run(mut db, "INSERT INTO pets VALUES (3, '${"x".repeat(100)}')")?
+        for _ in 0..12 { let _ = run(mut db, "INSERT INTO pets SELECT * FROM pets")? }
+        let _ = run(mut db, "INSERT INTO pets VALUES (2, 'a'), (2, 'b'), (2, 'c')")?
+        let used: Vec<u64> = []
+        for person in 1..=2 {
+            if person == 2 { let _ = run(mut db, "CREATE INDEX i ON pets(owner)")? }
+            db.pages_used = 0
+            let _ = run(mut db, "DELETE FROM people WHERE id = $person")?
+            used.push(db.pages_used)
+        }
+        dbg("pages used without and with an index: $used")
+        assert used[0] > 100
+        // The second one also deletes 3 pets.
+        assert used[1] < 60
+        assert run(mut db, "SELECT count(*) FROM pets")? == ["4096"]
+        assert run(mut db, "EXPLAIN DELETE FROM people")?[1] == "|-- check: rows of pets.owner that refer to the old rowid (with the index i): ON DELETE CASCADE"
     }
 }
 

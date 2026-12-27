@@ -21,6 +21,7 @@ MAGIC = bytes.fromhex("d9d505f920a163d7")
 BUSY = "another program is using the file"
 
 seen = {"old": 0, "new": 0, "repaired": 0, "unchanged": 0, "segments": 0}
+found = set()
 
 
 def journal_of(db):
@@ -76,23 +77,35 @@ def bqlite_session(db):
 # --- Power losses inside a bqlite commit ---
 
 
-OLD = ["1|'Ann'|30", "1|'Rex'|'Ann'"]
-NEW = ["1|'Ann'|30", "2|'Bob'|31", "rooms"]
+# For each change that lost power: a query, its rows before the change, and its rows after it.
+CHANGES = {
+    "school": (
+        "SELECT rowid, quote(name), quote(age) FROM people; SELECT rowid, quote(name), quote(owner) FROM pets; SELECT name FROM sqlite_schema WHERE name = 'rooms';",
+        ["1|'Ann'|30", "1|'Rex'|'Ann'"], ["1|'Ann'|30", "2|'Bob'|31", "rooms"],
+    ),
+    "create-index": ("SELECT count(*), sum(age) FROM people; SELECT name FROM sqlite_schema WHERE name = 'by_name';", ["61|1860"], ["61|1860", "by_name"]),
+    # integrity_check compares both indexes with the table.
+    "update-indexes": ("SELECT count(*), sum(age), sum(name LIKE 'x%') FROM people;", ["61|1860|0"], ["61|1800|61"]),
+}
 
 
 def crash_image(image):
     for_sqlite, for_bqlite = (copy(image / "school.db", image / program) for program in ("sqlite3", "bqlite"))
-    sql = """SELECT rowid, quote(name), quote(age) FROM people;
-        SELECT rowid, quote(name), quote(owner) FROM pets;
-        SELECT name FROM sqlite_schema WHERE name = 'rooms';"""
+    change = image.name.rsplit("-", 1)[0]
+    sql, old, new = CHANGES[change]
     # The first command that a program gets makes it repair the file.
     rows = sqlite(for_sqlite, sql)
-    check(rows in (OLD, NEW), f"sqlite3 finds a mixture in {image}", rows)
+    check(rows in (old, new), f"sqlite3 finds a mixture in {image}", rows)
     ours = run_bqlite(for_bqlite, sql)
     check(ours == rows, f"bqlite and sqlite3 disagree about {image}", f"bqlite:  {ours}", f"sqlite3: {rows}")
     check(files(for_bqlite) == files(for_sqlite), f"bqlite and sqlite3 left other bytes in {image}")
     check(sqlite(for_bqlite, "pragma integrity_check;") == ["ok"], f"integrity_check fails after bqlite repaired {image}")
-    seen["old" if rows == OLD else "new"] += 1
+    seen["old" if rows == old else "new"] += 1
+    found.add((change, rows == old))
+
+
+def crash_images(folder):
+    programs.run_together([(crash_image, image) for image in programs.unit_test_files(folder, "BQLITE_IMAGES", "crash images")])
 
 
 # --- Journals that sqlite3 leaves ---
@@ -212,7 +225,7 @@ def super_journal(folder):
 
 def share_a_file(folder):
     db = folder / "shared.db"
-    subprocess.run([programs.bqlite, "create", str(folder), db.name], check=True, capture_output=True)
+    programs.create(db)
     run_bqlite(db, "CREATE TABLE people(name, age); INSERT INTO people VALUES('Ann', 30);")
     eve = "INSERT INTO people VALUES('Eve', 32);"
 
@@ -268,8 +281,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bqlite-recovery-") as name:
         folder = pathlib.Path(name)
         programs.build(folder)
-        images = programs.unit_test_files(folder / "images", "BQLITE_IMAGES", "crash images")
-        jobs = [(crash_image, image) for image in images]
+        jobs = [(crash_images, folder / "images")]
         jobs += [(handmade_journals, folder, seed) for seed in range(20)]
         jobs += [
             (sqlite_journal, folder / f"{page_size}-{synchronous}", page_size, synchronous)
@@ -280,6 +292,7 @@ def main():
         jobs += [(job, folder) for job in (super_journal, share_a_file, lock_page)]
         programs.run_together(jobs)
     check(seen["old"] and seen["new"] and seen["repaired"] and seen["unchanged"], "a kind of result never happened", seen)
+    check(len(found) == 2 * len(CHANGES), "no power loss left the old or the new file of a change", found)
     check(seen["segments"] > 2, "sqlite3 left no journal with several segments", seen)
     print(f"bqlite and sqlite3 repair and share files alike: {programs.checks} checks, {time.monotonic() - began:.0f} seconds")
     print(f"  crash images: {seen['old']} old, {seen['new']} new. Journals made by hand: {seen['repaired']} changed the file, {seen['unchanged']} did not.")

@@ -1,43 +1,62 @@
 namespace bqlite
 
 // The rules for one row alone: NOT NULL, the types of a STRICT table, and CHECK. Rules between two tables are in
-// foreign_key.blood, and whether the rowid is free is in writer.blood.
+// foreign_key.blood, and rules between two rows of a table are in unique.blood.
 
 /// The expressions of a CREATE TABLE, ready to run.
 pub struct Rules {
     /// The default of each column.
     defaults: Vec<Formula>,
     checks: Vec<ReadyCheck>,
+    /// For each index of the table, its WHERE.
+    partial: Vec<Option<ReadyCheck>>,
 }
 
-/// `reads` has the columns in the condition.
+/// A condition about one row. `reads` has the columns in it.
 struct ReadyCheck { name: str, condition: Formula, reads: Vec<u64> }
 
 /// Why a new row is not allowed, and what this does to the statement and its transaction. IGNORE is not here, because it
 /// only skips the row.
 pub struct Broken { pub reason: str, pub action: OnConflict }
 
-/// Prepares the rules of a table. A DEFAULT sees no column, and a CHECK sees the columns of its row.
-fn Planner.rules(mut p: Planner, schema: Schema) -> Rules fails { Refused } {
+/// Prepares the rules of a table. A DEFAULT sees no column. A CHECK and the WHERE of an index see the columns of their row.
+fn Planner.rules(mut p: Planner, schema: Schema, indexes: Vec<Index>) -> Rules fails { Refused } {
     let scopes = std.mem.replace(mut p.scopes, [Scope.new(0)])
     let queries = p.queries.len()
     let defaults = [if column.default is .Some(e) { p.bind(e)?.formula.clone() } else { Formula.Constant(.Null) } for column in schema.columns]
     p.scopes[0].add_table(schema.name, schema)
-    let checks: Vec<ReadyCheck> = []
-    for check in schema.checks {
-        let condition = p.bind(check.condition)?.formula.clone()
-        checks.push(ReadyCheck { name: check.name.clone(), condition, reads: std.mem.take(mut p.scopes[0].used) })
-    }
-    if p.queries.len() > queries { fail Refused { reason: "a CHECK or a DEFAULT of ${schema.name} has a query inside, and that is not allowed" } }
+    let checks = [p.ready_check(check.name, check.condition)? for check in schema.checks]
+    let now = std.mem.replace(mut p.now, .None)
+    let partial: Vec<Option<ReadyCheck>> = []
+    for index in indexes { partial.push(if index.where is .Some(condition) { .Some(p.ready_check(index.name, condition)?) } else { .None }) }
+    p.now = now
+    if p.queries.len() > queries { fail Refused { reason: "a CHECK, a DEFAULT, or an index of ${schema.name} has a query inside, and that is not allowed" } }
     p.scopes = scopes
-    Rules { defaults, checks }
+    Rules { defaults, checks, partial }
+}
+
+fn Planner.ready_check(mut p: Planner, name: str, condition: Expr) -> ReadyCheck fails { Refused } {
+    let formula = p.bind(condition)?.formula.clone()
+    ReadyCheck { name: name.clone(), condition: formula, reads: std.mem.take(mut p.scopes[0].used) }
+}
+
+/// The truth of the condition for a row. `None` is unknown, because of a NULL.
+fn ReadyCheck.truth(check: ReadyCheck, row: Row, mut pager: Pager) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let values = row.values.clone()
+    values.push(.Integer(row.rowid))
+    truth_of(check.condition.value(Here { outer: [], row: values }, mut pager, mut [])?)
 }
 
 /// Whether a change gives this column a value. `set` has the columns that an UPDATE names, and an INSERT gives a value to
 /// each column. The number of the rowid is the one after the last column.
 fn is_set(set: Option<Vec<u64>>, column: u64) -> bool { if set is .Some(columns) { columns.contains(column) } else { true } }
 
-fn ReadyCheck.applies(check: ReadyCheck, set: Option<Vec<u64>>) -> bool { set.is_none() || check.reads.view_of().any { column => is_set(set, column) } }
+fn any_set(set: Option<Vec<u64>>, columns: Vec<u64>) -> bool { columns.view_of().any { column => is_set(set, column) } }
+
+fn ReadyCheck.applies(check: ReadyCheck, set: Option<Vec<u64>>) -> bool { set.is_none() || any_set(set, check.reads) }
+
+/// The columns as `is_set` counts them. The column INTEGER PRIMARY KEY is the rowid.
+fn targets(schema: Schema, columns: Vec<u64>) -> Vec<u64> { [if schema.rowid_column == .Some(i) { schema.columns.len() } else { i } for i in columns] }
 
 /// Converts the values of a new row as its columns want, and checks the rules. Returns false if the row must be skipped.
 /// `chosen` is the word after OR in the statement. It wins over the ON CONFLICT of a rule.
@@ -64,12 +83,10 @@ fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>
     if !(rules.checks.view_of().any { check => check.applies(set) }) { return true }
 
     schema.check_types(row.values)?
-    let values = row.values.clone()
-    values.push(.Integer(row.rowid))
     for check in rules.checks {
         if !check.applies(set) { continue }
         // NULL means unknown, and only a condition that is false refuses the row.
-        if truth_of(check.condition.value(Here { outer: [], row: values }, mut pager, mut [])?) != .Some(false) { continue }
+        if check.truth(row, mut pager)? != .Some(false) { continue }
         let action = chosen ?? .Abort
         if action == .Ignore { return false }
         fail Broken { reason: "CHECK constraint failed: ${check.name}", action }

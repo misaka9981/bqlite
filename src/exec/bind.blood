@@ -120,7 +120,10 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             bound
         }
         .Function { name, distinct, arguments } => {
-            if is_clock(name) { return plain(.Constant(.Text(clock_text(name, p.now))), []) }
+            if is_clock(name) {
+                let .Some(now) = p.now else { fail Refused { reason: "an index cannot use $name in its WHERE, because the answer would change with the time" } }
+                return plain(.Constant(.Text(clock_text(name, now))), [])
+            }
             let word = std.text.ascii_lower_str(name.text)
             if is_aggregate(word, arguments.len()) {
                 // The query computed it already for a whole group of rows.

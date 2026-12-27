@@ -1,0 +1,90 @@
+namespace bqlite
+
+// The entries that a row has in the indexes of its table, and the rule that some values may not come twice.
+
+/// Something that only one row can have: the rowid, or the values of a unique index.
+@derive(Copy)
+struct UniqueKey {
+    /// The number of the index in its table. `None` is the rowid.
+    index: Option<u64>,
+    /// What to do with a new row if another row has the key.
+    action: OnConflict,
+}
+
+/// The unique keys of a table in the order of SQLite, which matters if a new row breaks two of them. The rowid comes first.
+/// But with ON CONFLICT REPLACE it comes last, for the same reason as in `Catalog.indexes`. `chosen` is the word after OR.
+fn OpenTable.unique_keys(t: OpenTable, chosen: Option<OnConflict>) -> Vec<UniqueKey> {
+    let keys: Vec<UniqueKey> = []
+    let rowid = UniqueKey { index: .None, action: chosen ?? t.table.schema.on_taken_rowid }
+    let rowid_last = chosen.is_none() && rowid.action == .Replace
+    if !rowid_last { keys.push(rowid) }
+    for i in 0..t.table.indexes.len() {
+        let index = t.table.indexes[i]
+        if index.unique { keys.push(UniqueKey { index: .Some(i), action: chosen ?? index.on_conflict }) }
+    }
+    if rowid_last { keys.push(rowid) }
+    keys
+}
+
+/// The entry of a row in each index of its table.
+fn OpenTable.entries(t: OpenTable, mut pager: Pager, row: Row) -> Vec<Option<Vec<Value>>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { [t.entry(mut pager, i, row)? for i in 0..t.table.indexes.len()] }
+
+/// The entry of a row in index `i`. `None` if the WHERE of the index leaves the row out.
+fn OpenTable.entry(t: OpenTable, mut pager: Pager, i: u64, row: Row) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if t.rules.partial[i] is .Some(condition) && condition.truth(row, mut pager)? != .Some(true) { return .None }
+    .Some(t.table.indexes[i].entry(t.table.schema, row))
+}
+
+/// The row that has this key of a new row already. `before` and `after` are the entries of the row that changes.
+fn OpenTable.find_taken(t: OpenTable, mut pager: Pager, key: UniqueKey, old: Option<Row>, new: Row, before: Vec<Option<Vec<Value>>>, after: Vec<Option<Vec<Value>>>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let own: Option<i64> = if old is .Some(row) { .Some(row.rowid) } else { .None }
+    let .Some(i) = key.index else { return if own != .Some(new.rowid) && t.table.find_row(mut pager, new.rowid)?.is_some() { .Some(new.rowid) } else { .None } }
+    let .Some(entry) = after[i] else { return .None }
+    if same_entry(before[i], after[i]) { return .None }
+    let index = t.table.indexes[i]
+    index.find(mut pager, entry.view_of()[..index.columns.len()], own)?
+}
+
+/// Whether two entries have the same bytes. 1 and 1.0 are equal, but they are not the same.
+fn same_entry(a: Option<Vec<Value>>, b: Option<Vec<Value>>) -> bool {
+    if a is .Some(x) && b is .Some(y) { encode_record(x).view_of() == encode_record(y).view_of() } else { a.is_none() && b.is_none() }
+}
+
+/// Whether an UPDATE of these columns can give a row another key.
+fn OpenTable.may_change(t: OpenTable, key: UniqueKey, set: Option<Vec<u64>>) -> bool {
+    let rowid = t.table.schema.columns.len()
+    let .Some(i) = key.index else { return is_set(set, rowid) }
+    is_set(set, rowid) || any_set(set, targets(t.table.schema, [column.at for column in t.table.indexes[i].columns])) || t.rules.partial[i] is .Some(condition) && condition.applies(set)
+}
+
+fn OpenTable.failure(t: OpenTable, key: UniqueKey, rowid: i64) -> str {
+    let schema = t.table.schema
+    if key.index is .Some(i) { return t.table.indexes[i].failure(schema) }
+    let name = if schema.rowid_column is .Some(i) { schema.columns[i].name.clone() } else { "rowid" }
+    "UNIQUE constraint failed: ${schema.name}.$name. There is a row $rowid already."
+}
+
+/// Plans CREATE INDEX. The table gets the new index already here, but without pages. See `OpenTable.create_last_index`.
+fn Planner.new_index(mut p: Planner, create: CreateIndex) -> OpenTable fails { Refused } {
+    let open = p.open_table(create.table.text)?
+    let index = index_of(create, open.table.schema)?
+    p.catalog.choose_order(mut index)
+    open.table.indexes.push(index)
+    open.rules = p.rules(open.table.schema, open.table.indexes)?
+    open
+}
+
+/// Opens a table whose rows will stay as they are.
+fn Planner.open_table(mut p: Planner, name: str) -> OpenTable fails { Refused } {
+    let table = p.catalog.open(name)?
+    table.check_writable()?
+    OpenTable { rules: Rules { defaults: [], checks: [], partial: [] }, table }
+}
+
+fn OpenTable.create_last_index(t: OpenTable, mut pager: Pager, sql: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let last = t.table.indexes.len() - 1
+    let entries: Vec<Vec<Value>> = []
+    let rows = t.table.rows(mut pager, std.i64.MIN, std.i64.MAX)?
+    while rows.next(mut pager, t.table.schema)? is .Some(row) { if t.entry(mut pager, last, row)? is .Some(entry) { entries.push(entry) } }
+    create_index(mut pager, t.table, mut t.table.indexes[last].clone(), sql, move entries)?
+}

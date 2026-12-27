@@ -1,0 +1,107 @@
+namespace bqlite
+
+test "a unique index takes many NULLs, but no value twice" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a TEXT COLLATE NOCASE, b INT, UNIQUE (a, b))")?
+        for good in ["('ann', 1)", "('ann', 2)", "('ann', NULL)", "('ann', NULL)", "(NULL, 1), (NULL, 1), (NULL, NULL)"] { assert why_not(mut db, "INSERT INTO t VALUES $good")? == "" }
+        for wrong in ["('ann', 1)", "('ANN', 2)", "('bob', 1), ('bob', '1')"] { assert why_not(mut db, "INSERT INTO t VALUES $wrong")? == "UNIQUE constraint failed: t.a, t.b" }
+        assert why_not(mut db, "UPDATE t SET b = 1 WHERE b = 2")? == "UNIQUE constraint failed: t.a, t.b"
+        assert why_not(mut db, "UPDATE t SET b = 7 WHERE a IS NULL")? == ""
+        assert why_not(mut db, "UPDATE t SET a = 'Ann' WHERE b = 1")? == ""
+        assert run(mut db, "SELECT count(*) FROM t")? == ["7"]
+    }
+}
+
+test "REPLACE deletes each row that is in the way, and other rules come first" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, c UNIQUE ON CONFLICT IGNORE)")?
+        let _ = run(mut db, "INSERT INTO t VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 3)")?
+        // The newest rule comes first, so the row is skipped before REPLACE could delete row 1, or b could refuse it.
+        assert why_not(mut db, "INSERT INTO t VALUES (9, 1, 2, 3)")? == ""
+        assert why_not(mut db, "INSERT INTO t VALUES (9, 1, 2, 9)")? == "UNIQUE constraint failed: t.b"
+        assert run(mut db, "SELECT count(*) FROM t")? == ["3"]
+        let _ = run(mut db, "INSERT INTO t VALUES (9, 1, 9, 9)")?
+        assert run(mut db, "SELECT id FROM t")? == ["2", "3", "9"]
+        let _ = run(mut db, "INSERT OR REPLACE INTO t VALUES (2, 3, 9, 7)")?
+        assert run(mut db, "SELECT * FROM t")? == ["2|3|9|7"]
+        assert run(mut db, "EXPLAIN INSERT INTO t VALUES (1, 1, 1, 1)")?.slice(1, 5) == [
+            "|-- check: the rowid is free, else ABORT", "|-- check: UNIQUE t(c), else IGNORE", "|-- check: UNIQUE t(b), else ABORT", "|-- check: UNIQUE t(a), else REPLACE",
+        ]
+        assert run(mut db, "EXPLAIN UPDATE t SET b = 1")?[1] == "|-- check: UNIQUE t(b), else ABORT"
+    }
+}
+
+test "CREATE INDEX works on a table with rows, and refuses equal values only if it is unique" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        let _ = run(mut db, "UPDATE numbers SET word = id % 10 WHERE id > 500")?
+        assert why_not(mut db, "CREATE UNIQUE INDEX i ON numbers(word, half)")? == ""
+        assert why_not(mut db, "CREATE UNIQUE INDEX j ON numbers(word DESC)")? == "UNIQUE constraint failed: numbers.word"
+        assert why_not(mut db, "CREATE UNIQUE INDEX j ON numbers(word) WHERE id BETWEEN 501 AND 510")? == ""
+        assert why_not(mut db, "UPDATE numbers SET word = '3' WHERE id = 501")? == "UNIQUE constraint failed: numbers.word"
+        assert why_not(mut db, "UPDATE numbers SET word = '3', half = -1 WHERE id = 511")? == ""
+        // The row moves into the part of the table that index j has.
+        assert why_not(mut db, "UPDATE OR REPLACE numbers SET id = 505 WHERE id = 511")? == ""
+        assert run(mut db, "SELECT id FROM numbers WHERE word = '3' AND id BETWEEN 501 AND 510")? == ["505"]
+        let index = read_catalog(mut db)?.open("numbers")?.indexes[0].clone()
+        assert (index.name.clone(), entries_from(mut db, index.tree, [], .Before, .Forward)?.len()) == ("j", 9)
+        let _ = run(mut db, "DROP INDEX j")?
+        assert why_not(mut db, "UPDATE numbers SET word = '3' WHERE id = 501")? == ""
+    }
+}
+
+test "names of indexes" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a UNIQUE, b)")?
+        let _ = run(mut db, "CREATE INDEX i ON t(b)")?
+        for right in ["CREATE INDEX IF NOT EXISTS I ON t(a)", "DROP INDEX IF EXISTS j"] { assert why_not(mut db, right)? == "" }
+        for (wrong, reason) in [
+            ("CREATE INDEX I ON t(a)", "the index I exists already"), ("CREATE INDEX t ON t(a)", "the table t exists already"), ("CREATE INDEX IF NOT EXISTS t ON t(a)", "the table t exists already"),
+            ("CREATE INDEX sqlite_i ON t(a)", "belong to SQLite"), ("CREATE INDEX j ON sqlite_schema(name)", "belongs to SQLite"), ("CREATE INDEX j ON nobody(a)", "no table nobody"),
+            ("CREATE INDEX j ON t(c)", "no column named c"), ("CREATE INDEX j ON t(rowid)", "no column named rowid"), ("CREATE INDEX j ON t(a COLLATE x)", "no collation x"),
+            ("CREATE INDEX j ON t(a) WHERE c", "no column c"), ("CREATE INDEX j ON t(a) WHERE a IN (SELECT 1)", "a query inside"), ("CREATE INDEX j ON t(a) WHERE a < CURRENT_DATE", "change with the time"),
+            ("CREATE TABLE i(a)", "the index i exists already"), ("DROP INDEX j", "no index j"), ("DROP INDEX t", "no index t"), ("DROP INDEX sqlite_autoindex_t_1", "cannot be dropped"),
+        ] {
+            let answer = why_not(mut db, wrong)?
+            if !answer.contains(reason) { dbg("$wrong: $answer") }
+            assert answer.contains(reason)
+        }
+        assert ["${listed.kind} ${listed.name} ${listed.page}" for listed in read_catalog(mut db)?.list] == ["table t 2", "index sqlite_autoindex_t_1 3", "index i 4"]
+        // The index and the table give back their pages.
+        let _ = run(mut db, "DROP INDEX i")?
+        assert db.header.free_pages == 1
+        let _ = run(mut db, "DROP TABLE t")?
+        assert db.header.free_pages == 3
+        assert read_catalog(mut db)?.list.is_empty()
+    }
+}
+
+test "an UPDATE writes only the indexes whose values change" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(a, b)", "INSERT INTO t VALUES (1, 1), (2, 2), (20, 20)", "CREATE INDEX i ON t(a)", "CREATE INDEX j ON t(b) WHERE a > 10"] { let _ = run(mut db, sql)? }
+        // Each index is still one page. Whether the statement writes the page of i, and that of j.
+        let indexes = read_catalog(mut db)?.open("t")?.indexes
+        assert [index.name.clone() for index in indexes] == ["j", "i"]
+        db.commit()?
+        db.begin()?
+        for (set, i, j) in [
+            ("b = 9 WHERE a = 1", false, false), ("b = 9 WHERE a = 20", false, true), ("a = 21 WHERE a = 20", true, false), ("a = 11 WHERE a = 1", true, true),
+            ("a = a, b = b", false, false), ("a = 3, b = 3 WHERE a = 20", true, true), ("rowid = 9 WHERE a = 20", true, true),
+        ] {
+            db.rollback()
+            db.begin()?
+            let _ = run(mut db, "UPDATE t SET $set")?
+            assert (db.changed.contains(indexes[1].tree.root), db.changed.contains(indexes[0].tree.root)) == (i, j)
+        }
+    }
+}

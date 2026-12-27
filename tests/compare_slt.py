@@ -13,6 +13,7 @@ Run from the repository root: python3 -I tests/compare_slt.py [--joins 20]
 import argparse
 import collections
 import concurrent.futures
+import decimal
 import hashlib
 import pathlib
 import re
@@ -26,7 +27,10 @@ import programs
 from programs import check
 
 # When bqlite learns more SQL, this number grows. It must never get smaller.
-RIGHT = 152_557
+RIGHT = 152_677
+
+# In how many parts to run the files that take long.
+SLOW = {"select4.test": 8, "select5.test": 3}
 
 # One of the files has the text 'NULL' in a table.
 NULL = "(null)"
@@ -66,7 +70,10 @@ def as_type(letter, value):
         return re.sub(r"[^ -~]", "@", value) or "(empty)"
     number = re.match(r"\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", value)
     number = number[0] if number else "0"
-    return f"{float(number):.3f}" if letter == "R" else str(int(number) if re.fullmatch(r"\s*[-+]?\d+", number) else int(float(number)))
+    if letter == "R":
+        # SQLite prints 16 digits of a real, and then zeros.
+        return f"{float(number):.3f}" if abs(float(number)) < 1e15 else f"{decimal.Decimal(f'{float(number):.16g}'):.3f}"
+    return str(int(number) if re.fullmatch(r"\s*[-+]?\d+", number) else int(float(number)))
 
 
 def is_right(lines, printed):
@@ -91,11 +98,15 @@ def tables_joined(lines):
     return tables[1].count(",") + 1 if tables else 1
 
 
-def compare_file(bqlite, path, most_tables):
+def compare_file(bqlite, path, most_tables, part=0, parts=1):
+    """Compares a file. With several parts, each part runs all statements, but only its share of the queries."""
     started = time.monotonic()
     every = [lines for lines in programs.public_records(path) if lines[0].startswith(("statement ", "query "))]
+    queries = [number for number, lines in enumerate(every) if lines[0].startswith("query ")]
+    others = {number for i, number in enumerate(queries) if i % parts != part}
+    every = [lines for number, lines in enumerate(every) if number not in others]
     records = [lines for lines in every if tables_joined(lines) <= most_tables]
-    counts, reasons = collections.Counter(files=1), collections.Counter()
+    counts, reasons = collections.Counter(), collections.Counter()
     counts["not run"] = len(every) - len(records)
     # The tables that bqlite could not create or change, and why. Queries on them have no right answer.
     broken = {}
@@ -111,7 +122,9 @@ def compare_file(bqlite, path, most_tables):
                 counts["refused"] += 1
                 reasons[reason] += 1
             else:
-                check(not error and is_right(lines, printed), "WRONG", where, "\n".join(lines)[-1000:], printed[:20])
+                # One query wants no rows because sum() stops with an error. SQLite prints the same error.
+                stops = bool(error) and "integer overflow" in printed[-1] and lines[-1] == "----"
+                check(stops or not error and is_right(lines, printed), "WRONG", where, "\n".join(lines)[-1000:], printed[:20])
                 counts["right"] += 1
                 counts["right, with rows"] += bool(printed)
             continue
@@ -132,10 +145,13 @@ def main():
     most_tables = parser.parse_args().joins
     started = time.monotonic()
     files = programs.public_files()
+    # Alone, one of the slow files would take as long as all others together.
+    files.sort(key=lambda path: path.name not in SLOW)
+    jobs = [(path, part, SLOW.get(path.name, 1)) for path in files for part in range(SLOW.get(path.name, 1))]
     counts, reasons, times = collections.Counter(), collections.Counter(), []
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor() as pool:
         programs.build(pathlib.Path(folder))
-        for job in concurrent.futures.as_completed([pool.submit(compare_file, programs.bqlite, path, most_tables) for path in files]):
+        for job in concurrent.futures.as_completed([pool.submit(compare_file, programs.bqlite, path, most_tables, part, parts) for path, part, parts in jobs]):
             more, why, took = job.result()
             times.append(took)
             counts.update(more)

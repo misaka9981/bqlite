@@ -138,7 +138,7 @@ def some(rng, expected):
 def new_file(db, shape):
     """Lets bqlite make an empty file, or sqlite3 one with this (page size, reserved bytes)."""
     if shape is None:
-        subprocess.run([programs.bqlite, "create", str(db.parent), db.name], check=True, capture_output=True)
+        programs.create(db)
     else:
         page_size, reserved = shape
         sqlite(db, f"pragma page_size={page_size}; pragma user_version=1;")
@@ -196,7 +196,9 @@ def sqlite_writes(folder, seed, shape):
     has_free_block = db.read_bytes()[(root - 1) * page_size :][1:3] != b"\0\0"
     free_blocks_read += has_free_block
     agree(db, "t", ["a", "b"], expected, "after sqlite3 deleted rows")
-    refused(db, "INSERT INTO t VALUES(1, 2);", "index i")
+    # Only the last of these rows belongs into the index.
+    insert(db, "bqlite", "t", expected, [[1, 2], [None, 3], [7, 4]])
+    agree(db, "t", ["a", "b"], expected, "after bqlite inserted rows")
 
 
 def take_turns(folder, seed, shape):
@@ -284,14 +286,17 @@ def refusals(folder):
         ("CREATE TABLE PEOPLE(a);", "exists already"),
         ("CREATE TABLE sqlite_people(a);", "belong to SQLite"),
         ("CREATE TABLE pets(a, b, A);", "appears twice"),
-        ("CREATE TABLE pets(a UNIQUE);", "UNIQUE"),
-        ("CREATE TABLE pets(a TEXT PRIMARY KEY);", "PRIMARY KEY"),
+        ("CREATE TABLE pets(a, UNIQUE (b));", "no column named b"),
+        ("CREATE TABLE pets(a PRIMARY KEY, b PRIMARY KEY);", "more than one primary key"),
         ("CREATE TABLE pets(a INTEGER PRIMARY KEY AUTOINCREMENT);", "AUTOINCREMENT"),
         ("CREATE TABLE pets(a, b AS (a + 1));", "computed columns"),
         ("CREATE TABLE pets(a PRIMARY KEY) WITHOUT ROWID;", "WITHOUT ROWID"),
-        ("CREATE TABLE pets(a REFERENCES people(name));", "REFERENCES people(name)"),
-        ("CREATE TABLE pets(a, b, FOREIGN KEY (a, b) REFERENCES people(id, name));", "several columns"),
-        ("CREATE INDEX i ON people(name);", "CREATE INDEX"),
+        ("CREATE TABLE pets(a, b, FOREIGN KEY (a, b) REFERENCES people(id));", "has 2 columns, but it refers to 1"),
+        ("CREATE INDEX i ON people(lower(name));", "index on an expression"),
+        ("CREATE INDEX i ON people(name COLLATE german);", "no collation german"),
+        ("CREATE INDEX i ON people(name) WHERE random() > 0;", "random"),
+        ("CREATE INDEX people ON people(name);", "exists already"),
+        ("DROP INDEX i;", "no index i"),
         ("DELETE FROM sqlite_schema;", "belongs to SQLite"),
         ("COMMIT;", "no transaction is open"),
         ("SELEC 1;", "SELEC"),
@@ -309,12 +314,13 @@ def refusals(folder):
 
     # Tables and files that sqlite3 made and bqlite must not change, or cannot read.
     for number, (sql, read_reason, write_reason) in enumerate([
-        ("create table t(a, b, unique(a));", None, "UNIQUE"),
-        ("create table t(a text primary key, b);", None, "PRIMARY KEY"),
+        ("create table t(a, b, unique(a));", None, None),
+        ("create table t(a text primary key, b);", None, None),
         ("create table t(a integer primary key autoincrement, b);", None, "AUTOINCREMENT"),
         ("create table t(a not null, b check (b > 1));", None, None),
         ("create table t(a int, b any) strict;", None, None),
-        ("create table t(a, b); create index i on t(a);", None, "index i"),
+        ("create table t(a, b); create index i on t(a);", None, None),
+        ("create table t(a, b); create index i on t(a + 1);", None, "index i"),
         ("create table t(a, b); create trigger g after insert on T begin select 1; end;", None, "trigger g"),
         ("create table t(a primary key, b) without rowid;", "WITHOUT ROWID", "WITHOUT ROWID"),
         ("create table t(a, b as (a + 1));", "computed columns", "computed columns"),

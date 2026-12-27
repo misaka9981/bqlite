@@ -221,7 +221,7 @@ fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys
         let alone = !shell.pager.in_transaction()
         if alone { shell.pager.begin()? }
         defer { if alone { shell.pager.rollback() } }
-        for listed in read_list(mut shell.pager)? {
+        for listed in read_catalog(mut shell.pager)?.list {
             if command == ".schema" && !listed.sql.is_empty() { answer.push("${listed.sql};\n") }
             if command == ".tables" && listed.kind == "table" { answer.push("${listed.name}\n") }
         }

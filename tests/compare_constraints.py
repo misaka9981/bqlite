@@ -1,7 +1,7 @@
 """Gives statements that often break a rule to bqlite and sqlite3. Exits with 1 at the first difference.
 
-Each file has a few random tables with NOT NULL, DEFAULT, CHECK, STRICT, and foreign keys between them. After each
-statement, both programs must have accepted it or must name the same rule, and all tables must have the same rows.
+Each file has a few random tables with NOT NULL, DEFAULT, CHECK, STRICT, UNIQUE, keys and indexes of one or more columns,
+and foreign keys between them. After each statement, both programs must have accepted it or must name the same rule, and all tables must have the same rows.
 At the end, sqlite3 must find no damage and no broken key in the file of bqlite. Half of the files start in sqlite3.
 
 Run from the repository root: python3 -I tests/compare_constraints.py [--full]
@@ -23,7 +23,10 @@ from programs import SQLITE, check
 
 FULL = "--full" in sys.argv
 STATEMENTS = 150
+FIRST_INDEXES = 2
 ACTIONS = ["ABORT", "FAIL", "IGNORE", "REPLACE", "ROLLBACK"]
+# sqlite3 could take the rows of an UPDATE from an index. Then it changes them in another order, and a rule can stop another row.
+TABLE_ORDER = "NOT INDEXED"
 KEEP_KEYS = "PRAGMA foreign_keys = ON"
 # After one of these in a transaction, sqlite3 sometimes keeps the rows before the wrong one: if no rule of the table can
 # end in ABORT, it does not prepare to take the statement back. bqlite always does.
@@ -40,6 +43,13 @@ class Writer:
         self.circles = self.rng.random() < 0.5
         self.deferred = [f"t{i}" for i in range(4) if self.rng.random() < 0.35]
         self.tables = {f"t{i}": ["id", "a", "b", "c"][: self.rng.randint(2, 4)] for i in range(self.rng.randint(1, 4))}
+        self.strict = [name for name in self.tables if self.rng.random() < 0.3]
+        self.types = {(name, column): self.type_of(name, column) for name, columns in self.tables.items() for column in columns}
+        self.collations = {place: self.maybe(0.2, f" COLLATE {self.rng.choice(['NOCASE', 'RTRIM'])}") for place in self.types if place[1] != "id"}
+        # The primary key of each table, and every group of columns that a foreign key can refer to.
+        self.primary = {name: self.rng.choice([("id",), ("id",), ("id",), ("id", "a"), ("a", "id"), ()]) for name in self.tables}
+        self.unique = {name: [group for group in [tuple(self.some(columns)) for _ in range(2)] if self.rng.random() < 0.3] for name, columns in self.tables.items()}
+        self.unique = {name: [group for group in dict.fromkeys(groups) if group != self.primary[name]] for name, groups in self.unique.items()}
 
     def maybe(self, chance, text):
         return text if self.rng.random() < chance else ""
@@ -47,19 +57,57 @@ class Writer:
     def on_conflict(self):
         return self.maybe(0.3, f" ON CONFLICT {self.rng.choice(ACTIONS)}")
 
-    def references(self, table):
-        """A foreign key of this table, without two cases where sqlite3 3.54 is wrong. The unit tests have both.
+    def type_of(self, table, column):
+        if column == "id":
+            return self.rng.choice(["INTEGER", "INTEGER", "INT", "TEXT"])
+        return self.rng.choice(["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"] if table in self.strict else ["INT", "INTEGER", "REAL", "TEXT", "", "NUMERIC", "INT"])
+
+    def kind(self, table, column):
+        """How SQLite compares the values of a column."""
+        kind = self.types[table, column]
+        return "BLOB" if kind in ("", "BLOB", "ANY") else "TEXT" if kind == "TEXT" else "number"
+
+    def some(self, columns):
+        return self.rng.sample(columns, self.rng.choice([1, 1, 2, min(3, len(columns))]))
+
+    def key(self, columns):
+        """Columns of an index or a UNIQUE, with a collation or a direction."""
+        return ", ".join(column + self.maybe(0.2, f" COLLATE {self.rng.choice(['NOCASE', 'RTRIM', 'BINARY'])}") + self.maybe(0.3, " DESC") for column in columns)
+
+    def create_index(self):
+        name = self.rng.choice(list(self.tables))
+        columns = self.tables[name]
+        exists = self.maybe(0.2, "IF NOT EXISTS ")
+        return f"CREATE {self.maybe(0.4, 'UNIQUE ')}INDEX {exists}i{self.rng.randrange(6)} ON {name}({self.key(self.some(columns))}){self.maybe(0.4, f' WHERE {self.condition(columns)}')}"
+
+    def references(self, table, *columns):
+        """A foreign key of these columns, without three cases where sqlite3 3.54 is wrong. The unit tests have both.
 
         INSERT OR REPLACE does not check a key with SET NULL if the keys go in a circle, such as from a table to itself. And
         if a row breaks a deferred key and then an immediate one, it is refused, but its deferred key still counts, and no
-        later COMMIT works."""
+        later COMMIT works. And a row that refers to itself has no parent if the two columns have other types or a collation."""
         parents = [name for name in self.tables if self.circles or name < table]
         if not parents:
             return ""
         parent = self.rng.choice(parents)
+        keys = [group for group in [self.primary[parent], *self.unique[parent]] if len(group) == len(columns)]
+        if self.rng.random() < 0.02:
+            # Perhaps the parent has no such key. Then both programs refuse every change that needs it.
+            keys = [("a", "id")[: len(columns)]]
+        if not keys:
+            return ""
+        key = self.rng.choice(keys)
+        order = self.rng.sample(key, len(columns)) if key != self.primary[parent] or self.rng.random() < 0.5 else key
+        if parent == table and any(self.types[table, a] != self.types[table, b] or self.collations.get((table, b)) for a, b in zip(columns, order)):
+            return ""
+        # In an action, sqlite3 forgets the type of a parent column that is not the rowid. Then '3' may refer to 3, but not be deleted with it.
+        is_rowid = key == ("id",) == self.primary[parent] and self.types[parent, "id"] == "INTEGER"
+        if not is_rowid and any(self.kind(table, a) != self.kind(parent, b) for a, b in zip(columns, order)):
+            return ""
+        names = f"({', '.join(order)})"
         actions = ["CASCADE", "CASCADE", "SET DEFAULT", "RESTRICT", "NO ACTION"] + ([] if self.circles else ["SET NULL", "SET NULL"])
         return (
-            f" REFERENCES {parent}{self.maybe(0.5, '(id)')}"
+            f" REFERENCES {parent}{names if order != self.primary[parent] else self.maybe(0.5, names)}"
             + self.maybe(0.7, f" ON DELETE {self.rng.choice(actions)}")
             + self.maybe(0.7, f" ON UPDATE {self.rng.choice(actions)}")
             + (" DEFERRABLE INITIALLY DEFERRED" if table in self.deferred else "")
@@ -70,29 +118,36 @@ class Writer:
         return self.rng.choice([f"{a} <> 3", f"{a} < 7", f"{a} IS NOT {b} OR {a} IS NULL", f"typeof({a}) <> 'text'", f"{a} + {b} < 12", f"{a} IN (1, 2, 4, 5, 6, NULL)", f"length({a}) < 4", f"{a} = 'x' OR {b} > 0"])
 
     def create(self, name, columns):
-        strict = self.rng.random() < 0.3
         parts, after = [], []
-        in_table = self.rng.random() < 0.3
+        primary = self.primary[name]
+        in_table = len(primary) > 1 or self.rng.random() < 0.3
+        if primary and in_table:
+            after.append(f"PRIMARY KEY ({', '.join(primary)}){self.on_conflict()}")
+        for group in self.unique[name]:
+            # A foreign key can only refer to a UNIQUE with the collation of the column.
+            after.append(f"UNIQUE ({', '.join(column + self.maybe(0.3, ' DESC') for column in group)}){self.on_conflict()}")
+        if self.rng.random() < 0.15:
+            after.append(f"UNIQUE ({self.key(self.some(columns))})")
         for column in columns:
             if column == "id":
-                key = f"PRIMARY KEY{self.on_conflict()}"
-                if in_table:
-                    after.append(key.replace("KEY", "KEY (id)"))
-                text = "id INTEGER" + ("" if in_table else f" {key}") + self.maybe(0.1, " NOT NULL") + self.maybe(0.15, self.references(name)) + self.maybe(0.1, " DEFAULT 2")
+                text = f"id {self.types[name, column]}" + (f" PRIMARY KEY{self.on_conflict()}" if primary and not in_table else "") + self.maybe(0.1, " NOT NULL") + self.maybe(0.15, self.references(name, column)) + self.maybe(0.1, " DEFAULT 2")
             else:
-                text = f"{column} {self.rng.choice(['INT', 'INTEGER', 'REAL', 'TEXT', 'BLOB', 'ANY'] if strict else ['INT', 'INTEGER', 'REAL', 'TEXT', '', 'NUMERIC', 'INT'])}"
+                text = f"{column} {self.types[name, column]}"
                 text += self.maybe(0.3, f" NOT NULL{self.on_conflict()}")
                 text += self.maybe(0.4, " DEFAULT " + self.rng.choice(["1", "2", "'5'", "NULL", "(1 + 1)", "(abs(-4) || '')", "-1", "x", "(typeof(CURRENT_TIMESTAMP))", "(length(CURRENT_DATE))"]))
                 text += self.maybe(0.2, self.maybe(0.5, f" CONSTRAINT rule_{column}") + f" CHECK ({self.condition(columns)})")
-                text += self.maybe(0.2, f" COLLATE {self.rng.choice(['NOCASE', 'RTRIM'])}")
-                text += self.maybe(0.45, self.references(name))
+                text += self.collations[name, column]
+                text += self.maybe(0.1, f" UNIQUE{self.on_conflict()}" if (column,) not in self.unique[name] else "")
+                text += self.maybe(0.45, self.references(name, column))
             parts.append(text)
         if self.rng.random() < 0.3:
             # sqlite3 gives the name of a rule in the last column to the first rule after the columns too, if that one has no name.
             after.append(("CONSTRAINT whole " if "CONSTRAINT" in parts[-1] else self.maybe(0.5, "CONSTRAINT whole ")) + f"CHECK ({self.condition(columns)})")
-        if self.rng.random() < 0.2 and (references := self.references(name)):
-            after.append(f"FOREIGN KEY ({self.rng.choice(columns)}){references}")
-        return f"CREATE TABLE {name}({', '.join(parts + after)}){' STRICT' if strict else ''}"
+        for count, chance in ((1, 0.2), (2, 0.5)):
+            some = self.rng.sample(columns, count)
+            if self.rng.random() < chance and (references := self.references(name, *some)):
+                after.append(f"FOREIGN KEY ({', '.join(some)}){references}")
+        return f"CREATE TABLE {name}({', '.join(parts + after)}){' STRICT' if name in self.strict else ''}"
 
     def value(self, column):
         if self.rng.random() < (0.97 if column == "id" else self.chance_of_number):
@@ -119,19 +174,22 @@ class Writer:
             return f"INSERT{action} INTO {name}({', '.join(some)}) VALUES {', '.join(rows)}"
         if kind < 0.85:
             changes = [f"{column} = {self.rng.choice([self.value(column), self.value(column), f'{column} + 1', self.rng.choice(columns)])}" for column in self.rng.sample(columns, self.rng.randint(1, min(2, len(columns))))]
-            return f"UPDATE{action} {name} SET {', '.join(changes)}{self.where(columns)}"
-        return f"DELETE FROM {name}{self.where(columns)}"
+            return f"UPDATE{action} {name} {TABLE_ORDER} SET {', '.join(changes)}{self.where(columns)}"
+        return f"DELETE FROM {name} {TABLE_ORDER}{self.where(columns)}"
 
     def statements(self):
-        yield from [self.create(name, columns) for name, columns in self.tables.items()]
+        # Each commit waits for the disk, so there are few.
+        yield from ["BEGIN", *(self.create(name, columns) for name, columns in self.tables.items()), *(self.create_index() for _ in range(FIRST_INDEXES)), "COMMIT"]
         # Without a transaction, a deferred key counts at the end of each statement.
         yield from [self.change() for _ in range(4)]
         yield "BEGIN"
         for _ in range(STATEMENTS):
             yield self.change()
+            yield from [self.create_index()] if self.rng.random() < 0.04 else []
+            yield from [f"DROP INDEX i{self.rng.randrange(6)}"] if self.rng.random() < 0.04 else []
             # After OR ROLLBACK, BEGIN works. Otherwise, both programs refuse it.
             yield from [self.rng.choice(["COMMIT", "ROLLBACK", "COMMIT"])] if self.rng.random() < 0.06 else []
-            yield from ["BEGIN"] if self.rng.random() < 0.7 else []
+            yield from ["BEGIN"] if self.rng.random() < 0.9 else []
         yield from ["COMMIT", "ROLLBACK", "BEGIN"]
         for name in self.rng.sample(list(self.tables), len(self.tables)):
             yield f"DROP TABLE {name}"
@@ -150,7 +208,7 @@ def compare(folder, name, statements, dump, start_in_sqlite=0):
         run([*sqlite_shell, str(theirs)], [KEEP_KEYS, *statements[:start_in_sqlite]])
         shutil.copyfile(theirs, ours)
     else:
-        subprocess.run([programs.bqlite, "create", str(folder), ours.name], check=True, capture_output=True)
+        programs.create(ours)
     script = [sql for statement in statements[start_in_sqlite:] for sql in (statement, *dump)]
     one, our_errors = run([programs.bqlite, "shell", str(ours)], ["SELECT 1", *script])
     other, their_errors = run([*sqlite_shell, str(theirs)], [KEEP_KEYS, *script])
@@ -158,6 +216,19 @@ def compare(folder, name, statements, dump, start_in_sqlite=0):
     created = [sql for sql in statements if sql.startswith("CREATE")]
     for number, sql in enumerate(script, 1):
         reason, wanted = our_errors.get(number), their_errors.get(number)
+        if reason and reason.startswith("foreign key mismatch"):
+            # sqlite3 notices this only if a statement needs the key. bqlite looks at all keys of the table first.
+            counts["files with a foreign key mismatch"] += 1
+            break
+        if wanted and wanted.startswith("database disk image is malformed"):
+            # INSERT OR REPLACE of sqlite3 3.54 can damage its own file if an index has the INTEGER PRIMARY KEY in it.
+            counts["files that sqlite3 damaged"] += 1
+            break
+        if sql.startswith("UPDATE") and (reason is None or reason.startswith("FOREIGN KEY")) and wanted and wanted.startswith("UNIQUE") and "REPLACE" in sql + str(created):
+            # After REPLACE deleted a row that others can refer to, sqlite3 looks for equal values again. If a key that is not
+            # the rowid is set to what it was, it finds the row itself. integrity_check says below if two rows are equal.
+            counts["files where sqlite3 finds the row itself"] += 1
+            break
         same = one[number] == other[number] and (reason is None) == (wanted is None)
         if wanted and wanted.startswith(RULES):
             same = same and reason.startswith(wanted)
@@ -180,7 +251,7 @@ def compare(folder, name, statements, dump, start_in_sqlite=0):
 def compare_random(folder, seed):
     writer = Writer(seed)
     statements = list(writer.statements())
-    return compare(folder, f"random {seed}", statements, writer.dump(), start_in_sqlite=len(writer.tables) + 4 if seed % 2 else 0)
+    return compare(folder, f"random {seed}", statements, writer.dump(), start_in_sqlite=len(writer.tables) + FIRST_INDEXES + 6 if seed % 2 else 0)
 
 
 def compare_wrong_row(folder):
@@ -233,6 +304,11 @@ CASES = {
         "CREATE TABLE a(id INTEGER PRIMARY KEY)", "CREATE TABLE b(x NOT NULL REFERENCES a ON DELETE SET NULL, y REFERENCES a ON DELETE CASCADE)", "INSERT INTO a VALUES (1), (2)", "INSERT INTO b VALUES (1, 1)", "DELETE FROM a WHERE id = 1",
         "DROP TABLE b", "CREATE TABLE b(y REFERENCES a ON DELETE CASCADE, x NOT NULL REFERENCES a ON DELETE SET NULL)", "INSERT INTO b VALUES (2, 2)", "DELETE FROM a",
     ],
+    "an action that takes the value of the new row": [
+        "CREATE TABLE a(id INTEGER PRIMARY KEY, u UNIQUE, x DEFAULT 5 UNIQUE REFERENCES a ON DELETE SET DEFAULT)", "INSERT INTO a VALUES (5, 5, NULL), (1, 1, NULL), (2, 2, 1)",
+        # REPLACE deletes row 1, so x of row 2 becomes 5 after sqlite3 found no other 5.
+        "INSERT OR REPLACE INTO a VALUES (9, 1, 5)", "UPDATE OR REPLACE a SET u = 1, x = 5 WHERE id = 5", "UPDATE a SET x = NULL WHERE id = 2", "INSERT OR REPLACE INTO a VALUES (9, 1, 5)",
+    ],
     "a deferred key": [
         "CREATE TABLE a(id INTEGER PRIMARY KEY)", "CREATE TABLE b(x REFERENCES a DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO b VALUES (1)", "BEGIN", "INSERT INTO b VALUES (1), (2)", "COMMIT", "INSERT INTO a VALUES (1)", "COMMIT",
         "INSERT INTO a VALUES (2)", "COMMIT", "BEGIN", "DELETE FROM a", "INSERT INTO a VALUES (1), (1)", "COMMIT", "DROP TABLE a", "COMMIT", "DROP TABLE b", "COMMIT",
@@ -251,8 +327,8 @@ CASES = {
         *[f"UPDATE OR IGNORE a SET id = 1, i = 'x'{more} WHERE id = 2" for more in ("", ", c = 3")], "UPDATE OR IGNORE a SET id = 100 WHERE id = 1", "UPDATE a SET c = 7, i = 'x'", "UPDATE a SET i = 'x', c = NULL",
     ],
     "text for an integer in a STRICT table": [
-        "CREATE TABLE a(i INTEGER, r REAL, t TEXT, b BLOB, x ANY) STRICT",
-        *[f"INSERT{word} INTO a({column}) VALUES ({value})" for word in ("", " OR IGNORE") for column in "irtbx" for value in ("'12'", "'12abc'", "5.0", "5.5", "7", "X'31'", "' 3 '", "NULL")],
+        "CREATE TABLE a(i INTEGER, r REAL, t TEXT, b BLOB, x ANY) STRICT", "BEGIN",
+        *[f"INSERT{word} INTO a({column}) VALUES ({value})" for word in ("", " OR IGNORE") for column in "irtbx" for value in ("'12'", "'12abc'", "5.0", "5.5", "7", "X'31'", "' 3 '", "NULL")], "COMMIT",
     ],
 }
 
@@ -269,7 +345,7 @@ def compare_case(folder, name):
 def compare_times(folder):
     """CURRENT_TIMESTAMP and its relatives, as a default and in a query. Both programs run in the same few seconds."""
     db = folder / "times.db"
-    subprocess.run([programs.bqlite, "create", str(folder), db.name], check=True, capture_output=True)
+    programs.create(db)
     programs.run_bqlite(db, "CREATE TABLE t(a, b DEFAULT CURRENT_TIMESTAMP, c DEFAULT CURRENT_DATE, d DEFAULT CURRENT_TIME); INSERT INTO t(a) VALUES (CURRENT_TIMESTAMP);")
     away = "abs(strftime('%s', {}) - strftime('%s', 'now')) < 60"
     rows = programs.sqlite(db, f"SELECT {away.format('a')}, a = b, b = c || ' ' || d FROM t;")
@@ -279,24 +355,23 @@ def compare_times(folder):
 
 def compare_files(folder):
     """Tables of sqlite3 that bqlite must not change, because it could break a rule."""
-    parent = "CREATE TABLE a(id INTEGER PRIMARY KEY, x UNIQUE, y); INSERT INTO a VALUES (1, 1, 1); CREATE TABLE p(id INTEGER PRIMARY KEY, x); INSERT INTO p VALUES (1, 1);"
+    parent = "CREATE TABLE p(id INTEGER PRIMARY KEY, x); INSERT INTO p VALUES (1, 1);"
     for number, (sql, table, reason) in enumerate([
-        ("CREATE TABLE b(x REFERENCES a(x));", "b", "REFERENCES a(x)"),
-        ("CREATE TABLE b(x, y, FOREIGN KEY (x, y) REFERENCES p(id, x));", "b", "several columns"),
-        ("CREATE TABLE b(x, y, FOREIGN KEY (x, y) REFERENCES p(id, x));", "p", "several columns"),
-        ("CREATE TABLE b(x REFERENCES p ON DELETE CASCADE, y UNIQUE);", "p", "it would have to change b too"),
+        ("CREATE TABLE b(x REFERENCES p ON DELETE CASCADE, y); CREATE INDEX i ON b(abs(y));", "p", "it would have to change b too, and bqlite cannot keep the index i up to date"),
+        ("CREATE TABLE b(x, y); CREATE INDEX i ON b(x) WHERE json_valid(y);", "b", "json_valid"),
         ("CREATE TABLE b(x PRIMARY KEY REFERENCES p) WITHOUT ROWID;", "p", "WITHOUT ROWID"),
-        ("CREATE TABLE b(x REFERENCES nobody);", "b", "nobody, which does not exist"),
+        ("CREATE TABLE b(x REFERENCES nobody);", "b", "There must be a table nobody with a PRIMARY KEY"),
+        ("CREATE TABLE b(x, y REFERENCES p(x));", "b", 'mismatch - "b" referencing "p". There must be a table p with a unique index on x'),
         ("CREATE TABLE b(x CHECK (json_valid(x)));", "b", "json_valid"),
         ("CREATE TABLE b(x DEFAULT (random()));", "b", "random"),
-        ("CREATE TABLE b(x REFERENCES p, y UNIQUE);", "p", None),
+        ("CREATE TABLE b(x REFERENCES p, y UNIQUE); CREATE INDEX i ON b(abs(y));", "p", None),
     ]):
         db = folder / f"file {number}.db"
         programs.sqlite(db, parent + sql)
         for change in (f"INSERT INTO {table}(x) VALUES (NULL);", f"DELETE FROM {table};"):
             if reason:
                 programs.refused(db, change, reason)
-                programs.refused(db, change, f"{table} is only for reading")
+                programs.refused(db, change, "" if "mismatch" in reason or "nobody" in reason else f"{table} is only for reading")
             else:
                 programs.run_bqlite(db, change)
         check(programs.sqlite(db, "PRAGMA integrity_check;") == ["ok"], "bqlite damaged a file", sql)

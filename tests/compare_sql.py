@@ -150,11 +150,10 @@ class Writer:
 
     def statements(self):
         yield self.create()
-        for _ in range(4):
-            yield self.insert()
+        yield self.insert()
         # Most statements share a transaction, because each commit waits for the disk.
         yield "BEGIN"
-        for _ in range(8):
+        for _ in range(11):
             yield self.insert()
         for number in range(STATEMENTS):
             if number == STATEMENTS // 2:
@@ -196,7 +195,7 @@ def is_known(reason, wanted):
 
 def compare(folder, seed):
     ours, theirs = folder / f"{seed}.db", folder / f"{seed}-sqlite.db"
-    subprocess.run([programs.bqlite, "create", str(folder), ours.name], check=True, capture_output=True)
+    programs.create(ours)
     bqlite_shell, sqlite_shell = [programs.bqlite, "shell"], [part for part in SQLITE if part != "-bail"]
     statements = [*Writer(seed).statements(), DUMP]
     one, our_errors = run([*bqlite_shell, str(ours)], statements)
@@ -229,7 +228,7 @@ def compare_reals(folder, seed, count):
         reals += [bits] if abs(bits) < 1e308 else []
     queries = [f"SELECT {real!r}, round({real!r}, {rng.randint(0, 9)}), CAST({real!r} AS INTEGER), CAST({real!r} AS TEXT) + 0 = {real!r}" for real in reals]
     db = folder / f"reals {seed}.db"
-    subprocess.run([programs.bqlite, "create", str(folder), db.name], check=True, capture_output=True)
+    programs.create(db)
     one, _ = run([programs.bqlite, "shell", str(db)], queries)
     other, _ = run([*SQLITE, ":memory:"], queries)
     for sql, a, b in zip(queries, one, other):

@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 6.
+Done: blocks 1 to 6, and 7a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -273,10 +273,20 @@ index on people(age):   ... | 29, rowid 7 | 30, rowid 2 | 30, rowid 9 | 31, rowi
 
 ### 7a: an index that is always right
 
+| File | Owns |
+|---|---|
+| `src/storage/balance.blood` | Splits and merges, shared by the trees of tables and of indexes |
+| `src/storage/index_tree.blood` | The entries of an index as a tree, and a cursor in both directions |
+| `src/catalog/index.blood` | What an index means, and creating and dropping it |
+| `src/exec/unique.blood` | Which rules a new row must not break, in SQLite's order |
+| `tests/compare_indexes.py` | Runs `integrity_check` after each change, in both directions |
+
 - **An index is a B-tree too,** with SQLite's index pages (kinds 2 and 10). Its key is a record: the indexed values and then the rowid. Unlike a table, its interior pages hold keys that are not repeated in a leaf.
 - **Every change of a row changes all indexes of its table** in the same transaction. `integrity_check` of sqlite3 compares tables and indexes, so it is the judge.
 - **`CREATE INDEX` and `CREATE UNIQUE INDEX`,** with `DESC`, collations, and a `WHERE` condition. `DROP INDEX`. `UNIQUE` and `PRIMARY KEY` make an index by themselves, with SQLite's names, such as `sqlite_autoindex_people_1`.
 - **A unique index allows many NULLs.** Foreign keys may now point to unique columns.
+- **Measured:** an index on 1,000,000 rows takes 0.75 seconds, against 0.24 in sqlite3. 100,000 inserts into a table with two indexes take 2.2 seconds, against 0.23. bqlite checks each page again on every visit, which is one possible reason. It was not profiled.
+- **Not covered:** `CREATE INDEX` sorts in memory, about 400 MiB for a million rows.
 
 ### 7b: queries that use an index
 

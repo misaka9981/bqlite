@@ -1,0 +1,148 @@
+namespace bqlite
+
+/// An index in the file: its entries, and what they mean.
+pub struct Index {
+    pub name: str,
+    pub columns: Vec<KeyColumn>,
+    /// Whether two rows may have the same values. NULL never counts as the same.
+    pub unique: bool,
+    /// What to do with a new row whose values are there already.
+    pub on_conflict: OnConflict,
+    /// Whether it belongs to the PRIMARY KEY of its table.
+    pub is_primary: bool,
+    /// Only the rows for which this is true have an entry.
+    pub where: Option<Expr>,
+    pub tree: IndexTree,
+    /// The rowid of the index in the list of tables.
+    listed_at: i64,
+}
+
+/// The index that a CREATE INDEX describes. It has no pages yet.
+pub fn index_of(create: CreateIndex, schema: Schema) -> Index fails { Refused } {
+    let columns = schema.key_columns(create.columns)?
+    Index {
+        name: create.name.text.clone(), columns, unique: create.unique, on_conflict: .Abort, is_primary: false, where: create.where.clone(),
+        tree: IndexTree { root: 0, order: [column.part for column in columns] }, listed_at: 0,
+    }
+}
+
+/// The index of a UNIQUE or PRIMARY KEY. SQLite counts them from 1 for each table.
+fn index_of_rule(rule: UniqueRule, number: u64, table: str) -> Index {
+    Index {
+        name: "sqlite_autoindex_${table}_$number", columns: rule.columns.clone(), unique: true, on_conflict: rule.on_conflict ?? .Abort, is_primary: rule.is_primary, where: .None,
+        tree: IndexTree { root: 0, order: [column.part for column in rule.columns] }, listed_at: 0,
+    }
+}
+
+/// The indexes of a table, in the order in which SQLite checks them: the newest first, but those with ON CONFLICT REPLACE
+/// last. REPLACE deletes other rows, so every rule that could still refuse the new row must come before it.
+/// If bqlite does not understand an index, it leaves this one out, and the table becomes read-only.
+fn Catalog.indexes(catalog: Catalog, mut schema: Schema) -> Vec<Index> {
+    let found: Vec<Index> = []
+    for i in 0..schema.uniques.len() {
+        let index = index_of_rule(schema.uniques[i], i + 1, schema.name)
+        let name = index.name.clone()
+        catalog.add_index(mut schema, mut found, name, .Some(index))
+    }
+    for listed in catalog.list {
+        // An index without SQL belongs to a UNIQUE or a PRIMARY KEY.
+        if listed.kind == "index" && !listed.sql.is_empty() && std.text.eq_ignore_ascii_case(listed.table, schema.name) { catalog.add_index(mut schema, mut found, listed.name, .None) }
+    }
+    found.reverse()
+    let ordered = [index.clone() for index in found if index.on_conflict != .Replace]
+    for index in found { if index.on_conflict == .Replace { ordered.push(index.clone()) } }
+    ordered
+}
+
+/// Finds the pages of an index and adds it to the others. Without `known`, the CREATE INDEX in the list says what it is.
+fn Catalog.add_index(catalog: Catalog, mut schema: Schema, mut found: Vec<Index>, name: str, known: Option<Index>) {
+    try {
+        let .Some(listed) = catalog.find_listed("index", name) else { fail Refused { reason: "it is missing in the list of tables" } }
+        let index = if known is .Some(index) { index.clone() } else {
+            let .Some(.CreateIndex(create)) = parse(listed.sql)? else { fail Refused { reason: "it has no CREATE INDEX" } }
+            index_of(create, schema)?
+        }
+        catalog.place(mut index, listed)?
+        found.push(index)
+    } catch {
+        Refused { reason } => { if schema.read_only.is_none() { schema.read_only = .Some("bqlite cannot keep the index $name up to date: $reason") } },
+    }
+}
+
+fn Catalog.place(catalog: Catalog, mut index: Index, listed: Listed) fails { Refused } {
+    if listed.page < 2 || listed.page > catalog.page_count { fail Refused { reason: "it has no page in the file" } }
+    index.tree.root = listed.page.to_u32()
+    index.listed_at = listed.rowid
+    catalog.choose_order(mut index)
+}
+
+/// Files in the first schema format of SQLite ignore the word DESC.
+fn Catalog.choose_order(catalog: Catalog, mut index: Index) {
+    if catalog.format < 4 { for part in mut index.tree.order { part.descending = false } }
+}
+
+fn Catalog.find_listed(catalog: Catalog, kind: str, name: str) -> Option<Listed> {
+    for listed in catalog.list { if listed.kind == kind && std.text.eq_ignore_ascii_case(listed.name, name) { return .Some(listed.clone()) } }
+    .None
+}
+
+/// Finds the table that an index belongs to, and the name of the index. `None` if there is no such index.
+pub fn Catalog.table_of_index(catalog: Catalog, name: str) -> Option<str> fails { Refused } {
+    let .Some(listed) = catalog.find_listed("index", name) else { return .None }
+    if listed.sql.is_empty() { fail Refused { reason: "the index ${listed.name} belongs to a UNIQUE or PRIMARY KEY of ${listed.table}, so it cannot be dropped" } }
+    .Some(listed.table)
+}
+
+/// The entry that a row has in this index: its values and its rowid.
+pub fn Index.entry(index: Index, schema: Schema, row: Row) -> Vec<Value> {
+    let entry = [schema.columns[column.at].stored(row.values[column.at]) for column in index.columns]
+    entry.push(.Integer(row.rowid))
+    entry
+}
+
+/// The rowid of a row with these values, if there is one besides row `own`. The key has the values of the first columns.
+pub fn Index.find(index: Index, mut pager: Pager, key: [Value], own: Option<i64>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // Two NULLs are not equal, so nothing equals a key with NULL.
+    if (key.any { value => value is .Null }) { return .None }
+    let cursor = index.tree.entries(mut pager, key, .Before, .Forward)?
+    while cursor.next(mut pager)? is .Some(entry) {
+        if compare_keys(key, entry, index.tree.order) != .Equal { return .None }
+        if entry[entry.len() - 1] is .Integer(rowid) && own != .Some(rowid) { return .Some(rowid) }
+    }
+    .None
+}
+
+/// The message of SQLite when two rows have the same values.
+pub fn Index.failure(index: Index, schema: Schema) -> str {
+    "UNIQUE constraint failed: ${std.text.join(["${schema.name}.${schema.columns[column.at].name}" for column in index.columns], ", ")}"
+}
+
+// The operations that change something need `Pager.start_writing` before, as in table.blood.
+
+/// Adds an index with these entries to the file. This also puts them in order.
+pub fn create_index(mut pager: Pager, table: Table, mut index: Index, sql: str, move entries: Vec<Vec<Value>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    entries.sort_by { a, b => compare_keys(a, b, index.tree.order) }
+    for i in 1..entries.len() {
+        let key = entries[i].view_of()[..index.columns.len()]
+        if index.unique && compare_keys(key, entries[i - 1], index.tree.order) == .Equal && !(key.any { value => value is .Null }) { fail Refused { reason: index.failure(table.schema) } }
+    }
+    index.tree.root = new_tree(mut pager, true)?
+    index.tree.fill(mut pager, entries)?
+    add_to_list(mut pager, "index", index.name, table.schema.name, index.tree.root, .Text(sql.clone()))?
+    count_schema_change(mut pager)?
+}
+
+/// Removes an index and gives back its pages.
+pub fn Index.drop(index: Index, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    free_tree(mut pager, index.tree.root, true)?
+    let _ = LIST.delete(mut pager, index.listed_at)?
+    count_schema_change(mut pager)?
+}
+
+/// Adds the entry of a new row.
+pub fn Index.insert(index: Index, mut pager: Pager, entry: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved { index.tree.insert(mut pager, entry)? }
+
+/// Removes the entry of a row that is gone.
+pub fn Index.delete(index: Index, mut pager: Pager, entry: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    if !index.tree.delete(mut pager, entry)? { fail Refused { reason: "the file is damaged: the index ${index.name} does not have the entry of row ${entry[entry.len() - 1]}" } }
+}

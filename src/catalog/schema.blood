@@ -9,6 +9,8 @@ pub struct Schema {
     /// What to do with a new row if its rowid is taken.
     pub on_taken_rowid: OnConflict,
     pub checks: Vec<Check>,
+    /// The rules UNIQUE and PRIMARY KEY, except INTEGER PRIMARY KEY. Each one has an index. See `Table.indexes`.
+    pub uniques: Vec<UniqueRule>,
     /// Why bqlite must not change the table: it could break a rule that it does not check.
     pub read_only: Option<str>,
 }
@@ -25,6 +27,17 @@ pub struct Column {
     pub only: Option<str>,
 }
 
+/// The values of these columns together must not come twice.
+pub struct UniqueRule {
+    pub columns: Vec<KeyColumn>,
+    pub on_conflict: Option<OnConflict>,
+    pub is_primary: bool,
+}
+
+/// One column of an index. `at` is its position in the table.
+@derive(Copy, Eq)
+pub struct KeyColumn { pub at: u64, pub part: KeyPart }
+
 /// A foreign key, as the child table declares it: each value of the child must be a key of a row in the parent table.
 pub struct KeyRule {
     pub child: str,
@@ -34,12 +47,14 @@ pub struct KeyRule {
 
 /// Refuses a table that bqlite cannot even read.
 pub fn schema_of(create: CreateTable) -> Schema fails { Refused } {
-    let schema = Schema { name: create.name.text.clone(), columns: [], rowid_column: .None, on_taken_rowid: .Abort, checks: [], read_only: .None }
+    let schema = Schema { name: create.name.text.clone(), columns: [], rowid_column: .None, on_taken_rowid: .Abort, checks: [], uniques: [], read_only: .None }
     let primary_keys: u64 = 0
     for def in create.columns { for constraint in def.constraints { if constraint is .PrimaryKey { .. } { primary_keys += 1 } } }
     for constraint in create.constraints { if constraint is .PrimaryKey { .. } { primary_keys += 1 } }
     if primary_keys > 1 { fail Refused { reason: "table ${schema.name} has more than one primary key" } }
-    for def in create.columns { schema.add_column(def, create.strict)? }
+    let in_columns: Vec<UniqueRule> = []
+    for def in create.columns { schema.add_column(def, create.strict, mut in_columns)? }
+    for rule in in_columns { schema.add_unique(rule)? }
     for constraint in create.constraints {
         match constraint {
             .PrimaryKey { columns, autoincrement, on_conflict } if columns.len() == 1 && is_integer(create, columns[0].column) => {
@@ -47,18 +62,22 @@ pub fn schema_of(create: CreateTable) -> Schema fails { Refused } {
                 schema.on_taken_rowid = on_conflict ?? .Abort
                 if autoincrement { schema.forbid("AUTOINCREMENT") }
             }
-            .PrimaryKey { .. } => schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY"),
-            .Unique { .. } => schema.forbid("UNIQUE"),
+            .PrimaryKey { columns, on_conflict, .. } => schema.add_unique(UniqueRule { columns: schema.key_columns(columns)?, on_conflict, is_primary: true })?,
+            .Unique { columns, on_conflict } => schema.add_unique(UniqueRule { columns: schema.key_columns(columns)?, on_conflict, is_primary: false })?,
             .Check(check) => schema.checks.push(check.clone()),
             // See `CreateTable.foreign_keys`.
             .ForeignKey { .. } => {}
         }
     }
+    if create.strict {
+        // Other tables allow NULL in a primary key, because an old version of SQLite had this error.
+        for rule in schema.uniques { for column in rule.columns { if rule.is_primary && schema.columns[column.at].not_null.is_none() { schema.columns[column.at].not_null = .Some(.Abort) } } }
+    }
     if create.without_rowid { fail Refused { reason: "bqlite does not support WITHOUT ROWID, which ${schema.name} has" } }
     schema
 }
 
-fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool) fails { Refused } {
+fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool, mut uniques: Vec<UniqueRule>) fails { Refused } {
     let is_any = strict && std.text.eq_ignore_ascii_case(def.type_name, "ANY")
     let affinity: Affinity = if def.type_name.is_empty() || is_any { .Blob } else { affinity_of(def.type_name) }
     let column = Column { name: def.name.text.clone(), affinity, collation: .Binary, default: .None, not_null: .None, only: .None }
@@ -78,9 +97,9 @@ fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool) fails { R
                 if autoincrement { schema.forbid("AUTOINCREMENT") }
                 schema.on_taken_rowid = on_conflict ?? .Abort
             }
-            .PrimaryKey { .. } => schema.forbid("PRIMARY KEY, except as INTEGER PRIMARY KEY"),
+            .PrimaryKey { descending, on_conflict, .. } => uniques.push(UniqueRule { columns: [KeyColumn { at: schema.columns.len(), part: KeyPart { collation: .Binary, descending } }], on_conflict, is_primary: true }),
             .NotNull(on_conflict) => column.not_null = .Some(on_conflict ?? .Abort),
-            .Unique(_) => schema.forbid("UNIQUE"),
+            .Unique(on_conflict) => uniques.push(UniqueRule { columns: [KeyColumn { at: schema.columns.len(), part: KeyPart { collation: .Binary, descending: false } }], on_conflict, is_primary: false }),
             .Check(check) => schema.checks.push(check.clone()),
             // See `CreateTable.foreign_keys`.
             .References(_) => {}
@@ -89,7 +108,33 @@ fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool) fails { R
             .Generated { .. } => fail Refused { reason: "bqlite does not support computed columns such as ${schema.name}.${column.name}" },
         }
     }
+    // COLLATE can come after UNIQUE.
+    for rule in mut uniques { for part in mut rule.columns { if part.at == schema.columns.len() { part.part.collation = column.collation } } }
     schema.columns.push(move column)
+}
+
+/// The columns of an index. One without COLLATE has the collation of its column.
+pub fn Schema.key_columns(schema: Schema, columns: Vec<IndexedColumn>) -> Vec<KeyColumn> fails { Refused } {
+    let found: Vec<KeyColumn> = []
+    for column in columns {
+        let .Some(at) = schema.find_column(column.column.text) else { fail Refused { reason: "table ${schema.name} has no column named ${column.column.text}" } }
+        let collation = if column.collation is .Some(name) { collation_named(name.text)? } else { schema.columns[at].collation }
+        found.push(KeyColumn { at, part: KeyPart { collation, descending: column.descending } })
+    }
+    found
+}
+
+/// Two rules for the same columns share one index, as in SQLite. So `a UNIQUE PRIMARY KEY` has one index, not two.
+fn Schema.add_unique(mut schema: Schema, rule: UniqueRule) fails { Refused } {
+    for known in mut schema.uniques {
+        // The word DESC does not matter for the values that are allowed.
+        if [(column.at, column.part.collation) for column in known.columns] != [(column.at, column.part.collation) for column in rule.columns] { continue }
+        if known.on_conflict.is_some() && rule.on_conflict.is_some() && known.on_conflict != rule.on_conflict { fail Refused { reason: "conflicting ON CONFLICT clauses specified for the same columns of ${schema.name}" } }
+        if known.on_conflict.is_none() { known.on_conflict = rule.on_conflict }
+        known.is_primary = known.is_primary || rule.is_primary
+        return
+    }
+    schema.uniques.push(rule.clone())
 }
 
 /// The foreign keys of a table, in the order of the text.
@@ -134,6 +179,17 @@ pub fn Column.plain_default(column: Column) -> Option<Value> {
     let .Some(v) = plain_value(e) else { return .None }
     .Some(column.affinity.convert(v))
 }
+
+/// A value of the column as the file stores it. An integer takes less room than a real, and `Column.loaded` makes it a real again.
+pub fn Column.stored(column: Column, v: Value) -> Value {
+    if column.affinity == .Real && v is .Real(r) && r.abs() < 140737488355328.0 && r.to_bits() != (-0.0f64).to_bits() {
+        if exact_integer(r) is .Some(n) { return .Integer(n) }
+    }
+    v.clone()
+}
+
+/// The value that the file stores as `v`.
+pub fn Column.loaded(column: Column, move v: Value) -> Value { if column.affinity == .Real && v is .Integer(n) { .Real(n.to_f64()) } else { v } }
 
 /// The position of a column. Upper and lower case count as the same name.
 pub fn Schema.find_column(schema: Schema, name: str) -> Option<u64> {

@@ -20,11 +20,20 @@ test "CREATE TABLE says what each column means" {
 test "only INTEGER PRIMARY KEY is the rowid" {
     let cases = [
         ("a INTEGER PRIMARY KEY", true, true), ("a INTEGER, PRIMARY KEY (a)", true, true), ("a INTEGER PRIMARY KEY AUTOINCREMENT", true, false),
-        ("a INT PRIMARY KEY", false, false), ("a INTEGER PRIMARY KEY DESC", false, false), ("a TEXT PRIMARY KEY", false, false), ("a INTEGER, b, PRIMARY KEY (a, b)", false, false),
+        ("a INT PRIMARY KEY", false, true), ("a INTEGER PRIMARY KEY DESC", false, true), ("a TEXT PRIMARY KEY", false, true), ("a INTEGER, b, PRIMARY KEY (a, b)", false, true),
     ]
     for (columns, is_rowid, can_write) in cases {
         let schema = schema_from("CREATE TABLE t($columns)")?
         assert schema.rowid_column.is_some() == is_rowid
         assert schema.read_only.is_none() == can_write
     }
+}
+
+test "UNIQUE and PRIMARY KEY have one index for the same columns" {
+    let schema = schema_from("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE COLLATE NOCASE, b, UNIQUE (b, a DESC), UNIQUE (a) ON CONFLICT IGNORE, UNIQUE (a COLLATE BINARY), UNIQUE (b DESC, a))")?
+    assert [[column.at for column in rule.columns] for rule in schema.uniques] == [[1], [2, 1], [1]]
+    assert [rule.columns[0].part.collation for rule in schema.uniques] == [Collation.NoCase, .Binary, .Binary]
+    assert schema.uniques[1].columns[1].part.descending
+    assert schema.uniques[0].on_conflict == .Some(.Ignore)
+    assert try { let _ = schema_from("CREATE TABLE t(a UNIQUE ON CONFLICT FAIL, UNIQUE (a) ON CONFLICT IGNORE)")?; false } catch { Refused { .. } => true }
 }

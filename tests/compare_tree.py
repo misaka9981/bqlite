@@ -46,6 +46,10 @@ def unit_test_tree(db):
     check(rows == db.with_suffix(".txt").read_text().splitlines(), f"sqlite3 reads other rows in {db}")
 
 
+def unit_test_trees(folder):
+    programs.run_together([(unit_test_tree, db) for db in programs.unit_test_files(folder, "BQLITE_TREES", "random inserts and deletes keep a tree") if db.suffix == ".db"])
+
+
 # --- Both programs change one table ---
 
 
@@ -269,11 +273,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bqlite-tree-") as path:
         folder = pathlib.Path(path)
         programs.build(folder)
-        jobs = [(append_many, folder), (million_rows, folder), (open_during_changes, folder)]
+        # The slowest come first, so that none of them is left alone at the end.
+        jobs = [(unit_test_trees, folder / "trees"), (append_many, folder), (million_rows, folder), (open_during_changes, folder)]
         jobs += [(take_turns, folder, shape, order) for shape in SHAPES for order in ORDERS]
         jobs += [(many_tables, folder, shape) for shape in SHAPES[:4]]
         jobs += [(damaged, folder, seed) for seed in range(8)]
-        jobs += [(unit_test_tree, db) for db in programs.unit_test_files(folder / "trees", "BQLITE_TREES", "random inserts and deletes keep a tree") if db.suffix == ".db"]
         programs.run_together(jobs)
     for shape in SHAPES[:2]:
         for who in ("bqlite", "sqlite3", "page 1"):

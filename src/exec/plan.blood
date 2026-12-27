@@ -40,11 +40,11 @@ pub struct Planner {
     /// The scope of the outermost query first, and the current one last.
     pub scopes: Vec<Scope>,
     pub queries: Vec<Subquery>,
-    /// What CURRENT_TIMESTAMP means. It is the same for all rows of a statement.
-    pub now: std.time.DateTime,
+    /// What CURRENT_TIMESTAMP means. It is the same for all rows of a statement. `None` in the condition of an index.
+    pub now: Option<std.time.DateTime>,
 }
 
-pub fn Planner.new(move catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now } }
+pub fn Planner.new(move catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now) } }
 
 pub fn Planner.finish(move p: Planner, move top: Operator) -> Plan { Plan { top, queries: p.queries } }
 

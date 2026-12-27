@@ -1,0 +1,279 @@
+namespace bqlite
+
+/// Walks the tree of an index and checks what sqlite3 checks: no empty page below the root, all leaf pages on one level, and
+/// each page used once. The entries come in the order of the tree.
+priv struct IndexShape { levels: u64, pages: Vec<u32>, entries: Vec<Vec<Value>>, in_interior: u64 }
+
+priv fn walk_index(mut db: Pager, tree: IndexTree, number: u32, level: u64, mut shape: IndexShape) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    shape.pages.push(number)
+    let page = Page.load(db.read_page(number)?, 0, db.header.reserved.to_u64())?
+    assert page.of_index
+    assert page.len() > 0 || level == 1
+    for i in 0..page.len() {
+        if !page.is_leaf() { walk_index(mut db, tree, page.child(i), level + 1, mut shape)?; shape.in_interior += 1 }
+        for overflow in db.read_overflow(page.cell(i)?)?.pages { shape.pages.push(overflow) }
+        shape.entries.push(db.entry(page, i, tree.order.len())?)
+    }
+    if !page.is_leaf() { return walk_index(mut db, tree, page.child(page.len()), level + 1, mut shape)? }
+    assert shape.levels == 0 || shape.levels == level
+    shape.levels = level
+}
+
+/// Checks the tree against the entries that it must have, and that no page of the file got lost.
+priv fn check_index(mut db: Pager, tree: IndexTree, expected: Vec<Vec<Value>>) -> IndexShape needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
+    walk_index(mut db, tree, tree.root, 1, mut shape)?
+    assert shape.entries == expected
+    let used: Set<u32> = Set.new<u32>()
+    for number in shape.pages { assert used.insert(number) }
+    assert used.len() + 1 + db.header.free_pages.to_u64() == db.header.page_count.to_u64()
+    shape
+}
+
+priv fn entries_from(mut db: Pager, tree: IndexTree, key: Vec<Value>, side: Side, direction: Direction) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let cursor = tree.entries(mut db, key, side, direction)?
+    let found: Vec<Vec<Value>> = []
+    while cursor.next(mut db)? is .Some(entry) { found.push(entry) }
+    found
+}
+
+/// The number of entries before a key, or before and equal to it.
+priv fn count_before(entries: Vec<Vec<Value>>, key: Vec<Value>, side: Side, order: Vec<KeyPart>) -> u64 {
+    let place: u64 = 0
+    while place < entries.len() && { let found = compare_keys(key, entries[place], order); found == .Greater || side == .After && found == .Equal } { place += 1 }
+    place
+}
+
+/// Few different values, so that many entries differ only in their rowid. Some are several pages long.
+priv fn random_key(mut rng: std.rand.Rng, page_size: u64) -> Vec<Value> {
+    let first: Value = match rng.below(8) {
+        0 => .Null,
+        1 => .Integer(rng.below(3).to_i64()),
+        2 => .Real(rng.below(3).to_f64() / 2.0),
+        3 => .Text(["a", "A", "b", "B ", "b", ""][rng.below(6)].repeat(1 + rng.below(3))),
+        4 => .Text(["x", "X"][rng.below(2)].repeat(rng.below(3) / 2 * rng.below(3 * page_size))),
+        5 => .Blob(std.rand.stream_bytes(rng.next(), rng.below(page_size / 5))),
+        _ => .Text("k${rng.below(1000)}".repeat(1 + rng.below(page_size / 40))),
+    }
+    [first, .Integer(rng.below(4).to_i64())]
+}
+
+@derive(Copy)
+enum DeleteOrder { Ascending, Descending, Random }
+
+/// Changes an index at random and compares it with a sorted list. Returns the most levels.
+priv fn random_index(page_size: u32, reserved: u8, move order: Vec<KeyPart>, seed: u64, how: DeleteOrder) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused, NotFound } {
+    let rng = std.rand.seeded(seed)
+    let db = new_tree_file(page_size, reserved)?
+    defer db.close()
+    let tree = IndexTree { root: new_tree(mut db, true)?, order }
+    let expected: Vec<Vec<Value>> = []
+    let most_levels: u64 = 0
+    let next: i64 = 0
+    for (steps, inserts) in [(700u64, 9u64), (300, 3), (300, 7), (100000, 0)] {
+        for step in 0..steps {
+            if rng.below(10) < inserts {
+                next += 1
+                let entry = random_key(mut rng, page_size.to_u64())
+                entry.push(.Integer(next))
+                expected.insert(count_before(expected, entry, .Before, tree.order), entry.clone())?
+                tree.insert(mut db, entry)?
+            } else if !expected.is_empty() {
+                let at = if inserts > 0 || how is .Random { rng.below(expected.len()) } else if how is .Ascending { 0 } else { expected.len() - 1 }
+                let gone = expected.remove(at)?
+                assert tree.delete(mut db, gone)?
+                assert !tree.delete(mut db, gone)?
+            } else { break }
+            if step % 16 != 0 && expected.len() > 3 { continue }
+            most_levels = std.num.max(most_levels, check_index(mut db, tree, expected)?.levels)
+            // From a place next to a key, in both directions. The key can have the first value only, and can be missing.
+            let key = random_key(mut rng, page_size.to_u64())
+            if rng.below(2) == 0 { key.truncate(1) }
+            if rng.below(2) == 0 && !expected.is_empty() { key[0] = expected[rng.below(expected.len())][0].clone() }
+            let side = if rng.below(2) == 0 { Side.Before } else { Side.After }
+            let place = count_before(expected, key, side, tree.order)
+            assert entries_from(mut db, tree, key, side, .Forward)? == expected.slice(place, expected.len())
+            let before = expected.slice(0, place)
+            before.reverse()
+            assert entries_from(mut db, tree, key, side, .Backward)? == before
+        }
+    }
+    assert expected.is_empty()
+    assert check_index(mut db, tree, [])?.levels == 1
+    most_levels
+}
+
+test "random inserts and deletes keep an index equal to a sorted list" {
+    let orders: Vec<Vec<KeyPart>> = [
+        [KeyPart { collation: .Binary, descending: false }, KeyPart { collation: .Binary, descending: false }],
+        [KeyPart { collation: .NoCase, descending: true }, KeyPart { collation: .Binary, descending: false }],
+        [KeyPart { collation: .Rtrim, descending: false }, KeyPart { collation: .Binary, descending: true }],
+    ]
+    for (page_size, reserved) in [(512u32, 0u8), (512, 32), (1024, 0), (4096, 12), (65536, 0)] {
+        let most_levels: u64 = 0
+        for seed in 0..3 {
+            let how = match seed { 0 => DeleteOrder.Ascending, 1 => DeleteOrder.Descending, _ => DeleteOrder.Random }
+            most_levels = std.num.max(most_levels, provide { std.sys.MemFs } { random_index(page_size, reserved, orders[seed].clone(), seed, how)? })
+        }
+        dbg("index with pages of $page_size bytes, $reserved reserved: most levels $most_levels")
+        assert page_size > 512 || most_levels >= 3
+    }
+}
+
+const PLAIN: KeyPart = KeyPart { collation: .Binary, descending: false }
+
+test "an index filled at once has full pages, and works like one that grew" {
+    for (page_size, size, levels) in [(512u32, 0u64, 1u64), (512, 1, 1), (512, 3000, 3), (4096, 20000, 2)] {
+        provide { std.sys.MemFs } {
+            let db = new_tree_file(page_size, 0)?
+            defer db.close()
+            let tree = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
+            // Each value comes four times.
+            let entries: Vec<Vec<Value>> = [[.Text("name ${100000 + i / 4}"), .Integer(i.to_i64())] for i in 0..size]
+            tree.fill(mut db, entries)?
+            let shape = check_index(mut db, tree, entries)?
+            assert shape.levels == levels
+            // An entry takes 18 to 20 bytes, a position 2, and a page above the leaves little.
+            assert shape.pages.len() * page_size.to_u64() <= size * 24 + 2 * page_size.to_u64()
+            for i in 0..size { if i % 3 > 0 { assert tree.delete(mut db, entries[i])? } }
+            let rest = [entries[i].clone() for i in 0..size if i % 3 == 0]
+            let _ = check_index(mut db, tree, rest)?
+        }
+    }
+}
+
+test "an entry above the leaf pages can be deleted" {
+    provide { std.sys.MemFs } {
+        let db = new_tree_file(512, 0)?
+        defer db.close()
+        let tree = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
+        // Short and long entries take turns, so the entry that moves up is often longer than the one that goes.
+        let entries: Vec<Vec<Value>> = [[.Text("${10000 + i}${"x".repeat(if i % 2 == 0 { 0 } else { 90 })}"), .Integer(i)] for i in 0i64..1500]
+        for entry in entries { tree.insert(mut db, entry)? }
+        let moved: u64 = 0
+        while !entries.is_empty() {
+            // The first entry of the root always leaves.
+            let root = Page.load(db.read_page(tree.root)?, 0, 0)?
+            let gone = db.entry(root, root.len() / 2, 1)?
+            if !root.is_leaf() { moved += 1 }
+            let at = count_before(entries, gone, .Before, tree.order)
+            assert entries.remove(at)? == gone
+            assert tree.delete(mut db, gone)?
+            if entries.len() % 10 == 0 { let _ = check_index(mut db, tree, entries)? }
+        }
+        assert moved > 1000
+    }
+}
+
+test "a search in an index reads one page per level" {
+    provide { std.sys.MemFs } {
+        let db = new_tree_file(4096, 0)?
+        defer db.close()
+        let tree = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
+        tree.fill(mut db, [[.Integer(i * 2), .Integer(i)] for i in 0i64..100000])?
+        db.pages_used = 0
+        let cursor = tree.entries(mut db, [.Integer(77777)], .Before, .Forward)?
+        assert cursor.next(mut db)? == .Some([.Integer(77778), .Integer(38889)])
+        assert db.pages_used == 3
+    }
+}
+
+// --- Damaged indexes ---
+
+/// A file with a table on page 2 and an index of three levels on page 3.
+priv fn make_index_file() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let db = new_tree_file(512, 0)?
+    defer db.close()
+    let _ = run(mut db, "CREATE TABLE t(a TEXT)")?
+    let _ = run(mut db, "CREATE INDEX i ON t(a)")?
+    db.start_writing()?
+    let table = read_catalog(mut db)?.open("t")?
+    for i in 0i64..500 {
+        let row = Row { rowid: i, values: [.Text("${10000 + i * 7 % 500}".repeat(if i == 300 { 300 } else { 5 }))] }
+        table.indexes[0].tree.insert(mut db, [row.values[0].clone(), .Integer(i)])?
+        assert table.insert(mut db, row)?
+    }
+    assert table.indexes[0].tree.root == 3
+    db.commit()?
+    std.bytes.Bytes.from_vec(std.sys.Fs.read(TREE_DB)?)
+}
+
+/// Uses the index of a file with these bytes. Returns the reason if this was refused.
+priv fn try_on_index(bytes: std.bytes.Bytes, what: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(TREE_DB, bytes.view_of().to_vec())?
+    let db = Pager.open(TREE_DB)?
+    defer db.close()
+    try {
+        db.begin()?
+        match what {
+            0 => { let _ = entries_from(mut db, IndexTree { root: 3, order: [PLAIN] }, [], .Before, .Forward)? }
+            1 => { let _ = entries_from(mut db, IndexTree { root: 3, order: [PLAIN] }, [], .After, .Backward)? }
+            2 => { let _ = run(mut db, "DELETE FROM t WHERE rowid % 3")? }
+            3 => { let _ = run(mut db, "INSERT INTO t SELECT a || 'x' FROM t")? }
+            _ => { let _ = run(mut db, "DROP INDEX i")? }
+        }
+        db.commit()?
+        "worked"
+    } catch {
+        Refused { reason } => reason,
+        _ => ?
+    }
+}
+
+test "a damaged index is refused" {
+    provide { std.sys.MemFs } {
+        let good = make_index_file()?
+        for what in 0..5 { assert try_on_index(good, what)? == "worked" }
+        let root = page_of(good, 3)?
+        let first = root.child(0)
+        let middle = page_of(good, first)?
+        let leaf = middle.child(0)
+        let (root_first, first_first, first_second) = (place(3) + root.cell(0)?.from, place(first) + middle.cell(0)?.from, place(first) + middle.cell(1)?.from)
+        let cases: Vec<(u64, u32, str)> = [
+            (root_first, 3, "is below itself"), (first_first, 3, "is below itself"), (root_first, 0, "does not exist"), (root_first, 9999, "does not exist"),
+            (root_first, 2, "belongs to a table"), (root_first, leaf, "not all on one level"), (first_second, leaf, "not in order"),
+            (root_first + 4, 0x03000000, "is damaged"), (place(leaf), 0x0D000000, "is damaged"),
+        ]
+        for (at, value, reason) in cases {
+            let bytes = good.clone()
+            bytes.put_u32_be(at, value)
+            // Backwards, a page that comes twice is not always noticed, but the scan ends.
+            if reason == "not in order" { let _ = try_on_index(bytes, 1)? }
+            for what in if reason == "not in order" { 0..1 } else { 0..2 } {
+                let answer = try_on_index(bytes, what)?
+                if !answer.contains(reason) { dbg("at $at, value $value: $answer") }
+                assert answer.contains(reason)
+            }
+            for what in 2..5 { let _ = try_on_index(bytes, what)? }
+        }
+        // An index without an entry for a row, as another program with an error could leave it.
+        let bytes = good.clone()
+        let lowest = page_of(good, leaf)?
+        lowest.remove(1)?
+        bytes.copy_from_slice(place(leaf), lowest.bytes, 0, 512)
+        assert try_on_index(bytes, 2)?.contains("does not have the entry of row 143")
+    }
+}
+
+test "random damage of an index never stops the program" {
+    provide { std.sys.MemFs } {
+        let good = make_index_file()?
+        let (worked, refused): (u64, u64) = (0, 0)
+        for seed in 0..300 {
+            let rng = std.rand.seeded(seed)
+            let bytes = good.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = 1024 + rng.below(good.len() - 1028)
+                match rng.below(3) {
+                    0 => bytes.set(at, rng.below(256).to_u8()),
+                    1 => bytes.put_u32_be(at, 1 + rng.below(good.len() / 512).to_u32()),
+                    _ => bytes.set(at / 512 * 512 + rng.below(16), rng.below(256).to_u8()),
+                }
+            }
+            for what in 0..5 { if try_on_index(bytes, what)? == "worked" { worked += 1 } else { refused += 1 } }
+        }
+        dbg("random damage of an index: worked=$worked refused=$refused")
+        assert worked > 100
+        assert refused > 100
+    }
+}

@@ -66,12 +66,16 @@ priv enum Change {
     Split,
     /// Deletes rows until three leaf pages become two.
     Merge,
-    /// Makes 120 rows on about 20 pages longer, so that they need more pages.
+    /// Makes 60 rows on about 10 pages longer, so that they need more pages.
     UpdateAll,
     /// Gives these pages back, and the chain of a long row too.
     DropTable,
     /// Deletes a parent, and ON DELETE CASCADE deletes its 40 children from another table.
     Cascade,
+    /// Builds an index on 60 rows. One of its keys needs pages of its own.
+    CreateIndex,
+    /// Moves the 60 rows in two indexes.
+    UpdateIndexes,
 }
 
 const PEOPLE: Tree = Tree { root: 2 }
@@ -87,11 +91,12 @@ priv fn make_before(change: Change) needs { std.sys.Fs } fails { std.sys.IoError
     make_school()?
     if change is .School { return }
     if change is .Cascade { return make_families()? }
+    if change is .CreateIndex | .UpdateIndexes { return make_indexed(change is .UpdateIndexes)? }
     let db = Pager.open(SCHOOL)?
     defer db.close()
     db.begin()?
     if change is .UpdateAll | .DropTable {
-        for i in 1i64..=120 { let _ = insert(mut db, "people", [.Text("x".repeat(if i == 60 { 9000 } else { 600 })), .Integer(i)])? }
+        for i in 1i64..=60 { let _ = insert(mut db, "people", [.Text("x".repeat(if i == 40 { 9000 } else { 600 })), .Integer(i)])? }
         return db.commit()?
     }
     if change is .MoveRootDown | .Split | .Merge {
@@ -123,6 +128,16 @@ priv fn make_families() needs { std.sys.Fs } fails { std.sys.IoError, Refused } 
     db.commit()?
 }
 
+/// 60 people, with two indexes or without.
+priv fn make_indexed(with_indexes: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let db = Pager.open(SCHOOL)?
+    defer db.close()
+    db.begin()?
+    for i in 1i64..=60 { let _ = insert(mut db, "people", [.Text("${i * 37 % 61}".repeat(if i == 30 { 2500 } else { 150 })), .Integer(i)])? }
+    if with_indexes { for index in ["by_name ON people(name DESC)", "by_age ON people(age, name) WHERE age > 5"] { let _ = run(mut db, "CREATE INDEX $index")? } }
+    db.commit()?
+}
+
 /// How many children each parent has, and how many children have no parent.
 priv fn families() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let db = Pager.open(SCHOOL)?
@@ -141,6 +156,8 @@ priv fn commit_change(change: Change) needs { std.sys.Fs } fails { std.sys.IoErr
         .UpdateAll => { let _ = run(mut db, "UPDATE people SET name = name || name, age = age + 1")? }
         .DropTable => { let _ = run(mut db, "DROP TABLE people")? }
         .Cascade => { let _ = run(mut db, "DELETE FROM parents WHERE id = 1")? }
+        .CreateIndex => { let _ = run(mut db, "CREATE INDEX by_name ON people(name, age)")? }
+        .UpdateIndexes => { let _ = run(mut db, "UPDATE people SET name = 'x' || name, age = 60 - age")? }
         .Merge => { for rowid in [50i64, 60, 70] { delete(mut db, "people", rowid)? } }
         _ => {
             if change is .ReuseAtOnce { delete(mut db, "people", 2)? }
@@ -160,11 +177,19 @@ priv fn before_and_after(change: Change) -> BeforeAfter needs { std.sys.Fs } fai
     BeforeAfter { old, new: std.sys.Fs.read(SCHOOL)? }
 }
 
+/// Puts the bytes of `make_before` on the disk, safe from a power loss. Making them again for each power loss takes long.
+priv fn put_back(old: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data")?
+    let file = std.sys.Fs.open(SCHOOL, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, 0, old)?
+    std.sys.Fs.sync(file, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/data"))?
+}
+
 /// The sweep knows only `IoError`, so a refusal becomes one.
 priv layer Committing(change: Change, files: BeforeAfter): std.sim.CutSweepTarget needs { std.sys.Fs } {
-    fn setup() fails { std.sys.IoError } {
-        try { make_before(change)? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
-    }
+    fn setup() fails { std.sys.IoError } { put_back(files.old)? }
     fn run() fails { std.sys.IoError } {
         try { commit_change(change)? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
     }
@@ -174,27 +199,65 @@ priv layer Committing(change: Change, files: BeforeAfter): std.sim.CutSweepTarge
     }
 }
 
+/// Checks the numbers of pages in the old file and in the new file, and the numbers of free pages in both.
+priv fn BeforeAfter.have_pages(files: BeforeAfter, old: u64, new: u64, old_free: u32, new_free: u32) {
+    assert (files.old.len(), files.new.len()) == (old * 4096, new * 4096)
+    assert (std.bytes.load_u32_be(files.old, 36), std.bytes.load_u32_be(files.new, 36)) == (old_free, new_free)
+}
+
+/// The power was lost at every step of a change. Each time, the file must have been the old or the new one.
+priv fn judge(sweep: std.sim.CutSweep) {
+    dbg("commit: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
+    assert sweep.baseline()
+    assert sweep.passed()
+}
+
 test "a power loss during a commit leaves the old or the new file" {
-    // Pages in the old file and in the new file, and free pages in both.
-    let cases = [
+    for (change, old, new, old_free, new_free) in [
         (Change.School, 3u64, 4u64, 0u32, 0u32), (.ReuseAtOnce, 6, 8, 0, 0), (.ReuseLater, 6, 8, 3, 0),
         (.MoveRootDown, 3, 5, 0, 0), (.Split, 6, 7, 0, 0), (.Merge, 6, 6, 0, 1),
-        (.UpdateAll, 25, 47, 0, 0), (.DropTable, 25, 25, 0, 23),
-        (.Cascade, 10, 10, 0, 1),
-    ]
-    for (change, old, new, old_free, new_free) in cases {
+    ] {
         let files = provide { std.sys.MemFs } { before_and_after(change)? }
-        assert (files.old.len(), files.new.len()) == (old * 4096, new * 4096)
-        assert std.bytes.load_u32_be(files.old, 36) == old_free
-        assert std.bytes.load_u32_be(files.new, 36) == new_free
-        let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? }
-        dbg("commit: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
-        assert sweep.baseline()
-        assert sweep.passed()
+        files.have_pages(old, new, old_free, new_free)
+        judge(provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+
+// The changes of many pages take longer. They are tests of their own, so that they run at the same time.
+test "a power loss while all rows change leaves the old or the new file" {
+    for (change, old, new, old_free, new_free) in [(Change.UpdateAll, 15u64, 27u64, 0u32, 0u32)] {
+        let files = provide { std.sys.MemFs } { before_and_after(change)? }
+        files.have_pages(old, new, old_free, new_free)
+        judge(provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+
+test "a power loss during DROP TABLE or a cascade leaves the old or the new file" {
+    for (change, old, new, old_free, new_free) in [(Change.DropTable, 15u64, 15u64, 0u32, 13u32), (.Cascade, 10, 10, 0, 1)] {
+        let files = provide { std.sys.MemFs } { before_and_after(change)? }
+        files.have_pages(old, new, old_free, new_free)
+        judge(provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+
+test "a power loss during CREATE INDEX leaves the old or the new file" {
+    for (change, old, new, old_free, new_free) in [(Change.CreateIndex, 9u64, 16u64, 0u32, 0u32)] {
+        let files = provide { std.sys.MemFs } { before_and_after(change)? }
+        files.have_pages(old, new, old_free, new_free)
+        judge(provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? })
+    }
+}
+
+test "a power loss while two indexes change leaves the old or the new file" {
+    for (change, old, new, old_free, new_free) in [(Change.UpdateIndexes, 22u64, 26u64, 0u32, 2u32)] {
+        let files = provide { std.sys.MemFs } { before_and_after(change)? }
+        files.have_pages(old, new, old_free, new_free)
+        judge(provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? })
     }
 }
 
 test "a power loss during a cascade never leaves a child without its parent" {
+    let start = provide { std.sys.MemFs } { before_and_after(.Cascade)?.old }
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let (old, new): (u64, u64) = (0, 0)
         let step: u64 = 1
@@ -202,7 +265,7 @@ test "a power loss during a cascade never leaves a child without its parent" {
         while !finished {
             for seed in 0..16 {
                 let _ = std.sim.Disk.run(.Reset)?
-                make_before(.Cascade)?
+                put_back(start)?
                 let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
                 finished = try { commit_change(.Cascade)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false }
                 let _ = std.sim.Disk.run(.CutCrash { seed })?
@@ -218,11 +281,11 @@ test "a power loss during a cascade never leaves a child without its parent" {
 }
 
 /// Cuts the power after write or sync number `step` of a commit. Returns true if the commit was done by then.
-priv fn crash_commit(step: u64, seed: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn crash_commit(change: Change, old: Vec<u8>, step: u64, seed: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError } {
     let _ = std.sim.Disk.run(.Reset)?
-    make_school()?
+    put_back(old)?
     let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
-    let finished = try { commit_school()?; true } catch { std.sys.IoError { .. } | Refused { .. } => false }
+    let finished = try { commit_change(change)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false }
     let _ = std.sim.Disk.run(.CutCrash { seed })?
     finished
 }
@@ -237,7 +300,7 @@ test "a torn journal is never copied back" {
         let finished = false
         while !finished {
             for seed in 0..512 {
-                finished = crash_commit(step, seed)?
+                finished = crash_commit(.School, files.old, step, seed)?
                 let bytes = recovered(SCHOOL)?
                 if bytes != files.old && bytes != files.new { mixed += 1 }
             }
@@ -272,14 +335,14 @@ test "a power loss during recovery still leads to the old file" {
 }
 
 test "a finished commit survives a power loss" {
-    for change in [Change.School, .ReuseAtOnce, .ReuseLater, .MoveRootDown, .Split, .Merge, .UpdateAll, .DropTable, .Cascade] {
+    for change in [Change.School, .ReuseAtOnce, .ReuseLater, .MoveRootDown, .Split, .Merge, .UpdateAll, .DropTable, .Cascade, .CreateIndex, .UpdateIndexes] {
         let files = provide { std.sys.MemFs } { before_and_after(change)? }
         provide { std.sim.SimDisk, std.sys.SimFs } {
             let lost: u64 = 0
             // Each seed is a different choice of which unsynced writes and names reach the disk.
             for seed in 0..256 {
                 let _ = std.sim.Disk.run(.Reset)?
-                make_before(change)?
+                put_back(files.old)?
                 commit_change(change)?
                 std.sim.Disk.crash(seed)
                 if recovered(SCHOOL)? != files.new { lost += 1 }
@@ -418,15 +481,16 @@ test "a journal is left alone while its program still runs" {
     }
 }
 
-/// The files after a power loss at every step of a commit: the names and the bytes.
-priv fn crash_images(seeds: u64) -> Vec<Vec<(str, Vec<u8>)>> needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The files after a power loss at every step of a commit: the names and the bytes. The same files come only once.
+priv fn crash_images(change: Change, seeds: u64) -> Vec<Vec<(str, Vec<u8>)>> needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let old = provide { std.sys.MemFs } { before_and_after(change)?.old }
     let images: Vec<Vec<(str, Vec<u8>)>> = []
     let step: u64 = 1
     loop {
         let finished = false
         for seed in 0..seeds {
-            finished = crash_commit(step, seed)?
-            if std.sim.Disk.run(.Dump)? is .Files { files } { images.push(files.clone()) }
+            finished = crash_commit(change, old, step, seed)?
+            if std.sim.Disk.run(.Dump)? is .Files { files } { if !images.contains(files) { images.push(files.clone()) } }
         }
         if finished { return images }
         step += 1
@@ -435,17 +499,19 @@ priv fn crash_images(seeds: u64) -> Vec<Vec<(str, Vec<u8>)>> needs { std.sim.Dis
 
 /// tests/compare_recovery.py sets BQLITE_IMAGES to a folder and shows the images to sqlite3.
 test "crash images hold every kind of interrupted commit" {
-    let images = provide { std.sim.SimDisk, std.sys.SimFs } { crash_images(16)? }
-    let with_journal: u64 = 0
-    for files in images { if files.len() == 2 { with_journal += 1 } }
-    dbg("crash images: ${images.len()}, with a journal: $with_journal")
-    assert with_journal > 0
-    assert with_journal < images.len()
-    provide { std.sys.Host } {
-        if std.sys.Env.var("BQLITE_IMAGES") is .Some(folder) {
-            for i in 0..images.len() {
-                std.sys.Fs.make_dir_all("$folder/$i")?
-                for file in images[i] { std.sys.Fs.write("$folder/$i/${file.0.replace("/data/", "")}", file.1)? }
+    for (name, change, seeds) in [("school", Change.School, 16u64), ("create-index", .CreateIndex, 3), ("update-indexes", .UpdateIndexes, 3)] {
+        let images = provide { std.sim.SimDisk, std.sys.SimFs } { crash_images(change, seeds)? }
+        let with_journal: u64 = 0
+        for files in images { if files.len() == 2 { with_journal += 1 } }
+        dbg("crash images of $name: ${images.len()}, with a journal: $with_journal")
+        assert with_journal > 0
+        assert with_journal < images.len()
+        provide { std.sys.Host } {
+            if std.sys.Env.var("BQLITE_IMAGES") is .Some(folder) {
+                for i in 0..images.len() {
+                    std.sys.Fs.make_dir_all("$folder/$name-$i")?
+                    for file in images[i] { std.sys.Fs.write("$folder/$name-$i/${file.0.replace("/data/", "")}", file.1)? }
+                }
             }
         }
     }

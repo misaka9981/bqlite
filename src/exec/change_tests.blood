@@ -91,7 +91,7 @@ test "a table with rules that bqlite does not check is not created" {
     provide { std.sys.MemFs } {
         let db = new_database()?
         defer db.close()
-        for columns in ["a UNIQUE", "a REFERENCES t(a)", "a TEXT PRIMARY KEY", "a, UNIQUE (a)", "a INTEGER PRIMARY KEY AUTOINCREMENT"] {
+        for columns in ["a INTEGER PRIMARY KEY AUTOINCREMENT", "a, b AS (a + 1)", "a UNIQUE ON CONFLICT FAIL, UNIQUE (a) ON CONFLICT IGNORE", "a, UNIQUE (b)", "a PRIMARY KEY) WITHOUT ROWID, (a"] {
             assert why_not(mut db, "CREATE TABLE t($columns)")? != ""
         }
         assert why_not(mut db, "CREATE TABLE t(a VARCHAR(8), b)")? == ""
