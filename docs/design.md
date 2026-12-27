@@ -369,3 +369,53 @@ commit: did anyone change what I read since 7?  no  -> the trees get the changes
 - **`BEGIN CONCURRENT`** starts such a transaction. Changing tables or indexes needs to be alone.
 - **All writers are in one process.** It holds SQLite's write lock while such transactions are open, so another program can read, but not write.
 - **The commit knows every changed row, its old and new values, and its number.** A later stream of changes can start from there.
+
+## Block 10: statistics and hash joins
+
+Question: how does a database choose the fastest way?
+
+```text
+ANALYZE:   people: 1,000,000 rows.  index on age: about 12,500 rows for one age
+question:  WHERE age = 30           index: 12,500 searches in the table     scan: 10,055 pages     -> scan
+           WHERE email = 'x'        index: 1 search                         scan: 10,055 pages     -> index
+```
+
+| File | Owns |
+|---|---|
+| `src/catalog/statistics.blood` | `ANALYZE`, and its numbers in SQLite's table `sqlite_stat1` |
+| `src/exec/cost.blood` | How many rows a step gives, and how many pages it reads: estimates |
+| `src/exec/order.blood` | The order in which tables are joined |
+| `src/exec/hash_join.blood` | A join that reads each side once |
+
+- **`ANALYZE`** counts rows, and for each index how many rows share the first values. It stores them as sqlite3 does, so both programs use the same numbers. Without `ANALYZE`, fixed guesses take their place, as in SQLite.
+- **The cost of a plan** is an estimate of the pages that it reads and the rows that it handles. It replaces the fixed rule of block 7.
+- **A hash join** reads the smaller side into a hash table in memory, and then looks up each row of the other side. It needs a condition with `=`. An index can still be better if one side is small.
+- **The order of tables:** with few tables, all useful orders are compared. With many, the next table is always the one that keeps the result smallest. Outer joins and `CROSS JOIN` keep their order, as in SQLite.
+- **`EXPLAIN` shows the estimates.** `EXPLAIN ANALYZE` runs the query and shows the real numbers next to them.
+- **A plan never changes the rows,** only the time. Without `ORDER BY`, their order may change. Every query must give the same rows for every plan, also with wrong statistics, and the tests force plans to check it.
+- **Not covered:** a hash table that does not fit in memory, histograms, merge joins, columns that depend on each other. Symptom of the last one: an estimate that is far too low, visible in `EXPLAIN ANALYZE`.
+
+## Block 11: user-defined types
+
+Question: can a database learn a new type?
+
+```sql
+CREATE TYPE size AS ENUM ('small', 'medium', 'large');
+CREATE DOMAIN email AS TEXT CHECK (VALUE LIKE '%_@_%');
+CREATE TABLE shirts (id INTEGER PRIMARY KEY, s size, contact email);
+SELECT * FROM shirts WHERE s > 'small' ORDER BY s;      -- medium comes before large
+```
+
+| File | Owns |
+|---|---|
+| `src/catalog/types.blood` | The user's types, stored in an ordinary table of the file |
+| `src/exec/` | Conversion when a value is stored, compared, or shown |
+
+- **sqlite3 can still open the file.** The types are rows in the table `bqlite_types`, and the stored SQL of a column names the type and then its base: `s size INTEGER`, `contact email TEXT`. sqlite3 reads the last word as the type.
+- **An enum value is stored as its number,** 1 for the first label. So the order of the labels is the order in every index, and sqlite3 agrees with it. sqlite3 shows the number.
+- **A domain** is a base type with a check for every column that uses it.
+- **`ALTER TYPE ... ADD VALUE`** adds a label at the end. In the middle it would change the numbers of stored rows, so it is refused.
+- **`DROP TYPE`** is refused while a column uses the type.
+- **A wrong label is an error,** in a comparison too, as in PostgreSQL. PostgreSQL is the judge for order and errors.
+- **A name is refused if sqlite3 would read another base type from it:** `point` holds `INT`, so it cannot be a domain over `TEXT`.
+- **Not covered:** types with several fields, operators and index methods of the user. sqlite3 does not check the rules when it writes.
