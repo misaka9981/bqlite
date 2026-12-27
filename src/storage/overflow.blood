@@ -1,0 +1,82 @@
+namespace bqlite
+
+// A record that is too long for its page. The page keeps the first part, and a chain of overflow
+// pages holds the rest.
+//
+//   overflow page: | next page, or 0 in the last one | more of the record |
+
+/// The most bytes in one record. SQLite allows 1,000,000,000 unless it is set lower. bqlite keeps
+/// several copies of a row in memory: its values, its record, its pages, and the old pages for the
+/// journal. With this limit they take under one gigabyte, not ten.
+pub const LONGEST_RECORD: u64 = 100000000
+
+/// How many bytes of a record stay in the page of its table. `usable` is the page size without the
+/// reserved bytes. The file does not store this number: every program computes it, so the formula
+/// must be exactly SQLite's.
+pub fn local_size(size: u64, usable: u64) -> u64 {
+    let most = usable - 35
+    if size <= most { return size }
+    let least = (usable - 12) * 32 / 255 - 23
+    // Keep the bytes that would only start one more overflow page, if there is room for them.
+    let local = least + (size - least) % (usable - 4)
+    if local <= most { local } else { least }
+}
+
+/// Writes the part of a record that does not stay in the page of its table.
+/// Returns the first overflow page, or 0 if the whole record stays.
+pub fn Pager.write_overflow(mut p: Pager, record: [u8]) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    if record.len() > LONGEST_RECORD {
+        fail Refused { reason: "the row takes ${record.len()} bytes, but bqlite stores rows up to $LONGEST_RECORD bytes. Insert shorter values." }
+    }
+    let usable = p.header.usable()
+    let from = local_size(record.len(), usable)
+    if from == record.len() { return 0 }
+    let first = p.allocate_page()?
+    let number = first
+    while from < record.len() {
+        let count = std.num.min(usable - 4, record.len() - from)
+        let next = if from + count < record.len() { p.allocate_page()? } else { 0 }
+        let page = std.bytes.Bytes.zeroed(p.header.page_size.to_u64())
+        page.put_u32_be(0, next)
+        page.copy_from_slice(4, record, from, count)
+        p.write_page(number, move page)
+        number = next
+        from += count
+    }
+    first
+}
+
+/// The overflow pages of one record, and the bytes in them.
+pub struct Overflow {
+    pub pages: Vec<u32>,
+    pub bytes: std.bytes.Bytes,
+}
+
+/// Reads the part of a record that is not in the page of its table.
+///
+/// The size of the record says how many pages the chain must have, so the loop always ends. A chain
+/// that runs in a circle is refused too: after the last page it still has a next one.
+pub fn Pager.read_overflow(p: Pager, cell: Cell) -> Overflow needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if cell.size > LONGEST_RECORD {
+        fail Refused { reason: "row ${cell.rowid} takes ${cell.size} bytes, but bqlite reads rows up to $LONGEST_RECORD bytes" }
+    }
+    let rest = Overflow { pages: [], bytes: std.bytes.Bytes.new() }
+    let missing = cell.size - (cell.record_end - cell.record)
+    let number = cell.overflow
+    while missing > 0 {
+        if !p.has_page(number) { fail Refused { reason: "the file is damaged: row ${cell.rowid} goes on at page $number, which does not exist" } }
+        let page = p.read_page(number)?
+        let count = std.num.min(p.header.usable() - 4, missing)
+        rest.bytes.push_bytes(page.view_range(4, 4 + count))
+        rest.pages.push(number)
+        missing -= count
+        number = std.bytes.load_u32_be(page, 0)
+    }
+    if number != 0 { fail Refused { reason: "the file is damaged: row ${cell.rowid} has more pages than its size needs" } }
+    rest
+}
+
+/// Gives back the overflow pages of a record. The whole chain is checked before the first page changes.
+pub fn Pager.free_overflow(mut p: Pager, cell: Cell) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    for number in p.read_overflow(cell)?.pages { p.free_page(number)? }
+}

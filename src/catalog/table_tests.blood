@@ -48,12 +48,12 @@ test "every commit updates the file header once" {
         defer db.close()
         create_table(mut db, "people", ["name", "age"])?
         db.commit()?
-        assert read_header(DB)? == Header { page_size: 4096, reserved: 0, change_counter: 2, page_count: 2 }
+        assert read_header(DB)? == Header { page_size: 4096, reserved: 0, change_counter: 2, page_count: 2, first_trunk: 0, free_pages: 0 }
         db.begin()?
         for _ in 0..3 { let _ = insert(mut db, "people", [.Null, .Null])? }
         delete(mut db, "people", 1)?
         db.commit()?
-        assert read_header(DB)? == Header { page_size: 4096, reserved: 0, change_counter: 3, page_count: 2 }
+        assert read_header(DB)? == Header { page_size: 4096, reserved: 0, change_counter: 3, page_count: 2, first_trunk: 0, free_pages: 0 }
         let bytes = std.sys.Fs.read(DB)?
         assert bytes.len() == 8192
         assert std.bytes.load_u32_be(bytes, 92) == 3
@@ -68,19 +68,25 @@ test "a refused operation leaves the transaction as it was" {
         defer db.close()
         create_table(mut db, "people", ["name", "age"])?
         let _ = insert(mut db, "people", [.Text("Ann"), .Integer(30)])?
-        // The last two have too many columns for the format, and too many for the space on page 1.
         let cases: Vec<(str, Vec<str>)> = [
             ("People", ["a"]), ("SQLite_x", ["a"]), ("", ["a"]), ("t\0", ["a"]), ("t", []), ("t", [""]), ("t", ["\0"]), ("t", ["a", "b", "A"]),
-            ("t", ["c$i" for i in 0..2001]), ("t", ["c$i" for i in 0..1000]),
+            ("t", ["c$i" for i in 0..2001]),
         ]
         for (name, columns) in cases {
             assert try { create_table(mut db, name, columns)?; false } catch { Refused { .. } => true, _ => ? }
         }
-        assert try { let _ = insert(mut db, "people", [.Blob(Vec.filled<u8>(5000, 0)), .Null])?; false } catch { Refused { .. } => true, _ => ? }
+        // These three are refused late: the first after it took three pages, the second after it took one.
+        // The page has no room for the first part of a long row.
+        for size in [2000u64, 1900] { let _ = insert(mut db, "people", [.Blob(Vec.filled<u8>(size, 0)), .Null])? }
+        assert try { let _ = insert(mut db, "people", [.Blob(Vec.filled<u8>(12000, 0)), .Null])?; false } catch { Refused { .. } => true, _ => ? }
+        assert try { create_table(mut db, "t", ["c$i" for i in 0..500])?; false } catch { Refused { .. } => true, _ => ? }
+        assert try { let _ = insert(mut db, "people", [.Blob(Vec.filled<u8>(LONGEST_RECORD, 0)), .Null])?; false } catch { Refused { .. } => true, _ => ? }
+        for rowid in [2i64, 3] { delete(mut db, "people", rowid)? }
         assert try { delete(mut db, "people", 7)?; false } catch { Refused { .. } => true, _ => ? }
         db.commit()?
         db.begin()?
         assert people(db)? == "1|'Ann'|30"
-        assert db.header.page_count == 2
+        assert (db.header.page_count, db.header.free_pages) == (2, 0)
+        assert std.sys.Fs.read(DB)?.len() == 8192
     }
 }

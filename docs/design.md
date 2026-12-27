@@ -22,11 +22,11 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/sql/`, `src/exec/` | Added in block 5: the parser, and the operators that run a query |
 | `src/txn/` | Added in block 9: transactions and row versions |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
-| `tools/` | The pinned Blood release |
+| `tools/` | The pinned Blood release, and `test-all`, which runs every check |
 
 ## Blocks
 
-Done: blocks 1 to 3.
+Done: blocks 1 to 3, and 4a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -133,6 +133,10 @@ free pages: header bytes 32 to 39 -> trunk page: | next trunk | how many | free 
 - **`Pager.allocate_page`** takes a free page first, and otherwise adds one at the end. `Pager.free_page` gives one back. The file never shrinks.
 - **How much of a long record stays in the page** follows SQLite's formula exactly, because sqlite3 computes it instead of storing it.
 - **Damaged chains** end in a refusal, never in an endless loop: a chain that is too short, too long, or that points outside the file.
+- **A damaged list of free pages** is refused before its first use in a transaction, because it could give one page to two rows.
+- **`Pager.start_writing` begins one operation, and `Pager.undo` takes it back.** An operation can now fail after it took pages, so "check everything first" is no longer enough.
+- **The longest record** is 100,000,000 bytes. SQLite allows ten times more, but bqlite keeps several copies of a row in memory.
+- **Not covered:** a page that is in use and also in the list of free pages is not noticed. Files with auto-vacuum can be read, but no page can be added or freed. Deleting a long row reads its whole chain.
 
 ### 4b: the B-tree
 

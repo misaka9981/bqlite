@@ -1,6 +1,7 @@
 """Runs the two programs that the tests compare: bqlite and the real sqlite3."""
 
 import concurrent.futures
+import os
 import pathlib
 import subprocess
 import sys
@@ -21,7 +22,11 @@ def check(ok, what, *details):
 
 
 def build(folder):
+    """Builds bqlite in the folder, or uses the program that tools/test-all built for all scripts."""
     global bqlite
+    if "BQLITE" in os.environ:
+        bqlite = os.environ["BQLITE"]
+        return
     bqlite = str(folder / "bqlite")
     subprocess.run(["tools/blood", "build", "-o", bqlite], cwd=ROOT, check=True, capture_output=True)
 

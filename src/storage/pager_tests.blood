@@ -51,23 +51,60 @@ priv fn recovered(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.read(path)?
 }
 
-/// The bytes of the database before and after `commit_school`.
+/// The commits that lose power.
+@derive(Copy)
+priv enum Change {
+    /// `commit_school`: short rows and a new table.
+    School,
+    /// Deletes a row with a chain of 3 pages, and uses these pages and 2 new ones for another row.
+    ReuseAtOnce,
+    /// Uses 3 pages that an earlier commit freed, and 2 new ones.
+    ReuseLater,
+}
+
+/// Pages 4 to 6 have the chain of a long row, or are free after it.
+priv fn make_before(change: Change) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    make_school()?
+    if change is .School { return }
+    let db = Pager.open(SCHOOL)?
+    defer db.close()
+    db.begin()?
+    let _ = insert(mut db, "people", [.Blob(std.rand.stream_bytes(1, 3 * 4092)), .Null])?
+    db.commit()?
+    if change is .ReuseLater {
+        db.begin()?
+        delete(mut db, "people", 2)?
+        db.commit()?
+    }
+}
+
+priv fn commit_change(change: Change) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if change is .School { return commit_school()? }
+    let db = Pager.open(SCHOOL)?
+    defer db.close()
+    db.begin()?
+    if change is .ReuseAtOnce { delete(mut db, "people", 2)? }
+    let _ = insert(mut db, "people", [.Blob(std.rand.stream_bytes(2, 5 * 4092)), .Null])?
+    db.commit()?
+}
+
+/// The bytes of the database before and after a change.
 priv struct BeforeAfter { old: Vec<u8>, new: Vec<u8> }
 
-priv fn before_and_after() -> BeforeAfter needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    make_school()?
+priv fn before_and_after(change: Change) -> BeforeAfter needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    make_before(change)?
     let old = std.sys.Fs.read(SCHOOL)?
-    commit_school()?
+    commit_change(change)?
     BeforeAfter { old, new: std.sys.Fs.read(SCHOOL)? }
 }
 
 /// The sweep knows only `IoError`, so a refusal becomes one.
-priv layer Committing(files: BeforeAfter): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer Committing(change: Change, files: BeforeAfter): std.sim.CutSweepTarget needs { std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
-        try { make_school()? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
+        try { make_before(change)? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
     }
     fn run() fails { std.sys.IoError } {
-        try { commit_school()? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
+        try { commit_change(change)? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
     }
     fn verify() -> bool fails { std.sys.IoError } {
         let bytes = try { recovered(SCHOOL)? } catch { Refused { .. } => return false, _ => ? }
@@ -76,13 +113,17 @@ priv layer Committing(files: BeforeAfter): std.sim.CutSweepTarget needs { std.sy
 }
 
 test "a power loss during a commit leaves the old or the new file" {
-    let files = provide { std.sys.MemFs } { before_and_after()? }
-    assert files.old.len() == 3 * 4096
-    assert files.new.len() == 4 * 4096
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Committing(files) } { std.sim.sim_fs_cut_sweep()? }
-    dbg("commit: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
-    assert sweep.baseline()
-    assert sweep.passed()
+    // Pages in the old file, pages in the new file, and free pages in the old file.
+    for (change, old, new, free) in [(Change.School, 3u64, 4u64, 0u32), (.ReuseAtOnce, 6, 8, 0), (.ReuseLater, 6, 8, 3)] {
+        let files = provide { std.sys.MemFs } { before_and_after(change)? }
+        assert (files.old.len(), files.new.len()) == (old * 4096, new * 4096)
+        assert std.bytes.load_u32_be(files.old, 36) == free
+        assert std.bytes.load_u32_be(files.new, 36) == 0
+        let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? }
+        dbg("commit: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
+        assert sweep.baseline()
+        assert sweep.passed()
+    }
 }
 
 /// Cuts the power after write or sync number `step` of a commit. Returns true if the commit was done by then.
@@ -98,7 +139,7 @@ priv fn crash_commit(step: u64, seed: u64) -> bool needs { std.sim.Disk, std.sys
 // SQLite's checksum misses many torn records, so a torn journal that looks complete is rare but real.
 // The sweep above tries 16 seeds for each step, which is too few to meet one.
 test "a torn journal is never copied back" {
-    let files = provide { std.sys.MemFs } { before_and_after()? }
+    let files = provide { std.sys.MemFs } { before_and_after(.School)? }
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let step: u64 = 1
         let mixed: u64 = 0
@@ -132,7 +173,7 @@ priv layer Recovering(files: BeforeAfter): std.sim.CutSweepTarget needs { std.sy
 }
 
 test "a power loss during recovery still leads to the old file" {
-    let files = provide { std.sys.MemFs } { before_and_after()? }
+    let files = provide { std.sys.MemFs } { before_and_after(.School)? }
     let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Recovering(files) } { std.sim.sim_fs_cut_sweep()? }
     dbg("recovery: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
     assert sweep.baseline()
@@ -140,19 +181,21 @@ test "a power loss during recovery still leads to the old file" {
 }
 
 test "a finished commit survives a power loss" {
-    let files = provide { std.sys.MemFs } { before_and_after()? }
-    provide { std.sim.SimDisk, std.sys.SimFs } {
-        let lost: u64 = 0
-        // Each seed is a different choice of which unsynced writes and names reach the disk.
-        for seed in 0..256 {
-            let _ = std.sim.Disk.run(.Reset)?
-            make_school()?
-            commit_school()?
-            std.sim.Disk.crash(seed)
-            if recovered(SCHOOL)? != files.new { lost += 1 }
+    for change in [Change.School, .ReuseAtOnce, .ReuseLater] {
+        let files = provide { std.sys.MemFs } { before_and_after(change)? }
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let lost: u64 = 0
+            // Each seed is a different choice of which unsynced writes and names reach the disk.
+            for seed in 0..256 {
+                let _ = std.sim.Disk.run(.Reset)?
+                make_before(change)?
+                commit_change(change)?
+                std.sim.Disk.crash(seed)
+                if recovered(SCHOOL)? != files.new { lost += 1 }
+            }
+            dbg("256 power losses after a commit: lost=$lost")
+            assert lost == 0
         }
-        dbg("256 power losses after a commit: lost=$lost")
-        assert lost == 0
     }
 }
 
@@ -185,7 +228,7 @@ priv fn commit_with(faults: std.sim.SimFsFaults, files: BeforeAfter) -> Option<s
 }
 
 test "an I/O error during a commit brings the old file back" {
-    let files = provide { std.sys.MemFs } { before_and_after()? }
+    let files = provide { std.sys.MemFs } { before_and_after(.School)? }
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let undone: u64 = 0
         let unsure: u64 = 0
@@ -202,7 +245,7 @@ test "an I/O error during a commit brings the old file back" {
 }
 
 test "a full disk during a commit brings the old file back" {
-    let files = provide { std.sys.MemFs } { before_and_after()? }
+    let files = provide { std.sys.MemFs } { before_and_after(.School)? }
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let undone: u64 = 0
         let worked: u64 = 0

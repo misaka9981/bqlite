@@ -33,7 +33,7 @@ test "read_header reads what create wrote" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
-        assert read_header("/data/a.db")? == Header { page_size: 4096, reserved: 0, change_counter: 1, page_count: 1 }
+        assert read_header("/data/a.db")? == Header { page_size: 4096, reserved: 0, change_counter: 1, page_count: 1, first_trunk: 0, free_pages: 0 }
     }
 }
 

@@ -5,6 +5,8 @@ namespace bqlite
 ///   page: | page header | cell positions, growing right | free space | cells, growing left | reserved |
 ///   cell: | record size (varint) | rowid (varint) | record |
 ///
+/// A long record has only its first part here. The number of its first overflow page (4 bytes) follows.
+///
 /// The page header, counted from `start`:
 ///   0     the kind of page: 13 for table rows
 ///   1..3  the first free block, a gap that a delete by sqlite3 left between cells. bqlite makes none.
@@ -25,8 +27,13 @@ const PAGE_HEADER: u64 = 8
 @derive(Copy, Eq, Show)
 pub struct Cell {
     pub rowid: i64,
+    /// The size of the whole record.
+    size: u64,
+    /// The first overflow page, or 0 if the whole record is in this page.
+    overflow: u32,
     from: u64,
     record: u64,
+    record_end: u64,
     to: u64,
 }
 
@@ -66,21 +73,19 @@ pub fn Leaf.cell(leaf: Leaf, i: u64) -> Cell fails { Refused } {
     let cells = leaf.bytes.view_range(0, leaf.end)
     let size = read_varint(cells, from)?
     let rowid = read_varint(cells, size.next)?
-    if size.value > leaf.largest_record() {
-        fail Refused { reason: "row ${rowid.value.cast_signed()} is too long for one page, and bqlite cannot read the pages where it goes on" }
-    }
-    if size.value > leaf.end - rowid.next { fail Refused { reason: "the file is damaged: a row goes past the end of its page" } }
-    Cell { rowid: rowid.value.cast_signed(), from, record: rowid.next, to: rowid.next + size.value }
+    let record_end = rowid.next + local_size(size.value, leaf.end)
+    let to = if record_end - rowid.next < size.value { record_end + 4 } else { record_end }
+    if to > leaf.end { fail Refused { reason: "the file is damaged: a row goes past the end of its page" } }
+    let overflow = if to > record_end { std.bytes.load_u32_be(leaf.bytes, record_end) } else { 0 }
+    Cell { rowid: rowid.value.cast_signed(), size: size.value, overflow, from, record: rowid.next, record_end, to }
 }
 
-/// The record of a cell that `cell` returned.
-pub fn Leaf.record(leaf: Leaf, cell: Cell) -> [u8] { leaf.bytes.view_range(cell.record, cell.to) }
+/// The record of a cell that `cell` returned, or the first part of a long one.
+pub fn Leaf.record(leaf: Leaf, cell: Cell) -> [u8] { leaf.bytes.view_range(cell.record, cell.record_end) }
 
 /// Adds a row between its neighbors in rowid order. A refused row leaves the page as it was.
-pub fn Leaf.insert(mut leaf: Leaf, rowid: i64, record: [u8]) fails { Refused } {
-    if record.len() > leaf.largest_record() {
-        fail Refused { reason: "the row takes ${record.len()} bytes, but one page holds rows up to ${leaf.largest_record()} bytes. Insert shorter values." }
-    }
+/// `overflow` is what `Pager.write_overflow` returned for the record.
+pub fn Leaf.insert(mut leaf: Leaf, rowid: i64, record: [u8], overflow: u32) fails { Refused } {
     // Find the first cell with a larger rowid, and count the bytes that no cell uses.
     let count = leaf.len()
     let place = count
@@ -95,7 +100,8 @@ pub fn Leaf.insert(mut leaf: Leaf, rowid: i64, record: [u8]) fails { Refused } {
     let new = std.bytes.Bytes.new()
     push_varint(mut new, record.len())
     push_varint(mut new, rowid.cast_unsigned())
-    new.push_bytes(record)
+    new.push_bytes(record[..local_size(record.len(), leaf.end)])
+    if overflow != 0 { new.push_u32_be(overflow) }
     // A row also needs two bytes for its position.
     let needed = new.len() + 2
     if needed > free {
@@ -113,15 +119,17 @@ pub fn Leaf.insert(mut leaf: Leaf, rowid: i64, record: [u8]) fails { Refused } {
     leaf.set_header(count + 1, from)
 }
 
-/// Removes a row. Returns false if the page does not have it.
-pub fn Leaf.delete(mut leaf: Leaf, rowid: i64) -> bool fails { Refused } {
+/// Removes a row. Returns its cell, or `None` if the page does not have the row.
+/// The caller frees the overflow pages of the cell.
+pub fn Leaf.delete(mut leaf: Leaf, rowid: i64) -> Option<Cell> fails { Refused } {
     for i in 0..leaf.len() {
-        if leaf.cell(i)?.rowid == rowid {
+        let cell = leaf.cell(i)?
+        if cell.rowid == rowid {
             leaf.pack(.Some(i))?
-            return true
+            return .Some(cell)
         }
     }
-    false
+    .None
 }
 
 /// Rebuilds the page with its cells packed against the end, without cell number `skip`.
@@ -160,6 +168,3 @@ fn Leaf.set_header(mut leaf: Leaf, count: u64, begin: u64) {
     // For 65536, `to_u16` keeps the low 16 bits, which gives the 0 that the format wants.
     leaf.bytes.put_u16_be(leaf.start + 5, begin.to_u16())
 }
-
-/// SQLite moves the end of a longer record to other pages, even if this page has room.
-fn Leaf.largest_record(leaf: Leaf) -> u64 { leaf.end - 35 }

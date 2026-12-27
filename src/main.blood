@@ -81,7 +81,8 @@ fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 }
 
 fn run_commands(mut pager: Pager, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let input = std.io.StdinLineReader.new(std.io.Options.default())
+    // Room for the longest row, with each byte as two hex digits.
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(2 * LONGEST_RECORD + 1000000))
     let typing = std.sys.Stdio.is_tty(0)
     loop {
         if typing { std.sys.Stdio.write_out("bqlite> ")? }

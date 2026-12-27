@@ -1,6 +1,6 @@
 namespace bqlite
 
-const EXAMPLE: Header = Header { page_size: 4096, reserved: 0, change_counter: 7, page_count: 300 }
+const EXAMPLE: Header = Header { page_size: 4096, reserved: 0, change_counter: 7, page_count: 300, first_trunk: 9, free_pages: 5 }
 
 /// A valid header with the byte at `at` replaced.
 priv fn with_byte(at: u64, value: u8) -> std.bytes.Bytes {
@@ -16,7 +16,7 @@ priv fn refusal(bytes: [u8]) -> Option<BadHeader> {
 
 test "decode gives back what encode wrote" {
     assert decode(encode(EXAMPLE).view_of())? == EXAMPLE
-    let largest = Header { page_size: 65536, reserved: 12, change_counter: 4000000000, page_count: 1 }
+    let largest = Header { page_size: 65536, reserved: 12, change_counter: 4000000000, page_count: 1, first_trunk: 0, free_pages: 0 }
     assert decode(encode(largest).view_of())? == largest
 }
 
@@ -42,7 +42,7 @@ test "decode refuses a bad header with its own reason" {
 }
 
 test "decode refuses a page with less than 480 usable bytes" {
-    let bytes = encode(Header { page_size: 512, reserved: 32, change_counter: 1, page_count: 1 })
+    let bytes = encode(Header { page_size: 512, reserved: 32, change_counter: 1, page_count: 1, first_trunk: 0, free_pages: 0 })
     assert refusal(bytes.view_of()) == .None
     bytes.copy_from_slice(20, [33], 0, 1)
     assert refusal(bytes.view_of()) == .Some(.TooManyReserved { reserved: 33 })

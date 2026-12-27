@@ -195,7 +195,14 @@ def new_file(db, shape):
     if shape is None:
         subprocess.run([programs.bqlite, "create", str(db.parent), db.name], check=True, capture_output=True)
     else:
-        sqlite(db, f"pragma page_size={shape[0]};\n.filectrl reserve_bytes {shape[1]}\npragma user_version=1;")
+        page_size, reserved = shape
+        sqlite(db, f"pragma page_size={page_size}; pragma user_version=1;")
+        # Apple's sqlite3 reserves 12 bytes or more in every new file, so set the number by hand:
+        # in the file header, and in the empty page 1, whose rows start before the reserved bytes.
+        data = bytearray(db.read_bytes())
+        data[20] = reserved
+        data[105:107] = struct.pack(">H", (page_size - reserved) % 65536)
+        db.write_bytes(data)
 
 
 def bqlite_writes(folder, seed):
@@ -299,9 +306,7 @@ def refusals(folder):
     db = folder / "refusals.db"
     new_file(db, None)
     change(db, ["table people name age", "insert people 'Ann' 30"])
-    long = "'" + "x" * 5000 + "'"
     for command, reason in [
-        (f"insert people {long} 1", "one page holds rows up to 4061 bytes"),
         ("insert people 'Ann'", "has 2 columns"),
         ("insert people 'Ann' 30 1", "has 2 columns"),
         ("insert people Ann 30", "not a value"),
@@ -315,15 +320,9 @@ def refusals(folder):
         ("table sqlite_people a", "belong to SQLite"),
         ("table pets a b A", "appears twice"),
         ("table pets", "1 to 2000 columns"),
-        (f"table pets {long}", "no room for the table"),
         ("drop people", "no command drop"),
     ]:
         refused(db, command, reason)
-    # The largest record that stays in one page: 4061 bytes, 4 of them the record header.
-    change(db, ["delete people 1", f"insert people '{'x' * 4057}' null"])
-    agree(db, "people", ["name", "age"], {1: ["x" * 4057, None]}, "with the longest row")
-    change(db, ["delete people 1"])
-    refused(db, f"insert people '{'x' * 4058}' null", "one page holds rows up to")
 
     wide = folder / "wide.db"
     new_file(wide, (65536, 0))
@@ -344,7 +343,6 @@ def refusals(folder):
         ('create table "t"("a", "b"); create trigger g after insert on T begin select 1; end;', None, "trigger g"),
         ('create table "t"("a" primary key, "b") without rowid;', "WITHOUT ROWID", only_reads),
         ("create virtual table t using fts5(a, b);", "no page in the file", only_reads),
-        ('create table "t"("a", "b"); insert into t values(1, zeroblob(4090));', "too long for one page", "too long for one page"),
         ('create table "t"("a", "b"); insert into t select value, zeroblob(100) from generate_series(1, 99);', "more than one page", "more than one page"),
         ("""create table "t"("a", "b"); insert into t values(1, cast(x'ff' as text));""", "not UTF-8", None),
         ('pragma encoding = "UTF-16le"; create table "t"("a", "b");', "UTF-16", "UTF-16"),
@@ -409,4 +407,5 @@ def main():
     print(f"bqlite and sqlite3 agree: {programs.checks} checks, {free_blocks_read} pages with free blocks, {time.monotonic() - began:.0f} seconds")
 
 
-main()
+if __name__ == "__main__":
+    main()

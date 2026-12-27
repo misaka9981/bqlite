@@ -5,7 +5,7 @@ const NEW_PAGE_SIZE: u32 = 4096
 /// The only page of an empty database: the file header, then a table page with no rows.
 /// The commit that writes it sets the change counter to 1.
 fn first_page() -> std.bytes.Bytes {
-    let header = encode(Header { page_size: NEW_PAGE_SIZE, reserved: 0, change_counter: 0, page_count: 1 })
+    let header = encode(Header { page_size: NEW_PAGE_SIZE, reserved: 0, change_counter: 0, page_count: 1, first_trunk: 0, free_pages: 0 })
     let page = std.bytes.Bytes.zeroed(NEW_PAGE_SIZE.to_u64())
     page.copy_from_slice(0, header.view_of(), 0, HEADER_SIZE)
     // 13 marks a page that holds table rows.

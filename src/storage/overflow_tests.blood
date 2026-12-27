@@ -1,0 +1,232 @@
+namespace bqlite
+
+const LONG: str = "/data/long.db"
+
+test "the part of a record that stays in its page follows SQLite's formula" {
+    // (usable bytes in a page, size of the record, bytes that stay). `usable - 35` bytes still fit.
+    // One more byte moves the end of the record away. Then `least` bytes stay, plus the bytes that
+    // would only start one more overflow page. These are at most `usable - 35`, and then the count
+    // falls back to `least`.
+    let cases = [
+        (512u64, 477u64, 477u64), (512, 478, 39), (512, 547, 39), (512, 548, 40), (512, 985, 477), (512, 986, 39),
+        (480, 445, 445), (480, 446, 35), (480, 511, 35), (480, 512, 36), (480, 921, 445), (480, 922, 35),
+        (4096, 4061, 4061), (4096, 4062, 489), (4096, 4581, 489), (4096, 4582, 490), (4096, 8153, 4061), (4096, 8154, 489),
+        (4084, 4049, 4049), (4084, 4050, 487), (4084, 4567, 487), (4084, 4568, 488), (4084, 8129, 4049), (4084, 8130, 487),
+        (65536, 65501, 65501), (65536, 65502, 8199), (65536, 73731, 8199), (65536, 73732, 8200), (65536, 131033, 65501), (65536, 131034, 8199),
+        (65524, 65489, 65489), (65524, 65490, 8198), (65524, 73718, 8198), (65524, 73719, 8199), (65524, 131009, 65489), (65524, 131010, 8198),
+    ]
+    for (usable, size, local) in cases { assert local_size(size, usable) == local }
+}
+
+/// A database with this shape and the empty tables `a` and `b`, on pages 2 and 3.
+priv fn make_long(page_size: u32, reserved: u8) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all("/data")?
+    let page = Leaf.empty(HEADER_SIZE, page_size.to_u64(), reserved.to_u64())
+    page.bytes.copy_from_slice(0, encode(Header { page_size, reserved, change_counter: 1, page_count: 1, first_trunk: 0, free_pages: 0 }), 0, HEADER_SIZE)
+    std.sys.Fs.write(LONG, std.bytes.Bytes.into_vec(move page.bytes))?
+    let db = Pager.open(LONG)?
+    defer db.close()
+    db.begin()?
+    for name in ["a", "b"] { create_table(mut db, name, ["x"])? }
+    db.commit()?
+}
+
+/// Inserts a blob, reads it back, and returns its rowid.
+priv fn insert_blob(mut db: Pager, table: str, size: u64) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let blob = std.rand.stream_bytes(size, size)
+    let rowid = insert(mut db, table, [.Blob(blob.clone())])?
+    let rows = scan(db, table)?
+    assert rows[rows.len() - 1].values == [.Blob(blob)]
+    rowid
+}
+
+test "a deleted long row makes room for the next one" {
+    for (page_size, reserved) in [(512u32, 0u8), (512, 32), (4096, 0), (65536, 12)] {
+        provide { std.sys.MemFs } {
+            make_long(page_size, reserved)?
+            let db = Pager.open(LONG)?
+            defer db.close()
+            let room = page_size.to_u64() - reserved.to_u64() - 4
+            // 300 pages of 512 bytes need three trunk pages in the list, because one lists 120 at most.
+            let size = 300 * room
+            db.begin()?
+            let _ = insert_blob(mut db, "a", size)?
+            db.commit()?
+            let pages = read_header(LONG)?.page_count
+            assert read_header(LONG)?.free_pages == 0
+
+            db.begin()?
+            delete(mut db, "a", 1)?
+            db.commit()?
+            let header = read_header(LONG)?
+            assert (header.page_count, header.free_pages) == (pages, pages - 3)
+            let trunks: u64 = 0
+            db.begin()?
+            let trunk = header.first_trunk
+            while trunk != 0 {
+                trunks += 1
+                trunk = std.bytes.load_u32_be(db.read_page(trunk)?, 0)
+            }
+            assert trunks == if page_size == 512 { 3 } else { 1 }
+
+            // The free pages are enough for two rows. Only the third makes the file longer.
+            let _ = insert_blob(mut db, "a", 100 * room)?
+            let _ = insert_blob(mut db, "b", 199 * room)?
+            assert db.header.page_count == pages
+            let _ = insert_blob(mut db, "b", 9 * room)?
+            assert db.header.page_count > pages
+            assert db.header.free_pages == 0
+            db.commit()?
+            assert std.sys.Fs.read(LONG)?.len() == read_header(LONG)?.page_count.to_u64() * page_size.to_u64()
+        }
+    }
+}
+
+test "undo and rollback bring back pages that were freed and used again" {
+    provide { std.sys.MemFs } {
+        make_long(512, 0)?
+        let db = Pager.open(LONG)?
+        defer db.close()
+        db.begin()?
+        let _ = insert_blob(mut db, "a", 100000)?
+        db.commit()?
+        let old = std.sys.Fs.read(LONG)?
+        db.begin()?
+        delete(mut db, "a", 1)?
+        let _ = insert_blob(mut db, "b", 50000)?
+        let before = db.header
+        // The second row needs a trunk page and pages that it lists, then more pages, and then fails.
+        db.start_writing()?
+        assert db.write_overflow(Vec.filled<u8>(150000, 7))? != 0
+        assert db.header != before
+        db.undo()
+        assert db.header == before
+        assert scan(db, "b")?[0].values == [.Blob(std.rand.stream_bytes(50000, 50000))]
+        let _ = insert_blob(mut db, "a", 40000)?
+        assert db.header.page_count == before.page_count
+        db.rollback()
+        assert std.sys.Fs.read(LONG)? == old
+        db.begin()?
+        assert scan(db, "a")?[0].values == [.Blob(std.rand.stream_bytes(100000, 100000))]
+    }
+}
+
+/// A file with every kind of page: a long row in `a` (its chain is pages 4 to 6), and two trunk
+/// pages with free pages behind them. Returns its bytes.
+priv fn make_all_kinds() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    make_long(512, 0)?
+    let db = Pager.open(LONG)?
+    defer db.close()
+    db.begin()?
+    let _ = insert_blob(mut db, "a", 3 * 508)?
+    let _ = insert_blob(mut db, "b", 125 * 508)?
+    delete(mut db, "b", 1)?
+    db.commit()?
+    std.bytes.Bytes.from_vec(std.sys.Fs.read(LONG)?)
+}
+
+/// Where a page of 512 bytes starts in the file.
+priv fn place(number: u32) -> u64 { (number - 1).to_u64() * 512 }
+
+@derive(Copy)
+priv enum Try { Select, Delete, Insert }
+
+/// Tries one operation on a damaged file. Returns the reason if it was refused.
+priv fn try_on(bytes: std.bytes.Bytes, what: Try) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(LONG, bytes.view_of().to_vec())?
+    let db = Pager.open(LONG)?
+    defer db.close()
+    try {
+        db.begin()?
+        match what {
+            .Select => { let _ = scan(db, "a")? }
+            .Delete => delete(mut db, "a", 1)?,
+            .Insert => { let _ = insert(mut db, "b", [.Blob(Vec.filled<u8>(3 * 508, 7))])? }
+        }
+        "worked"
+    } catch {
+        Refused { reason } => {
+            // Only the lock may stay. A refused operation leaves no page behind.
+            assert db.changed.is_empty()
+            reason
+        },
+        _ => ?
+    }
+}
+
+test "a damaged chain is refused" {
+    provide { std.sys.MemFs } {
+        let good = make_all_kinds()?
+        for what in [Try.Select, Try.Delete, Try.Insert] { assert try_on(good, what)? == "worked" }
+        // The number of the first overflow page is the last thing in the only cell of page 2.
+        let pointer: u64 = 2 * 512 - 4
+        let first = std.bytes.load_u32_be(good, pointer)
+        let second = std.bytes.load_u32_be(good, place(first))
+        let third = std.bytes.load_u32_be(good, place(second))
+        let cases: Vec<(u64, u32, str)> = [
+            (pointer, 0, "does not exist"), (pointer, 1, "does not exist"), (pointer, 4000000000, "does not exist"),
+            (pointer, second, "does not exist"),       // one page too short
+            (place(second), 0, "does not exist"),    // it ends early
+            (place(second), 9999, "does not exist"), // it leaves the file
+            (place(third), 7, "more pages than its size needs"),
+            (place(first), first, "more pages than its size needs"), // it runs in a circle
+            (place(third), first, "more pages than its size needs"),
+        ]
+        for (at, value, reason) in cases {
+            let bytes = good.clone()
+            bytes.put_u32_be(at, value)
+            for what in [Try.Select, Try.Delete] { assert try_on(bytes, what)?.contains(reason) }
+            assert try_on(bytes, .Insert)? == "worked"
+        }
+    }
+}
+
+test "a damaged list of free pages is refused" {
+    provide { std.sys.MemFs } {
+        let good = make_all_kinds()?
+        let pages = std.bytes.load_u32_be(good, 28)
+        let free = std.bytes.load_u32_be(good, 36)
+        let trunk = std.bytes.load_u32_be(good, 32)
+        let at = place(trunk)
+        let last_trunk = std.bytes.load_u32_be(good, at)
+        assert std.bytes.load_u32_be(good, place(last_trunk)) == 0
+        let cases: Vec<(u64, u32, str)> = [
+            (32, 0, "it has 0 pages"), (32, 1, "outside the file"), (32, pages + 1, "outside the file"),
+            (36, 0, "the file header says 0"), (36, free + 1, "the file header says"), (36, 4000000000, "the file header says"),
+            (at, trunk, "listed twice"),                             // a trunk page that names itself
+            (place(last_trunk), trunk, "listed twice"), // two that name each other
+            (at + 4, 127, "more than fit"), (at + 4, 4000000000, "more than fit"),
+            (at + 8, 0, "outside the file"), (at + 8, 1, "outside the file"), (at + 8, pages + 1, "outside the file"),
+            (at + 8, trunk, "listed twice"), (at + 8, last_trunk, "listed twice"),
+        ]
+        for (from, value, reason) in cases {
+            let bytes = good.clone()
+            bytes.put_u32_be(from, value)
+            for what in [Try.Delete, Try.Insert] { assert try_on(bytes, what)?.contains(reason) }
+            assert try_on(bytes, .Select)? == "worked"
+        }
+    }
+}
+
+test "no damaged byte stops the program" {
+    provide { std.sys.MemFs } {
+        let good = make_all_kinds()?
+        // The whole file is long, but only pages 1 to 6 and the first trunk page have bytes that matter.
+        let trunk = std.bytes.load_u32_be(good, 32)
+        let refused: u64 = 0
+        for page in [1u32, 2, 4, 5, 6, trunk] {
+            for at in place(page)..place(page) + 512 {
+                for value in [0u8, 1, 255] {
+                    if good.byte(at) == value { continue }
+                    let bytes = good.clone()
+                    bytes.set(at, value)
+                    for what in [Try.Select, Try.Delete, Try.Insert] {
+                        if try_on(bytes, what)? != "worked" { refused += 1 }
+                    }
+                }
+            }
+        }
+        dbg("one damaged byte: refused=$refused")
+        assert refused > 100
+    }
+}

@@ -13,7 +13,14 @@ pub struct Header {
     pub change_counter: u32,
     /// How many pages the file has.
     pub page_count: u32,
+    /// The first page of the list of free pages, or 0.
+    pub first_trunk: u32,
+    /// How many pages are free.
+    pub free_pages: u32,
 }
+
+/// Bytes in one page without the reserved ones.
+pub fn Header.usable(h: Header) -> u64 { (h.page_size - h.reserved.to_u32()).to_u64() }
 
 /// Why some bytes are not a valid header.
 @derive(Copy, Eq)
@@ -51,6 +58,8 @@ pub fn encode(h: Header) -> std.bytes.Bytes {
     bytes.copy_from_slice(18, [1, 1, h.reserved, 64, 32, 32], 0, 6)
     bytes.put_u32_be(24, h.change_counter)
     bytes.put_u32_be(28, h.page_count)
+    bytes.put_u32_be(32, h.first_trunk)
+    bytes.put_u32_be(36, h.free_pages)
     // Schema format 4, the current one.
     bytes.put_u32_be(44, 4)
     // Text is UTF-8.
@@ -80,5 +89,7 @@ pub fn decode(bytes: [u8]) -> Header fails { BadHeader } {
         reserved,
         change_counter: std.bytes.load_u32_be(bytes, 24),
         page_count: std.bytes.load_u32_be(bytes, 28),
+        first_trunk: std.bytes.load_u32_be(bytes, 32),
+        free_pages: std.bytes.load_u32_be(bytes, 36),
     }
 }

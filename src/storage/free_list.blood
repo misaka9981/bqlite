@@ -1,0 +1,92 @@
+namespace bqlite
+
+// The pages that nothing uses. A later change takes them again before it makes the file longer.
+//
+//   file header: | first trunk page | how many pages are free, trunk pages included |
+//   trunk page:  | next trunk page, or 0 | how many numbers follow | free page | free page | ... |
+//
+// All numbers have 4 bytes, the high byte first. A trunk page is a free page itself. The pages that
+// it lists keep their old bytes, because nobody reads them. While a transaction runs, `Pager.header`
+// has the two numbers of the file header, and the commit writes them.
+
+/// Takes a free page, or adds one at the end of the file. The caller must write the whole page,
+/// because a free page still has old bytes.
+pub fn Pager.allocate_page(mut p: Pager) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.check_free_list()?
+    if p.header.free_pages == 0 {
+        let number = next_page(p.header.page_count, p.header.page_size)
+        p.write_page(number, std.bytes.Bytes.zeroed(p.header.page_size.to_u64()))
+        return number
+    }
+    p.header.free_pages -= 1
+    let first = p.header.first_trunk
+    let trunk = p.read_page(first)?
+    let count = std.bytes.load_u32_be(trunk, 4)
+    if count == 0 {
+        // This trunk page lists nothing any more, so take the page itself.
+        p.header.first_trunk = std.bytes.load_u32_be(trunk, 0)
+        return first
+    }
+    let number = std.bytes.load_u32_be(trunk, listed_at(count - 1))
+    trunk.put_u32_be(4, count - 1)
+    p.write_page(first, move trunk)
+    number
+}
+
+/// Gives back a page that nothing uses any more.
+pub fn Pager.free_page(mut p: Pager, number: u32) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.check_free_list()?
+    p.header.free_pages += 1
+    let first = p.header.first_trunk
+    if first != 0 {
+        let trunk = p.read_page(first)?
+        let count = std.bytes.load_u32_be(trunk, 4)
+        // A trunk page has room for 6 more, but very old versions of SQLite misread the last 6 places.
+        if count < most_listed(p.header) - 6 {
+            trunk.put_u32_be(listed_at(count), number)
+            trunk.put_u32_be(4, count + 1)
+            p.write_page(first, move trunk)
+            return
+        }
+    }
+    // No trunk page has room, so this page becomes the first one.
+    let trunk = std.bytes.Bytes.zeroed(p.header.page_size.to_u64())
+    trunk.put_u32_be(0, first)
+    p.write_page(number, move trunk)
+    p.header.first_trunk = number
+}
+
+/// Checks the whole list once per transaction, before its first use. A damaged list could name a page
+/// twice, and then two rows would get the same page.
+fn Pager.check_free_list(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if p.free_list_checked { return }
+    if std.bytes.load_u32_be(p.read_page(1)?, 52) != 0 {
+        fail Refused { reason: "the file uses auto-vacuum, and bqlite cannot add or free a page in such a file. Use a file without it." }
+    }
+    let seen: Set<u32> = Set.new<u32>()
+    let next = p.header.first_trunk
+    while next != 0 {
+        // A trunk page that comes a second time ends this loop.
+        if !p.has_page(next) || !seen.insert(next) { fail damaged_free_list("trunk page $next is outside the file or listed twice") }
+        let trunk = p.read_page(next)?
+        let count = std.bytes.load_u32_be(trunk, 4)
+        if count > most_listed(p.header) { fail damaged_free_list("trunk page $next lists $count pages, which is more than fit in it") }
+        for i in 0..count {
+            let number = std.bytes.load_u32_be(trunk, listed_at(i))
+            if !p.has_page(number) || !seen.insert(number) { fail damaged_free_list("page $number is outside the file or listed twice") }
+        }
+        next = std.bytes.load_u32_be(trunk, 0)
+    }
+    if seen.len() != p.header.free_pages.to_u64() {
+        fail damaged_free_list("it has ${seen.len()} pages, but the file header says ${p.header.free_pages}")
+    }
+    p.free_list_checked = true
+}
+
+fn damaged_free_list(what: str) -> Refused { Refused { reason: "the file is damaged: in the list of free pages, $what" } }
+
+/// Where a trunk page stores the number of free page `i`, counted from 0.
+fn listed_at(i: u32) -> u64 { 8 + 4 * i.to_u64() }
+
+/// How many page numbers fit in a trunk page.
+fn most_listed(h: Header) -> u32 { h.usable().to_u32() / 4 - 2 }

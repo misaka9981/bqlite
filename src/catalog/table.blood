@@ -23,8 +23,8 @@ struct Schema {
     list: Vec<Listed>,
 }
 
-// These operations run inside a transaction of the pager. They change pages only after every check,
-// so a refused operation changes nothing, and earlier changes of the transaction stay.
+// These operations run inside a transaction of the pager. A refused operation takes back what it did,
+// and earlier changes of the transaction stay.
 
 /// Adds an empty table.
 pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -36,16 +36,16 @@ pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.
             fail Refused { reason: "the ${other.kind} ${other.name} exists already. Choose another name." }
         }
     }
-    if std.bytes.load_u32_be(schema.page.bytes, 52) != 0 {
-        fail Refused { reason: "the file uses auto-vacuum, and bqlite cannot add a page to such a file. Use a file without it." }
-    }
 
-    let page = next_page(pager.header.page_count, pager.header.page_size)
+    pager.start_writing()?
+    errdefer pager.undo()
+    let page = pager.allocate_page()?
     let list = [quoted(column, "\"") for column in columns]
     let sql = "CREATE TABLE ${quoted(name, "\"")}(${std.text.join(list, ", ")})"
     let record = encode_record([.Text("table"), .Text(name.clone()), .Text(name.clone()), .Integer(page.to_i64()), .Text(sql)])
     let rowid = next_rowid(schema.page)?
-    try { schema.page.insert(rowid, record)? } catch {
+    let overflow = pager.write_overflow(record)?
+    try { schema.page.insert(rowid, record, overflow)? } catch {
         Refused { .. } => fail Refused { reason: "page 1 lists all tables, and it has no room for the table $name. Use shorter names, or another file." },
     }
 
@@ -56,7 +56,6 @@ pub fn create_table(mut pager: Pager, name: str, columns: Vec<str>) needs { std.
     if std.bytes.load_u32_be(schema.page.bytes, 44) == 0 { schema.page.bytes.put_u32_be(44, 4) }
     schema.page.bytes.put_u32_be(56, 1)
     let empty = Leaf.empty(0, pager.header.page_size.to_u64(), pager.header.reserved.to_u64())
-    pager.start_writing()?
     pager.write_page(1, move schema.page.bytes)
     pager.write_page(page, move empty.bytes)
 }
@@ -71,8 +70,11 @@ pub fn insert(mut pager: Pager, table: str, values: Vec<Value>) -> i64 needs { s
     }
     let leaf = read_leaf(pager, listed.page)?
     let rowid = next_rowid(leaf)?
-    leaf.insert(rowid, encode_record(values))?
+    let record = encode_record(values)
     pager.start_writing()?
+    errdefer pager.undo()
+    let overflow = pager.write_overflow(record)?
+    leaf.insert(rowid, record, overflow)?
     pager.write_page(listed.page.to_u32(), move leaf.bytes)
     rowid
 }
@@ -85,7 +87,7 @@ pub fn scan(pager: Pager, table: str) -> Vec<Row> needs { std.sys.Fs } fails { s
     let rows: Vec<Row> = []
     for i in 0..leaf.len() {
         let cell = leaf.cell(i)?
-        let values = decode_record(leaf.record(cell))?
+        let values = decode_record(whole_record(pager, leaf, cell)?)?
         // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest is null.
         if columns_of(listed) is .Some(columns) {
             while values.len() < columns.len() { values.push(.Null) }
@@ -101,10 +103,12 @@ pub fn delete(mut pager: Pager, table: str, rowid: i64) needs { std.sys.Fs } fai
     let listed = find_table(schema, table)?
     let _ = writable_columns(schema, listed)?
     let leaf = read_leaf(pager, listed.page)?
-    if !leaf.delete(rowid)? {
+    let .Some(cell) = leaf.delete(rowid)? else {
         fail Refused { reason: "${listed.name} has no row $rowid. To see its rows, run: select ${listed.name}" }
     }
     pager.start_writing()?
+    errdefer pager.undo()
+    pager.free_overflow(cell)?
     pager.write_page(listed.page.to_u32(), move leaf.bytes)
 }
 
@@ -130,7 +134,7 @@ fn read_schema(pager: Pager) -> Schema needs { std.sys.Fs } fails { std.sys.IoEr
     if std.bytes.load_u32_be(page.bytes, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
     let list: Vec<Listed> = []
     for i in 0..page.len() {
-        let row = decode_record(page.record(page.cell(i)?))?
+        let row = decode_record(whole_record(pager, page, page.cell(i)?)?)?
         if row.len() != 5 { fail Refused { reason: "the file is damaged: the list of tables has a row without 5 values" } }
         list.push(Listed {
             kind: text_of(row[0]),
@@ -195,4 +199,12 @@ fn next_rowid(leaf: Leaf) -> i64 fails { Refused } {
 fn read_leaf(pager: Pager, page: i64) -> Leaf needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if page < 1 || page > pager.header.page_count.to_i64() { fail Refused { reason: "this table has no page in the file, so bqlite cannot read it" } }
     Leaf.load(pager.read_page(page.to_u32())?, if page == 1 { HEADER_SIZE } else { 0 }, pager.header.reserved.to_u64())?
+}
+
+/// The record of a cell, with the part that is in overflow pages.
+fn whole_record(pager: Pager, leaf: Leaf, cell: Cell) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let record = std.bytes.Bytes.new()
+    record.push_bytes(leaf.record(cell))
+    record.push_bytes(pager.read_overflow(cell)?.bytes)
+    record
 }
