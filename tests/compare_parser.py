@@ -101,8 +101,7 @@ def compare_public(bqlite, path):
             run(copy, sql)
             continue
         text, stored = printed(answer)
-        # bqlite leaves out NOT INDEXED. With an index, SQLite could then read the rows in another order.
-        one, other = run(original, sql.replace(" NOT INDEXED", "")), run(copy, text)
+        one, other = run(original, sql), run(copy, text)
         check(same(one, other), "SQLite gives other results for the printed text", where, text[:2000], str(one)[:500], str(other)[:500])
         counts[f"{kind} compared"] += 1
         counts[f"{kind} compared, an error in both"] += isinstance(one, sqlite3.Error)

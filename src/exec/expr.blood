@@ -22,7 +22,7 @@ pub enum Formula {
     /// The answer of the query with this number.
     Subquery { number: u64, correlated: bool },
     /// Whether the query with this number gives a row with this value.
-    InSubquery { value: Formula, number: u64, correlated: bool },
+    InSubquery { value: Formula, number: u64, correlated: bool, rule: Rule },
 }
 
 /// The rule compares the base of the CASE with `when`.
@@ -32,6 +32,11 @@ pub struct CaseBranch { when: Formula, rule: Rule, then: Formula }
 /// How to compare two values: what to convert them to before, and how to compare texts.
 @derive(Copy, Eq)
 pub struct Rule { pub affinity: Affinity, pub collation: Collation }
+
+/// The value after the conversion that the comparison does first.
+fn Rule.converted(rule: Rule, move v: Value) -> Value {
+    if rule.affinity.is_number() { number_if_whole(move v) } else if rule.affinity == .Text { Affinity.Text.convert(move v) } else { v }
+}
 
 /// The values that a formula can use: those of the outer queries, and those of its own row. Positions count through both.
 @derive(Copy)

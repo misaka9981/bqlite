@@ -6,7 +6,7 @@ pub fn Operator.values(move rows: Vec<Vec<Formula>>) -> Operator {
     operator("${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }} without a table", .Values(rows), [])
 }
 
-fn Operator.scan(move table: Table, move name: str, move limits: Vec<RowidLimit>) -> Operator { operator("scan $name", .Scan { table, limits }, []) }
+fn Operator.scan(move table: Table, move name: str, move access: Access) -> Operator { operator("scan $name", .Scan { table, access }, []) }
 
 /// Without a condition, this changes nothing.
 fn Operator.filter(move input: Operator, conditions: Vec<Condition>) -> Operator {
@@ -31,9 +31,10 @@ fn Operator.full_join(move left: Operator, move right: Operator, move join: Full
 
 fn Operator.keep(move input: Operator) -> Operator { operator("keep the rows in memory", .Keep, [input]) }
 
-fn Operator.group(move input: Operator, move keys: Vec<GroupKey>, move calls: Vec<Aggregate>, width: u64, group_by: Vec<Expr>, results: str) -> Operator {
-    let groups = if group_by.is_empty() { "all rows are one group" } else { "group by ${commas(group_by)}" }
-    operator(if results.is_empty() { groups } else { "$groups: compute $results" }, .Group { keys, calls, width }, [input])
+/// With `first_only`, the rows are in the order that the only call, a min or max, needs.
+fn Operator.group(move input: Operator, move keys: Vec<GroupKey>, move calls: Vec<Aggregate>, width: u64, first_only: bool, group_by: Vec<Expr>, results: str) -> Operator {
+    let groups = if first_only { "stop at the first value that is not NULL" } else if group_by.is_empty() { "all rows are one group" } else { "group by ${commas(group_by)}" }
+    operator(if results.is_empty() { groups } else { "$groups: compute $results" }, .Group { keys, calls, width, first_only }, [input])
 }
 
 /// UNION and its relatives.

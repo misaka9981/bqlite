@@ -25,9 +25,6 @@ pub fn compare_keys(key: [Value], entry: [Value], order: [KeyPart]) -> Ordering 
 @derive(Copy, Eq)
 pub enum Side { Before, After }
 
-@derive(Copy, Eq)
-pub enum Direction { Forward, Backward }
-
 /// Gives the entries of an index one at a time. As with `Cursor`, the index must not change meanwhile.
 pub struct IndexCursor {
     /// The place between two entries. In each page, the entries before `at` are on the left. Empty after the last entry.

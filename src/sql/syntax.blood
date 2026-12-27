@@ -152,7 +152,7 @@ pub enum JoinCondition {
 
 /// Where rows come from.
 pub enum Source {
-    Table { name: Name, alias: Option<Name> },
+    Table { name: Name, alias: Option<Name>, not_indexed: bool },
     Select { select: Select, alias: Option<Name> },
     /// A join in parentheses.
     Joined(From),
@@ -178,13 +178,14 @@ pub struct Update {
     pub on_conflict: Option<OnConflict>,
     pub table: Name,
     pub alias: Option<Name>,
+    pub not_indexed: bool,
     pub set: Vec<Assignment>,
     pub where: Option<Expr>,
 }
 
 pub struct Assignment { pub column: Name, pub value: Expr }
 
-pub struct Delete { pub table: Name, pub alias: Option<Name>, pub where: Option<Expr> }
+pub struct Delete { pub table: Name, pub alias: Option<Name>, pub not_indexed: bool, pub where: Option<Expr> }
 
 /// What to do with a row that breaks a constraint.
 @derive(Copy, Eq)
@@ -380,7 +381,7 @@ impl Show for From {
 impl Show for Source {
     fn show(x: Self, mut s: str) {
         s.push(match x {
-            .Table { name, alias } => "$name${after(" AS ", alias)}",
+            .Table { name, alias, not_indexed } => "$name${after(" AS ", alias)}${flag(" NOT INDEXED", not_indexed)}",
             .Select { select, alias } => "($select)${after(" AS ", alias)}",
             .Joined(from) => "($from)",
         })
@@ -404,8 +405,8 @@ impl Show for Statement {
                 let rows = if i.rows is .Some(select) { "$select" } else { "DEFAULT VALUES" }
                 "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}$columns $rows"
             }
-            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)} SET ${commas(u.set)}${after(" WHERE ", u.where)}",
-            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${after(" WHERE ", d.where)}",
+            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)}${flag(" NOT INDEXED", u.not_indexed)} SET ${commas(u.set)}${after(" WHERE ", u.where)}",
+            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${flag(" NOT INDEXED", d.not_indexed)}${after(" WHERE ", d.where)}",
             .CreateTable(t) => "$t",
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",

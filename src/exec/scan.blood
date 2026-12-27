@@ -1,0 +1,173 @@
+namespace bqlite
+
+// Reads the rows of a table in the way that `choose_access` chose.
+
+/// Where a scan of a table is.
+struct TableScan {
+    /// The ranges that are still to do. The next one is the last.
+    ranges: Vec<Range>,
+    rows: Option<Rows>,
+}
+
+/// Where a scan of an index is. It does one search for each combination of the values that the first columns can have.
+/// `a IN (1, 2) AND b IN (5, 7) AND c > 3` has four: (1, 5), (1, 7), (2, 5), (2, 7). From each it goes on while c fits.
+struct IndexScan {
+    /// For each of the first columns, its values in the order of the scan.
+    values: Vec<Vec<Value>>,
+    /// Where the next column starts and stops, in the direction of the scan.
+    start: Option<End>,
+    stop: Option<End>,
+    /// How many searches there are, and how many were started.
+    searches: u64,
+    started: u64,
+    cursor: Option<IndexCursor>,
+    /// The scan goes on until an entry comes after this key.
+    last: Vec<Value>,
+}
+
+/// The next row, with the rowid after the last column.
+fn next_scanned(table: Table, access: Access, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(index) = access.index else {
+        let scan = std.mem.take(mut state.in_table) ?? table_scan(access, outer, mut pager, mut queries)?
+        let row = scan.next(table, access.direction, mut pager)?
+        state.in_table = .Some(scan)
+        return with_rowid(row)
+    }
+    let scan = std.mem.take(mut state.in_index) ?? index_scan(access, outer, mut pager, mut queries)?
+    let next = scan.next(index.tree, access.direction, mut pager)?
+    state.in_index = .Some(scan)
+    let .Some(entry) = next else { return .None }
+    let rowid = last_integer(entry)
+    if access.covers { return .Some(index.row(table.schema, entry)) }
+    let row = table.find_row(mut pager, rowid)?
+    if row.is_none() { fail damaged("the index ${index.name} has an entry for row $rowid, which does not exist") }
+    with_rowid(row)
+}
+
+fn with_rowid(move found: Option<Row>) -> Option<Vec<Value>> {
+    let .Some(row) = move found else { return .None }
+    row.values.push(.Integer(row.rowid))
+    .Some(row.values)
+}
+
+/// The row of an entry, with the rowid after the last column. Columns that are not in the index are NULL. Nobody asks for them.
+fn Index.row(index: Index, schema: Schema, entry: Vec<Value>) -> Vec<Value> {
+    let row = nulls(schema.columns.len())
+    for i in 0..index.columns.len() {
+        let at = index.columns[i].at
+        row[at] = schema.columns[at].loaded(entry[i].clone())
+    }
+    row.push(entry[index.columns.len()].clone())
+    row
+}
+
+// --- In a table ---
+
+fn table_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> TableScan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let ranges = access.rowid_ranges(outer, mut pager, mut queries)?
+    if access.direction == .Forward { ranges.reverse() }
+    TableScan { ranges, rows: .None }
+}
+
+fn TableScan.next(mut scan: TableScan, table: Table, direction: Direction, mut pager: Pager) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        if std.mem.take(mut scan.rows) is .Some(rows) {
+            if rows.next(mut pager, table.schema)? is .Some(row) {
+                scan.rows = .Some(rows)
+                return .Some(row)
+            }
+        }
+        if scan.ranges.is_empty() { return .None }
+        let last = scan.ranges.len() - 1
+        let range = scan.ranges[last]
+        scan.ranges.truncate(last)
+        if range.from <= range.to { scan.rows = .Some(table.rows(mut pager, range.from, range.to, direction)?) }
+    }
+}
+
+// --- In an index ---
+
+fn index_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> IndexScan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let scan = IndexScan { values: [], start: .None, stop: .None, searches: 1, started: 0, cursor: .None, last: [] }
+    for i in 0..access.equal.len() {
+        let part = access.parts[i].part
+        let sorted = access.equal[i].values(outer, mut pager, mut queries)?
+        sorted.sort_by { a, b => compare_values(a, b, part.collation) }
+        let values: Vec<Value> = []
+        // Without this, `a IN (1, 1.0)` would give each row twice.
+        for v in sorted { if values.is_empty() || compare_values(values[values.len() - 1], v, part.collation) != .Equal { values.push(v.clone()) } }
+        if access.runs_down(part) { values.reverse() }
+        scan.searches = scan.searches.saturating_mul(values.len())
+        scan.values.push(values)
+    }
+    let .Some((low, high)) = access.value_range(outer, mut pager, mut queries)? else {
+        scan.searches = 0
+        return scan
+    }
+    if !access.range.is_empty() && access.runs_down(access.parts[access.equal.len()].part) { scan.start = high; scan.stop = low } else { scan.start = low; scan.stop = high }
+    scan
+}
+
+/// Whether the values of this part get smaller during the scan.
+fn Access.runs_down(access: Access, part: KeyPart) -> bool { part.descending != (access.direction == .Backward) }
+
+/// The next entry. Its last value is the rowid.
+fn IndexScan.next(mut scan: IndexScan, tree: IndexTree, direction: Direction, mut pager: Pager) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        if std.mem.take(mut scan.cursor) is .Some(cursor) {
+            if cursor.next(mut pager)? is .Some(entry) && !scan.is_over(entry, tree, direction) {
+                scan.cursor = .Some(cursor)
+                return .Some(entry)
+            }
+        }
+        if scan.started == scan.searches { return .None }
+        let key = scan.key(scan.started)
+        scan.started += 1
+        scan.last = key.clone()
+        if scan.stop is .Some(end) { scan.last.push(end.value.clone()) }
+        let included = true
+        if scan.start is .Some(end) { key.push(end.value.clone()); included = end.included }
+        // If the entries that equal the key count, the scan starts on their near side, and else on their far side.
+        let side: Side = if included == (direction == .Forward) { .Before } else { .After }
+        scan.cursor = .Some(tree.entries(mut pager, key, side, direction)?)
+    }
+}
+
+/// Whether an entry comes after everything that this search wants.
+fn IndexScan.is_over(scan: IndexScan, entry: Vec<Value>, tree: IndexTree, direction: Direction) -> bool {
+    let order = compare_keys(scan.last, entry, tree.order)
+    if order == .Equal { return scan.stop is .Some(end) && !end.included }
+    order == if direction == .Forward { .Less } else { .Greater }
+}
+
+/// The values of search number `n`. The last column changes fastest, so the searches follow the order of the index.
+fn IndexScan.key(scan: IndexScan, n: u64) -> Vec<Value> {
+    let key: Vec<Value> = []
+    let i = scan.values.len()
+    let rest = n
+    while i > 0 {
+        i -= 1
+        key.push(scan.values[i][rest % scan.values[i].len()].clone())
+        rest = rest / scan.values[i].len()
+    }
+    key.reverse()
+    key
+}
+
+// --- EXPLAIN ---
+
+/// What the scan reads.
+fn Access.description(access: Access, mut pager: Pager, mut queries: Vec<Subquery>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let texts: Vec<str> = []
+    let limits = access.equal.clone()
+    for limit in access.range { limits.push(limit.clone()) }
+    for limit in limits { if (access.index.is_some() || !limit.is_constant()) && !texts.contains(limit.text) { texts.push(limit.text.clone()) } }
+    let text = if access.index is .Some(index) {
+        ": ${if texts.is_empty() { "all entries of" } else { "with" }} the index ${index.name}${if access.covers { ", without reading the table" } else { "" }}"
+    } else {
+        ": ${access.rowid_range(true, [], mut pager, mut queries)?}"
+    }
+    if !texts.is_empty() { text.push(", only where ${std.text.join(texts, " AND ")}") }
+    if access.direction == .Backward { text.push(", backward") }
+    text
+}

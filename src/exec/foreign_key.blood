@@ -206,7 +206,7 @@ fn Writer.children(w: Writer, mut pager: Pager, key: ForeignKey, parent: Row) ->
         return found
     }
     let (from, to) = if key.columns.len() == 1 && table.schema.rowid_column == .Some(key.columns[0]) && wanted[0] is .Integer(rowid) { (rowid, rowid) } else { (std.i64.MIN, std.i64.MAX) }
-    let rows = table.rows(mut pager, from, to)?
+    let rows = table.rows(mut pager, from, to, .Forward)?
     while rows.next(mut pager, table.schema)? is .Some(row) {
         let matches = true
         for i in 0..key.columns.len() { matches = matches && truth_of(compare(.Equal, wanted[i].clone(), row.values[key.columns[i]].clone(), key.rules[i])) == .Some(true) }

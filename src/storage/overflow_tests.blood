@@ -36,7 +36,7 @@ priv fn insert_blob(mut db: Pager, table: str, size: u64) -> i64 needs { std.sys
     let blob = std.rand.stream_bytes(size, size)
     let rowid = insert(mut db, table, [.Blob(blob.clone())])?
     let opened = read_catalog(mut db)?.open(table)?
-    let rows = opened.rows(mut db, rowid, rowid)?
+    let rows = opened.rows(mut db, rowid, rowid, .Forward)?
     assert rows.next(mut db, opened.schema)?.unwrap_or(Row { rowid: 0, values: [] }).values == [.Blob(blob)]
     rowid
 }

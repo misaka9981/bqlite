@@ -1,0 +1,255 @@
+namespace bqlite
+
+// How to read the rows of one table: from the table itself, or through one of its indexes. An index is sorted like a
+// phone book: by the last name, and for equal last names by the first name. So it finds a last name fast, or a last name
+// with a range of first names, but a first name alone is spread over the whole book.
+
+/// A condition on one column that says where to start and where to stop. What the column is compared with is known before
+/// the scan starts: it is constant, or it comes from an outer row, or from a table to the left in a join.
+struct ColumnLimit {
+    /// The position of the column in the row.
+    at: u64,
+    wanted: Wanted,
+    rule: Rule,
+    /// The SQL text, for EXPLAIN.
+    text: str,
+    /// Whether it uses a row of a table to the left.
+    from_left: bool,
+}
+
+enum Wanted {
+    /// `column op value`
+    Compare { op: BinaryOp, value: Formula },
+    /// `column IN (...)`
+    OneOf(Vec<Formula>),
+    /// `column IN (SELECT ...)`, with the number of the query.
+    InQuery(u64),
+    NotNull,
+}
+
+/// One way to read a table.
+struct Access {
+    /// `None` is the table itself.
+    index: Option<Index>,
+    /// What the rows are sorted by. `at` is the position in the row. The rowid is always the last one, so no two rows are equal.
+    parts: Vec<KeyColumn>,
+    /// For each of the first parts, the limit that gives its values: `=`, `IS`, or `IN`.
+    equal: Vec<ColumnLimit>,
+    /// The limits on the next part.
+    range: Vec<ColumnLimit>,
+    direction: Direction,
+    /// Whether the rows come in the order that the query wants.
+    in_order: bool,
+    /// Whether the index has all values that the query needs, so that the table is not read.
+    covers: bool,
+}
+
+/// The order that a step above wants, with positions in the whole row. It wants none if there are no keys.
+struct RowOrder {
+    keys: Vec<SortKey>,
+    /// Whether a row with NULL in the first key does not matter.
+    skip_nulls: bool,
+}
+
+/// A table of FROM.
+struct TableSource {
+    table: Table,
+    /// For EXPLAIN.
+    name: str,
+    /// The indexes that a query may use, each with its WHERE.
+    indexes: Vec<(Index, Vec<Condition>)>,
+}
+
+// --- Which ways there are ---
+
+/// All ways to read the table that help. The table itself is always one of them. The values of a row start at `first`, and
+/// `used` has the positions of all values that the query uses.
+fn TableSource.accesses(source: TableSource, first: u64, conditions: Vec<Condition>, used: Vec<u64>, order: RowOrder) -> Vec<Access> {
+    let schema = source.table.schema
+    let limits = column_limits(schema, first, conditions)
+    let rowid = first + schema.columns.len()
+    let last = KeyColumn { at: rowid, part: KeyPart { collation: .Binary, descending: false } }
+    let found = [access_by(.None, [last], schema, first, limits, order)]
+    for (index, where) in source.indexes {
+        // An index with a WHERE has only some of the rows. The query must want no others.
+        if !(where.view_of().all { needed => conditions.view_of().any { condition => condition.formula.implies(needed.formula) } }) { continue }
+        let parts = [KeyColumn { at: if schema.rowid_column == .Some(index.columns[i].at) { rowid } else { first + index.columns[i].at }, part: index.tree.order[i] } for i in 0..index.columns.len()]
+        parts.push(last)
+        let access = access_by(.Some(index.clone()), parts, schema, first, limits, order)
+        access.covers = used.view_of().all { at => at < first || at > rowid || (parts.view_of().any { part => part.at == at }) }
+        if !access.equal.is_empty() || !access.range.is_empty() || access.in_order || !where.is_empty() { found.push(access) }
+    }
+    found
+}
+
+/// This way to read the table, with all limits that it can use.
+fn access_by(move index: Option<Index>, parts: Vec<KeyColumn>, schema: Schema, first: u64, limits: Vec<ColumnLimit>, order: RowOrder) -> Access {
+    let rowid = first + schema.columns.len()
+    let access = Access { index, parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, covers: false }
+    for part in parts {
+        // Another collation has another order, so the rows with equal texts would not stand together. Rowids have no texts.
+        let fitting = [limit.clone() for limit in limits if limit.at == part.at && (part.at == rowid || limit.rule.collation == part.part.collation)]
+        let best = fitting.find_index { limit => limit.is_one_value() }
+        if best.is_none() { best = fitting.find_index { limit => limit.is_list() } }
+        if best is .Some(i) { access.equal.push(fitting[i].clone()); continue }
+        access.range = fitting
+        break
+    }
+    // If a key belongs to a table further right, the order inside one row of this table matters too.
+    if order.keys.is_empty() || (order.keys.view_of().any { key => key.position < first || key.position > rowid }) { return access }
+    if access.finds_one() { access.in_order = true; return access }
+    let .Some(direction) = access.direction_for(order.keys, rowid) else { return access }
+    access.direction = direction
+    access.in_order = true
+    if order.skip_nulls && access.range.is_empty() && access.equal.len() < parts.len() {
+        let at = parts[access.equal.len()].at
+        if at == order.keys[0].position && at != rowid {
+            access.range.push(ColumnLimit { at, wanted: .NotNull, rule: Rule { affinity: .Blob, collation: .Binary }, text: "${schema.columns[at - first].name} IS NOT NULL", from_left: false })
+        }
+    }
+    access
+}
+
+fn ColumnLimit.is_one_value(limit: ColumnLimit) -> bool { limit.wanted is .Compare { op: .Equal | .Is, .. } }
+
+fn ColumnLimit.is_list(limit: ColumnLimit) -> bool { limit.wanted is .OneOf(_) | .InQuery(_) }
+
+/// The conditions that say something about one column alone.
+fn column_limits(schema: Schema, first: u64, conditions: Vec<Condition>) -> Vec<ColumnLimit> {
+    let limits: Vec<ColumnLimit> = []
+    let rowid = first + schema.columns.len()
+    for condition in conditions {
+        let pairs: Vec<(Formula, Wanted, Rule)> = []
+        match condition.formula {
+            .Compare { op, left, right, rule } => {
+                pairs.push((left.clone(), .Compare { op, value: right.clone() }, rule))
+                pairs.push((right.clone(), .Compare { op: op.from_the_right(), value: left.clone() }, rule))
+            }
+            .Between { value, low, high, low_rule, high_rule } => {
+                pairs.push((value.clone(), .Compare { op: .GreaterOrEqual, value: low.clone() }, low_rule))
+                pairs.push((value.clone(), .Compare { op: .LessOrEqual, value: high.clone() }, high_rule))
+            }
+            .InList { value, list, rule } => pairs.push((value.clone(), .OneOf(list.clone()), rule)),
+            .InSubquery { value, number, correlated: false, rule } => pairs.push((value.clone(), .InQuery(number), rule)),
+            _ => {}
+        }
+        for (column, wanted, rule) in move pairs {
+            let .Column(at) = column else { continue }
+            if at < first || at > rowid || !wanted.known_before(first) { continue }
+            // For `column = 5`, a text column with '5.0' and '5' has the number 5 twice, but these texts do not stand together.
+            if at != rowid && rule.affinity.is_number() && !schema.columns[at - first].affinity.is_number() { continue }
+            limits.push(ColumnLimit { at, wanted, rule, text: condition.text.clone(), from_left: condition.least < first })
+        }
+    }
+    limits
+}
+
+/// Whether a scan can start with this limit. `<>` finds almost everything, so it does not help.
+fn Wanted.known_before(wanted: Wanted, first: u64) -> bool {
+    match wanted {
+        .Compare { op, value } => op != .NotEqual && value.known_before(first, true),
+        .OneOf(list) => list.view_of().all { value => value.known_before(first, true) },
+        .InQuery(_) | .NotNull => true,
+    }
+}
+
+/// `5 < x` is `x > 5`.
+fn BinaryOp.from_the_right(op: BinaryOp) -> BinaryOp {
+    match op { .Less => .Greater, .LessOrEqual => .GreaterOrEqual, .Greater => .Less, .GreaterOrEqual => .LessOrEqual, _ => op }
+}
+
+/// Whether each row that fulfils the condition fulfils `needed` too. If this is not obvious, the answer is no.
+fn Formula.implies(condition: Formula, needed: Formula) -> bool {
+    if condition == needed { return true }
+    // `x IS NOT NULL` follows from every comparison with x, because a comparison with NULL is never true.
+    let .Unary { op: .Not, operand: .Compare { op: .Is, left, right: .Constant(.Null), .. } } = needed else { return false }
+    match condition {
+        .Compare { op, left: a, right: b, .. } => op != .Is && (a == left || b == left),
+        .Between { value, .. } | .InList { value, .. } | .InSubquery { value, .. } => value == left,
+        _ => false,
+    }
+}
+
+// --- The order of the rows ---
+
+/// The direction in which the rows come in the wanted order. `None` if there is none.
+fn Access.direction_for(access: Access, keys: Vec<SortKey>, rowid: u64) -> Option<Direction> {
+    let found: Option<Direction> = .None
+    let fixed = access.fixed()
+    let next = fixed.len()
+    for key in keys {
+        // This column has the same value in all rows.
+        if (fixed.view_of().any { part => part.at == key.position && part.part.collation == key.collation }) { continue }
+        // No two rows are equal up to here, so the other keys, which belong to the same table, do not matter.
+        if next == access.parts.len() { break }
+        let KeyColumn { at, part } = access.parts[next]
+        if at != key.position { return .None }
+        if at != rowid {
+            if part.collation != key.collation { return .None }
+            // In an index, NULL is the smallest value.
+            if key.nulls_first == key.descending { return .None }
+        }
+        let direction: Direction = if part.descending == key.descending { .Forward } else { .Backward }
+        if found is .Some(other) && other != direction { return .None }
+        found = .Some(direction)
+        next += 1
+    }
+    .Some(found ?? .Forward)
+}
+
+/// The first parts that have only one value.
+fn Access.fixed(access: Access) -> Vec<KeyColumn> {
+    let fixed: Vec<KeyColumn> = []
+    for i in 0..access.equal.len() {
+        if !access.equal[i].is_one_value() { break }
+        fixed.push(access.parts[i])
+    }
+    fixed
+}
+
+// --- The choice ---
+
+/// Chooses one way to read a table. This is a fixed rule that knows nothing about the values in the table. Block 10 will
+/// estimate how many pages each way reads.
+fn choose_access(move accesses: Vec<Access>) -> Access {
+    let best: u64 = 0
+    for i in 1..accesses.len() { if accesses[i].is_better(accesses[best]) { best = i } }
+    accesses.swap_remove(best) ?? accesses[0].clone()
+}
+
+fn Access.is_better(a: Access, b: Access) -> bool {
+    let (x, y) = (a.merits(), b.merits())
+    for i in 0..x.len() { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+/// What counts for a way to read a table. The first number that differs decides.
+fn Access.merits(access: Access) -> Vec<u64> {
+    let ends: u64 = 0
+    for ops in [(BinaryOp.Greater, BinaryOp.GreaterOrEqual), (.Less, .LessOrEqual)] {
+        if (access.range.view_of().any { limit => limit.wanted is .Compare { op, .. } && (op == ops.0 || op == ops.1) }) { ends += 1 }
+    }
+    let of_table = access.index.is_none()
+    [
+        // It finds at most one row. In the table itself, this reads the fewest pages.
+        if !access.finds_one() { 0 } else if of_table { 2 } else { 1 },
+        // More columns with known values leave fewer rows, and one value leaves fewer than a list.
+        access.equal.len(),
+        access.fixed().len(),
+        // A range with two ends is smaller than one with one end. An index with a WHERE has fewer rows from the start.
+        ends + (if access.index is .Some(index) && index.where.is_some() { 1 } else { 0 }),
+        // No sort.
+        if access.in_order { 1 } else { 0 },
+        // Through an index, each row costs a search in the table, unless the index has all that the query needs.
+        if of_table { 2 } else if access.covers { 1 } else { 0 },
+    ]
+}
+
+/// Whether there can be only one row.
+fn Access.finds_one(access: Access) -> bool {
+    let .Some(index) = access.index else { return access.fixed().len() == 1 }
+    // A unique index can have many NULLs, and IS finds them.
+    index.unique && access.equal.len() >= index.columns.len() && (access.equal.view_of()[..index.columns.len()].all { limit => limit.wanted is .Compare { op: .Equal, .. } })
+}
+
+fn Access.uses_left(access: Access) -> bool { (access.equal.view_of().any { limit => limit.from_left }) || (access.range.view_of().any { limit => limit.from_left }) }

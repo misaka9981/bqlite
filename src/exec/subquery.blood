@@ -29,8 +29,8 @@ pub enum Question {
 
 enum Answer {
     One(Value),
-    /// The keys of all values that are not NULL, and whether there was a NULL.
-    Many { keys: Set<Vec<u8>>, has_null: bool },
+    /// The values that are not NULL by their keys, and whether there was a NULL.
+    Many { values: Map<Vec<u8>, Value>, has_null: bool },
 }
 
 /// Answers query `number` for the outer row `here`. `wanted` is the value before IN.
@@ -50,17 +50,23 @@ fn answer_of(number: u64, wanted: Option<Value>, here: Here, mut pager: Pager, m
     }
     match queries[number].answer {
         .Some(.One(v)) => v.clone(),
-        .Some(.Many { keys, has_null }) => {
+        .Some(.Many { values, has_null }) => {
             let v = wanted ?? .Null
             // Nothing is in an empty list, not even NULL.
-            if keys.is_empty() && !has_null { return .Integer(0) }
+            if values.is_empty() && !has_null { return .Integer(0) }
             if v is .Null { return .Null }
             let .In(rule) = queries[number].question else { return .Null }
             // Next to a NULL, a value that was not found is unknown and not false.
-            if keys.contains(key_for(rule, v)) { .Integer(1) } else if has_null { .Null } else { .Integer(0) }
+            if values.contains(key_for(rule, v)) { .Integer(1) } else if has_null { .Null } else { .Integer(0) }
         }
         .None => .Null,
     }
+}
+
+/// The values that a query after IN gives, without NULL. Equal ones come only once.
+fn list_of(number: u64, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<Value> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let _ = answer_of(number, .None, Here { outer, row: [] }, mut pager, mut queries)?
+    if queries[number].answer is .Some(.Many { values, .. }) { values.values() } else { [] }
 }
 
 fn run_query(mut plan: Operator, question: Question, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Answer needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -68,20 +74,19 @@ fn run_query(mut plan: Operator, question: Question, outer: [Value], mut pager: 
         .Value => .One(if plan.next(mut pager, mut queries, outer)? is .Some(row) { row[0].clone() } else { .Null }),
         .Exists => .One(.Integer(if plan.next(mut pager, mut queries, outer)?.is_some() { 1 } else { 0 })),
         .In(rule) => {
-            let keys: Set<Vec<u8>> = Set.new()
+            let values: Map<Vec<u8>, Value> = Map.new()
             let has_null = false
             while plan.next(mut pager, mut queries, outer)? is .Some(row) {
-                if row[0] is .Null { has_null = true } else { let _ = keys.insert(key_for(rule, row[0])) }
+                if row[0] is .Null { has_null = true } else { values.insert(key_for(rule, row[0]), row[0].clone()) }
             }
-            .Many { keys, has_null }
+            .Many { values, has_null }
         }
     }
 }
 
 /// Two values have the same key if the rule says that they are equal.
 fn key_for(rule: Rule, v: Value) -> Vec<u8> {
-    let same = if rule.affinity.is_number() { number_if_whole(v.clone()) } else if rule.affinity == .Text { Affinity.Text.convert(v.clone()) } else { v.clone() }
     let key = std.bytes.Bytes.new()
-    push_key(mut key, same, rule.collation)
+    push_key(mut key, rule.converted(v.clone()), rule.collation)
     key.into_vec()
 }

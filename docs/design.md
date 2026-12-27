@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 6, and 7a.
+Done: blocks 1 to 7.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -290,11 +290,19 @@ index on people(age):   ... | 29, rowid 7 | 30, rowid 2 | 30, rowid 9 | 31, rowi
 
 ### 7b: queries that use an index
 
+| File | Owns |
+|---|---|
+| `src/exec/access.blood` | All ways to read one table, and `choose_access`, which picks one |
+| `src/exec/scan.blood`, `range.blood` | Reading a table or an index in the chosen way |
+| `tests/measure_indexes.py` | When an index is faster than a scan, and when it is slower |
+
 - **The scan gets its rows from an index** if a condition compares its first columns: `=`, `IS`, `IN`, `<`, `BETWEEN`. A join uses an index of the inner table in the same way.
 - **An index gives an order,** so a sort can go away. If the index has all the columns that a query needs, the table is not read.
 - **The choice is a fixed rule** without statistics: the rowid first, then a unique index with all columns equal, then the most equal columns. Block 10 replaces the rule by costs. Symptom until then: a query that finds half of the table gets slower with an index.
 - **A query gives the same rows with and without an index.** The tests run both.
-- **Not covered:** `WITHOUT ROWID` tables, indexes on expressions, `REINDEX`.
+- **`UPDATE` and `DELETE` change rows in rowid order,** whatever index found them. Otherwise `UPDATE t SET id = id - 1` could fail or not, depending on the index.
+- **Measured** on 1,000,000 rows: one row costs 8 pages with an index, and 10,055 without. An index that finds 1% of the rows is 4 times faster than a scan. At 5% it is slower, and at 50% 10 times slower, because each row costs a search in the table.
+- **Not covered:** `WITHOUT ROWID` tables, indexes on expressions, `REINDEX`, `OR` over several indexes, `LIKE` with an index, a sort of only the last columns.
 
 ## Block 8: write-ahead log
 

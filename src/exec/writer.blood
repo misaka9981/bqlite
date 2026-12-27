@@ -145,7 +145,7 @@ fn Writer.finish(w: Writer) fails { Refused } { for rule in w.unmet.keys() { fai
 /// Deletes all rows of a table before it is dropped, if a foreign key could notice.
 fn Writer.empty_table(mut w: Writer, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     if !(w.keys.view_of().any { key => key.parent == .Some(0) || !pager.unmet.is_empty() }) { return }
-    let rows = w.tables[0].table.rows(mut pager, std.i64.MIN, std.i64.MAX)?
+    let rows = w.tables[0].table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     let rowids: Vec<i64> = []
     while rows.next(mut pager, w.tables[0].table.schema)? is .Some(row) { rowids.push(row.rowid) }
     for rowid in rowids {

@@ -3,6 +3,9 @@
 Each file has a table with random columns, and then queries and changes on it. Both programs must print the same bytes
 and refuse the same statements. At the end, each one must read the same rows from the file of the other.
 
+Most tables have random indexes. Then sqlite3 gets NOT INDEXED after each table, so its answers come from the table alone.
+bqlite answers twice: with NOT INDEXED, and with its indexes. The script counts how many queries really used an index.
+
 Run from the repository root: python3 -I tests/compare_sql.py [--full]
 """
 
@@ -42,6 +45,11 @@ class Writer:
     def __init__(self, seed):
         self.rng = random.Random(seed)
         self.has_key = self.rng.random() < 0.5
+        self.indexes, self.partial = [], []
+        if seed % 4:
+            self.indexes = [self.index(number) for number in range(self.rng.randint(1, 5))]
+        # An UPDATE that takes the rows in another order can break a unique index at another row, or not at all.
+        self.table = "t NOT INDEXED" if self.indexes else "t"
         self.values = [*COLUMNS, *COLUMNS, "rowid", *(["id"] if self.has_key else []), *LITERALS]
 
     def literal(self):
@@ -99,8 +107,56 @@ class Writer:
             columns.append(f"{name} {self.rng.choice(TYPES)}{default}{collation}")
         return f"CREATE TABLE t({', '.join(columns)})"
 
+    def index(self, number):
+        columns = self.rng.sample([*COLUMNS, *(["id"] if self.has_key else [])], self.rng.choice([1, 1, 2, 2, 3]))
+        parts = [name + self.rng.choice(["", "", " COLLATE NOCASE", " COLLATE BINARY", " COLLATE RTRIM"]) + self.rng.choice(["", " DESC"]) for name in columns]
+        where = ""
+        if self.rng.random() < 0.25:
+            name = self.rng.choice(COLUMNS)
+            conditions = self.rng.choice([[f"{name} IS NOT NULL"], [f"{name} IS NOT NULL"], [f"{name} > 1"], [f"{name} < 'b'", f"{self.rng.choice(COLUMNS)} IS NOT NULL"], [f"{name} IN (1, 2, 'a')"]])
+            self.partial += conditions
+            where = f" WHERE {' AND '.join(conditions)}"
+        return f"CREATE {self.rng.choice(['UNIQUE ', '', '', '', '', ''])}INDEX i{number} ON t({', '.join(parts)}){where}"
+
+    def simple_condition(self):
+        """A condition that an index can often use."""
+        name = self.rng.choice([*COLUMNS, *COLUMNS, "rowid"])
+        column = name + self.rng.choice(["", "", "", "", " COLLATE NOCASE", " COLLATE BINARY", " COLLATE RTRIM"])
+        value = lambda: self.rng.choice([self.literal(), self.literal(), str(self.rng.randint(-1, 3)), repr(self.rng.choice("aAbB")), f"CAST({self.literal()} AS {self.rng.choice(TYPES[:-1])})"])
+        kinds = [lambda: f"{column} {self.rng.choice(['=', '=', '=', 'IS', '<', '<=', '>', '>=', '<>'])} {value()}"] * 5
+        kinds += [lambda: f"{value()} {self.rng.choice(['=', '<', '<=', '>', '>='])} {column}", lambda: f"{column} BETWEEN {value()} AND {value()}", lambda: f"{column} IS NOT NULL"]
+        kinds += [lambda: f"{column} IN ({', '.join(value() for _ in range(self.rng.randint(1, 5)))})"] * 2
+        kinds += [lambda: f"{column} IN (SELECT {self.rng.choice(COLUMNS)} FROM {self.table} WHERE rowid < {self.rng.randint(0, 9)})"]
+        kinds += [lambda: self.rng.choice(self.partial)] * 3 if self.partial else []
+        return self.rng.choice(kinds)()
+
+    def search(self):
+        """A query for which an index can find the rows, or give their order."""
+        where = f" WHERE {' AND '.join(self.simple_condition() for _ in range(self.rng.choice([1, 1, 2, 2, 3, 4])))}" if self.rng.random() < 0.85 else ""
+        kind = self.rng.random()
+        if kind < 0.15:
+            # Equal texts can look different, and any of them is a right answer.
+            best = lambda: f"lower(rtrim({self.rng.choice(['min', 'max'])}({self.rng.choice([*COLUMNS, 'rowid'])}{self.rng.choice(['', '', ' COLLATE NOCASE'])})))"
+            return f"SELECT {', '.join(best() for _ in range(self.rng.choice([1, 1, 1, 2])))} FROM {self.table}{where}"
+        if kind < 0.3:
+            names = self.rng.sample(COLUMNS, self.rng.randint(1, 2))
+            order = f" ORDER BY {names[0]}{self.rng.choice(['', ' DESC', ' NULLS LAST'])}, {names[-1]}, 1" if self.rng.random() < 0.5 else ""
+            return f"SELECT count(*), total(rowid), lower(rtrim({names[0]})) FROM {self.table}{where} GROUP BY {', '.join(names)}{order}"
+        columns = self.rng.sample(COLUMNS, self.rng.randint(1, 3)) + self.rng.choice([[], ["rowid"]])
+        text = f"SELECT {', '.join(f'quote({name})' for name in columns)} FROM {self.table}{where}"
+        if self.rng.random() < 0.3:
+            return text
+        terms = [name + self.rng.choice(["", "", "", " COLLATE NOCASE", " COLLATE RTRIM"]) for name in self.rng.sample(COLUMNS, self.rng.randint(0, 2))]
+        # Often the same direction for all, so that an index can have it.
+        same = self.rng.choice(["", " DESC", None])
+        direction = lambda: self.rng.choice(["", " DESC", " DESC NULLS FIRST", " NULLS LAST"]) if same is None else same
+        text += f" ORDER BY {', '.join(term + direction() for term in [*terms, 'rowid'])}"
+        return text + self.rng.choice(["", " LIMIT 3", " LIMIT 5 OFFSET 2"])
+
     def where(self):
         kind = self.rng.random()
+        if self.indexes and kind < 0.15:
+            return f" WHERE {self.simple_condition()} AND {self.simple_condition()}"
         if kind < 0.25:
             return ""
         if kind < 0.55:
@@ -111,10 +167,14 @@ class Writer:
         return f" WHERE {self.expression(self.rng.randint(1, 5))}"
 
     def select(self):
-        distinct = self.rng.random() < 0.25
+        if self.indexes and self.rng.random() < 0.6:
+            return self.search()
+        # Of equal values that look different, DISTINCT keeps the one that comes first, and an index can change which one that is.
+        distinct = not self.indexes and self.rng.random() < 0.25
         results = [self.expression(self.rng.randint(0, 5)) for _ in range(self.rng.randint(1, 3))]
-        text = f"SELECT {'DISTINCT ' if distinct else ''}{', '.join(f'{e} AS x{i}' for i, e in enumerate(results))} FROM t{self.where()}"
-        if self.rng.random() < 0.5:
+        text = f"SELECT {'DISTINCT ' if distinct else ''}{', '.join(f'{e} AS x{i}' for i, e in enumerate(results))} FROM {self.table}{self.where()}"
+        limit = self.rng.random() < 0.3
+        if self.rng.random() < 0.5 or limit and self.indexes:
             terms = []
             for _ in range(self.rng.randint(1, 3)):
                 # SQLite turns `1.5 NOTNULL` into 1, and that is the number of a column then. In a function, it is not.
@@ -124,7 +184,7 @@ class Writer:
             # Without a last term that tells all rows apart, sqlite3 orders equal rows as it likes.
             terms += [str(i + 1) for i in range(len(results))] if distinct else ["rowid"]
             text += f" ORDER BY {', '.join(terms)}"
-        if self.rng.random() < 0.3:
+        if limit:
             text += f" LIMIT {self.rng.choice([0, 1, 3, 10, -1, repr('2'), 2.0])}" + self.rng.choice(["", " OFFSET 2", " OFFSET -1"])
         return text
 
@@ -138,7 +198,7 @@ class Writer:
         if self.rng.random() < 0.05:
             return "INSERT INTO t DEFAULT VALUES"
         if self.rng.random() < 0.05:
-            return f"INSERT INTO t({', '.join(COLUMNS)}) SELECT d, c, b, a FROM t WHERE rowid < 20 ORDER BY rowid LIMIT 5"
+            return f"INSERT INTO t({', '.join(COLUMNS)}) SELECT d, c, b, a FROM {self.table} WHERE rowid < 20 ORDER BY rowid LIMIT 5"
         return f"INSERT INTO t({', '.join(columns)}) VALUES " + ", ".join(f"({', '.join(map(value, columns))})" for _ in range(self.rng.randint(1, 4)))
 
     def update(self):
@@ -146,10 +206,11 @@ class Writer:
         changes = [f"{name} = {self.without_errors(lambda: self.expression(2))}" for name in names]
         if self.rng.random() < 0.3:
             changes.append(self.rng.choice(["rowid = rowid + 1000", "rowid = rowid - 1", "rowid = 7", "rowid = -rowid"]))
-        return f"UPDATE t SET {', '.join(changes)}{self.without_errors(self.where)}"
+        return f"UPDATE {self.table} SET {', '.join(changes)}{self.without_errors(self.where)}"
 
     def statements(self):
         yield self.create()
+        yield from self.indexes
         yield self.insert()
         # Most statements share a transaction, because each commit waits for the disk.
         yield "BEGIN"
@@ -166,9 +227,9 @@ class Writer:
             elif kind < 0.92:
                 yield from [self.update(), DUMP]
             elif kind < 0.94:
-                yield from [f"DELETE FROM t WHERE rowid = {self.rng.randint(1, 40)}", DUMP]
+                yield from [f"DELETE FROM {self.table} WHERE rowid = {self.rng.randint(1, 40)}", DUMP]
             elif kind < 0.95:
-                yield from [f"DELETE FROM t{self.without_errors(self.where)}", DUMP]
+                yield from [f"DELETE FROM {self.table}{self.without_errors(self.where)}", DUMP]
             elif kind < 0.952:
                 yield from ["ROLLBACK", "BEGIN"]
             else:
@@ -193,21 +254,68 @@ def is_known(reason, wanted):
     return "ESCAPE" in f"{reason}{wanted}" or "not UTF-8" in f"{reason}"
 
 
+def same_look(printed):
+    """The rows, with 2 for 2.0, all digits for 2.5e+18, and one kind of zero."""
+    text = re.sub(r"-?\d\.\d+e\+1[5-8]\b", lambda found: str(int(float(found[0]))), printed.decode())
+    text = re.sub(r"(?<![\w.])(-?\d+)\.0(?![\d.e])", r"\1", text)
+    return re.sub(r"(?<![\w.])-0(?![\w.])", "0", text).split("\n")
+
+
+def plans(db, queries):
+    """Counts what bqlite does for the queries."""
+    texts, _ = run([programs.bqlite, "shell", str(db)], [f"EXPLAIN {sql}" for sql in queries])
+    counts = collections.Counter()
+    for sql, text in zip(queries, texts):
+        text = text.decode()
+        search = re.search(r"\bwith the index i\d", text)
+        counts["queries with indexes there"] += 1
+        counts["search in an index"] += bool(search)
+        counts["search with IN in an index"] += bool(search) and " IN (" in sql
+        counts["all entries of an index in order"] += "all entries of the index" in text
+        counts["the index is enough"] += "without reading the table" in text
+        counts["backward in an index"] += bool(re.search(r"the index i\d.*, backward", text))
+        counts["ORDER BY without a sort"] += "ORDER BY" in sql and "the index i" in text and "sort by" not in text
+        counts["GROUP BY without a sort"] += "GROUP BY" in sql and "the index i" in text and "sort by" not in text
+        counts["min or max from one entry"] += "stop at the first value" in text
+    return counts
+
+
 def compare(folder, seed):
-    ours, theirs = folder / f"{seed}.db", folder / f"{seed}-sqlite.db"
-    programs.create(ours)
+    """With indexes, one file of bqlite uses them, and the others get NOT INDEXED."""
+    writer = Writer(seed)
+    statements = [*writer.statements(), DUMP]
+    theirs = folder / f"{seed}-sqlite.db"
+    other = run([*[part for part in SQLITE if part != "-bail"], str(theirs)], statements)
+    counts = collections.Counter()
+    for indexed in [False, True] if writer.indexes else [False]:
+        ours = folder / f"{seed}-{indexed}.db"
+        programs.create(ours)
+        texts = [sql.replace(" NOT INDEXED", "") for sql in statements] if indexed else statements
+        counts += compare_answers(ours, theirs, seed, texts, other, bool(writer.indexes))
+        if indexed:
+            counts += plans(ours, [sql for sql in texts if sql.startswith("SELECT") and "FROM t" in sql and sql != DUMP])
+    return counts
+
+
+def compare_answers(ours, theirs, seed, statements, answers, any_order):
     bqlite_shell, sqlite_shell = [programs.bqlite, "shell"], [part for part in SQLITE if part != "-bail"]
-    statements = [*Writer(seed).statements(), DUMP]
     one, our_errors = run([*bqlite_shell, str(ours)], statements)
-    other, their_errors = run([*sqlite_shell, str(theirs)], statements)
+    other, their_errors = answers
     counts = collections.Counter(statements=len(statements))
     for number, sql in enumerate(statements):
         reason, wanted = our_errors.get(number), their_errors.get(number)
         if sql.startswith("SELECT") and is_known(reason, wanted):
             counts["not compared"] += 1
             continue
-        same = one[number] == other[number] and (reason is None) == (wanted is None)
-        check(same, f"seed {seed}, statement {number}", statements[0], sql, f"bqlite:  {one[number][-1500:]} {reason}", f"sqlite3: {other[number][-1500:]} {wanted}")
+        a, b = one[number], other[number]
+        if any_order and sql.startswith("SELECT") and "ORDER BY" not in sql:
+            a, b = sorted(a.split(b"\n")), sorted(b.split(b"\n"))
+        if "lower(rtrim(" in sql:
+            a, b = (same_look(x if isinstance(x, bytes) else b"\n".join(x)) for x in (a, b))
+            if "ORDER BY" not in sql:
+                a, b = sorted(a), sorted(b)
+        same = a == b and (reason is None) == (wanted is None)
+        check(same, f"seed {seed}, statement {number}", *[text for text in statements if text.startswith("CREATE")], sql, f"bqlite:  {one[number][-1500:]} {reason}", f"sqlite3: {other[number][-1500:]} {wanted}")
         counts["refused by both"] += reason is not None
         counts["printed bytes"] += len(one[number])
     # Each program reads the file of the other.
@@ -238,13 +346,16 @@ def compare_reals(folder, seed, count):
 
 def main():
     started = time.monotonic()
-    rounds = 5000 if FULL else 150
+    rounds = 5000 if FULL else 100
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder)
         jobs = [(compare_reals, folder, seed, 2000) for seed in range(rounds // 25)] + [(compare, folder, seed) for seed in range(rounds)]
         counts = sum(programs.run_together(jobs), collections.Counter())
     check(counts["not compared"] < counts["statements"] / 50, "too many queries are not compared", counts)
+    check(counts["search in an index"] > counts["queries with indexes there"] / 10, "too few queries use an index", counts)
+    for what in ("search with IN in an index", "all entries of an index in order", "the index is enough", "backward in an index", "ORDER BY without a sort", "GROUP BY without a sort", "min or max from one entry"):
+        check(counts[what] > counts["queries with indexes there"] / 400, f"too few queries: {what}", counts)
     for what, count in counts.items():
         print(f"  {what}: {count:,}")
     print(f"compare_sql: bqlite and sqlite3 give the same answers for {rounds} random tables ({time.monotonic() - started:.0f} s)")

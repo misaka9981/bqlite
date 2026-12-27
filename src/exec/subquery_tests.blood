@@ -70,7 +70,7 @@ test "EXPLAIN shows the queries inside a query" {
         defer db.close()
         make_people_and_pets(mut db)?
         assert run(mut db, "EXPLAIN SELECT name FROM people WHERE id IN (SELECT owner FROM pets) AND EXISTS (SELECT 1 FROM pets WHERE owner = id)")? == [
-            "project name", "`-- filter (id IN (SELECT owner FROM pets)) AND EXISTS (SELECT 1 FROM pets WHERE (owner = id))", "    `-- scan people: all rows",
+            "project name", "`-- filter (id IN (SELECT owner FROM pets)) AND EXISTS (SELECT 1 FROM pets WHERE (owner = id))", "    `-- scan people: all rows, only where (id IN (SELECT owner FROM pets))",
             "(SELECT owner FROM pets) runs once:", "`-- project owner", "    `-- scan pets: all rows",
             "(SELECT 1 FROM pets WHERE (owner = id)) runs again for each outer row:", "`-- project 1", "    `-- filter (owner = id)", "        `-- scan pets: all rows",
         ]

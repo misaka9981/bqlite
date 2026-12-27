@@ -4,7 +4,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 
 - **File format:** SQLite's. The real `sqlite3` reads bqlite's files, and the tests use it as the judge.
 - **Power loss:** a change is done completely or not at all, and a finished change survives. Tests cut the power on a simulated disk to check this.
-- **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries do not use them yet.
+- **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `EXPLAIN` shows which index a query uses, and `NOT INDEXED` after a table forbids them.
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -22,7 +22,8 @@ tools/blood run -- shell school.db     # then type SQL, or .help
 CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
 INSERT INTO people(name, age) VALUES ('Ann', 30), ('Bob', 25);
 SELECT name FROM people WHERE age > 26 ORDER BY name;
-EXPLAIN SELECT name FROM people WHERE id = 1;    -- the steps of the query
+CREATE INDEX by_age ON people(age);
+EXPLAIN SELECT name FROM people WHERE age = 30;  -- the steps of the query, with the index
 ```
 
 `shell school.db < file.sql` runs a file. It prints what `sqlite3 school.db < file.sql` prints.
@@ -40,12 +41,14 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | Script | Compares |
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
-| `tests/compare_sql.py` | Random statements on random tables print the same and leave the same rows |
+| `tests/compare_sql.py` | Random statements on random tables, most with random indexes, print the same and leave the same rows. It fails if too few queries use an index |
 | `tests/compare_constraints.py` | Both accept and refuse the same random changes to tables with rules and unique indexes, name the same rule, and keep the same rows |
-| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows |
+| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows, with and without indexes |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_indexes.py` | The same for indexes, each checked after every kind of change. It also prints how long a large index takes |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
+
+`python3 -I tests/measure_indexes.py` is not a check. It shows on a million rows how many pages and how much time an index saves, and when it is slower than reading the whole table. It takes about a minute.

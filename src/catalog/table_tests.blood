@@ -15,7 +15,7 @@ priv fn new_database() -> Pager needs { std.sys.Fs } fails { std.sys.IoError, Re
 /// All rows of a table at once.
 priv fn all_rows(mut pager: Pager, table: str) -> Vec<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let opened = read_catalog(mut pager)?.open(table)?
-    let rows = opened.rows(mut pager, std.i64.MIN, std.i64.MAX)?
+    let rows = opened.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     let all: Vec<Row> = []
     while rows.next(mut pager, opened.schema)? is .Some(row) { all.push(row) }
     all

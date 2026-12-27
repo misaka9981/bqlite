@@ -9,6 +9,8 @@ pub fn run_change(mut pager: Pager, move change: ChangePlan) -> Option<str> need
     // or find one twice.
     let rows: Vec<Vec<Value>> = []
     while change.source.next(mut pager)? is .Some(row) { rows.push(row) }
+    // They change in the order of the table, so an index can not decide whether `SET id = id - 1` meets a row that is still there.
+    if change.kind is .Update(_) | .Delete { rows.sort_by { a, b => last_integer(a).cmp(last_integer(b)) } }
     pager.start_writing()?
     errdefer pager.undo()
     let failed: Option<str> = .None
@@ -104,13 +106,13 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
         .Update(update) => {
             let writer = p.writer(update.table.text, false)?
             let schema = writer.tables[0].table.schema.clone()
-            let rows = p.rows_to_change(update.table, update.alias, update.where)?
+            let rows = p.rows_to_change(update.table, update.alias, update.not_indexed, update.where)?
             let set = [(target(schema, assignment.column)?, p.bind(assignment.value)?.formula) for assignment in update.set]
             ChangePlan { label: "update ${schema.name}", source: p.finish(rows), writer, chosen: update.on_conflict, kind: .Update(set) }
         }
         .Delete(delete) => {
             let writer = p.writer(delete.table.text, false)?
-            let rows = p.rows_to_change(delete.table, delete.alias, delete.where)?
+            let rows = p.rows_to_change(delete.table, delete.alias, delete.not_indexed, delete.where)?
             ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", source: p.finish(rows), writer, chosen: .None, kind: .Delete }
         }
         .CreateTable(create) => {

@@ -75,9 +75,16 @@ priv fn check_file(mut db: Pager, trees: Vec<Tree>) -> u64 needs { std.sys.Fs } 
     levels
 }
 
-/// All rows of a tree in the order the cursor gives them.
+/// The rows of a tree in the order the cursor gives them. Backward, there must be the same rows.
 priv fn rows_between(mut db: Pager, tree: Tree, from: i64, to: i64) -> Vec<Expected> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let cursor = tree.rows(mut db, from, to)?
+    let rows = all_of(mut db, tree.rows(mut db, from, to, .Forward)?)?
+    let backward = all_of(mut db, tree.rows(mut db, from, to, .Backward)?)?
+    backward.reverse()
+    assert backward == rows
+    rows
+}
+
+priv fn all_of(mut db: Pager, move cursor: Cursor) -> Vec<Expected> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let rows: Vec<Expected> = []
     while cursor.next(mut db)? is .Some(row) { rows.push(Expected { rowid: row.rowid, content: row.record.view_of().to_vec() }) }
     rows
@@ -230,15 +237,17 @@ test "finding a row reads one page per level" {
         let later = Pager.open(TREE_DB)?
         defer later.close()
         later.begin()?
-        assert rows_between(mut later, tree, 12345, 12345)?.len() == 1
+        assert all_of(mut later, tree.rows(mut later, 12345, 12345, .Forward)?)?.len() == 1
         dbg("one of 20000 rows: ${later.pages_read} pages read, ${shape.levels} levels, $pages pages in the table")
         assert (later.pages_used, later.pages_read) == (shape.levels, shape.levels)
         // The next row lies in the same leaf page, so the file is not read again.
-        assert rows_between(mut later, tree, 12346, 12346)?.len() == 1
+        assert all_of(mut later, tree.rows(mut later, 12346, 12346, .Backward)?)?.len() == 1
         assert (later.pages_used, later.pages_read) == (2 * shape.levels, shape.levels)
         later.pages_used = 0
-        assert rows_between(mut later, tree, std.i64.MIN, std.i64.MAX)?.len() == 20000
+        assert all_of(mut later, tree.rows(mut later, std.i64.MIN, std.i64.MAX, .Forward)?)?.len() == 20000
         assert later.pages_used == pages
+        assert all_of(mut later, tree.rows(mut later, std.i64.MIN, std.i64.MAX, .Backward)?)?.len() == 20000
+        assert later.pages_used == 2 * pages
     }
 }
 

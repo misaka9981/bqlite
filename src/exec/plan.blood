@@ -185,23 +185,29 @@ fn Planner.values(mut p: Planner, rows: Vec<Vec<Expr>>) -> QueryPart fails { Ref
     QueryPart { plan: Operator.values(formulas), columns: first, names, matches: [], correlated: false }
 }
 
+/// First every name gets its meaning. Only then is it known which columns the query uses and which order it wants, and
+/// this decides how the tables are read. The operators come last.
 fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, alone: bool) -> QueryPart fails { Refused } {
     let top = p.scopes.len() - 1
     // Every expression can use the aliases, except those of the result columns.
     let aliases: Vec<Alias> = []
     for column in query.columns { if column is .One { value, alias: .Some(alias), .. } { aliases.push(Alias { name: alias.text.clone(), value: value.clone() }) } }
     p.scopes[top].aliases = aliases.clone()
-    let plan = p.plan_from(query.from, query.where)?
+    let steps = p.steps_of(query.from, query.where)?
     let results = expand(query.columns, p.scopes[top].tables)?
 
     let calls: Vec<Expr> = []
     for result in results { result.value.push_aggregates(mut calls) }
     let in_results = calls.len()
+    let groups: Option<Groups> = .None
+    let having: Vec<Condition> = []
+    let used_by_calls: u64 = 0
     if !query.group_by.is_empty() || !calls.is_empty() {
         if query.having is .Some(having) { having.push_aggregates(mut calls) }
         for term in order_by { term.value.push_aggregates(mut calls) }
-        plan = p.plan_groups(move plan, query.group_by, results, calls, in_results)?
-        if query.having is .Some(having) { plan = plan.filter(p.conditions(having)?) }
+        groups = .Some(p.groups(query.group_by, results, calls, in_results)?)
+        used_by_calls = p.scopes[top].used.len()
+        if query.having is .Some(condition) { having = p.conditions(condition)? }
     } else if query.having.is_some() {
         fail Refused { reason: "HAVING needs groups: use GROUP BY, or an aggregate function in the result columns" }
     }
@@ -233,16 +239,57 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
         }
         matches.push(position)
     }
+
+    let order = RowOrder { keys: keys_in_row(keys, formulas), skip_nulls: false }
+    let sorted = keys.is_empty()
+    let plan: Operator = if move groups is .Some(groups) {
+        // If ORDER BY has only columns of GROUP BY, the groups can come in this order.
+        if groups.sort_as(order.keys) { sorted = true }
+        // If no other column is used, the smallest or largest value is all that matters.
+        if p.scopes[top].used.len() == used_by_calls { groups.find_best(p.scopes[top].first) }
+        p.group(move steps, move groups, query.group_by).filter(having)
+    } else {
+        let (rows, in_order) = p.join_steps(move steps, order)
+        if in_order { sorted = true }
+        rows
+    }
+    if sorted { formulas.truncate(width) }
     plan = plan.project(formulas, std.text.join([result.text.clone() for result in results], ", "))
     collations.truncate(width)
     if query.distinct { plan = plan.distinct(collations) }
-    if !keys.is_empty() { plan = plan.sort(keys, width, commas(order_by)) }
+    if !sorted { plan = plan.sort(keys, width, commas(order_by)) }
     QueryPart { plan, columns, names, matches, correlated: false }
 }
 
-/// Plans GROUP BY and the aggregate functions. The scope gets their results as more values of the row.
+/// The same keys with the positions of their columns in the whole row. None if a key is not just a column.
+fn keys_in_row(keys: Vec<SortKey>, formulas: Vec<Formula>) -> Vec<SortKey> {
+    let found: Vec<SortKey> = []
+    for key in keys {
+        let .Column(at) = formulas[key.position] else { return [] }
+        found.push(SortKey { position: at, ..key })
+    }
+    found
+}
+
+/// What GROUP BY and the aggregate functions need to run.
+struct Groups {
+    keys: Vec<GroupKey>,
+    /// The values of the keys that are not just columns. They go after the values of the tables.
+    more: Vec<Formula>,
+    aggregates: Vec<Aggregate>,
+    /// How many values a row has before the results of the aggregate functions.
+    width: u64,
+    /// The aggregate functions, for EXPLAIN.
+    label: str,
+    /// The order in which the rows must come, with positions in the whole row. All rows of a group stand together then.
+    order: RowOrder,
+    /// Whether the first value that is not NULL is the answer, if the rows come in this order.
+    first_only: bool,
+}
+
+/// Reads GROUP BY and the aggregate functions. The scope gets their results as more values of the row.
 /// The first `in_results` calls stand in result columns, so they do not see the aliases.
-fn Planner.plan_groups(mut p: Planner, move plan: Operator, group_by: Vec<Expr>, results: Vec<ResultItem>, calls: Vec<Expr>, in_results: u64) -> Operator fails { Refused } {
+fn Planner.groups(mut p: Planner, group_by: Vec<Expr>, results: Vec<ResultItem>, calls: Vec<Expr>, in_results: u64) -> Groups fails { Refused } {
     let top = p.scopes.len() - 1
     let first = p.scopes[top].first
     let (keys, sorted): (Vec<GroupKey>, Vec<SortKey>) = ([], [])
@@ -255,12 +302,10 @@ fn Planner.plan_groups(mut p: Planner, move plan: Operator, group_by: Vec<Expr>,
             p.end() - first + more.len() - 1
         }
         keys.push(GroupKey { position, collation: bound.collation() })
-        sorted.push(SortKey { position, collation: bound.collation(), descending: false, nulls_first: true })
+        sorted.push(SortKey { position: first + position, collation: bound.collation(), descending: false, nulls_first: true })
     }
     p.scopes[top].end += more.len()
-    if !more.is_empty() { plan = plan.extend(move more, commas(group_by)) }
     let width = p.end() - first
-    if !keys.is_empty() { plan = plan.sort(sorted, width, commas(group_by)) }
 
     let aggregates: Vec<Aggregate> = []
     let bounds: Vec<(str, Bound)> = []
@@ -288,7 +333,39 @@ fn Planner.plan_groups(mut p: Planner, move plan: Operator, group_by: Vec<Expr>,
     p.scopes[top].end += bounds.len()
     let label = std.text.join([call.0.clone() for call in bounds], ", ")
     p.scopes[top].calls = bounds
-    plan.group(keys, aggregates, width, group_by, label)
+    Groups { keys, more, aggregates, width, label, order: RowOrder { keys: sorted, skip_nulls: false }, first_only: false }
+}
+
+/// Changes the order of the groups to the order of ORDER BY. Returns false if ORDER BY uses something else than the keys.
+fn Groups.sort_as(mut groups: Groups, wanted: Vec<SortKey>) -> bool {
+    let keys = groups.order.keys
+    if wanted.is_empty() || !(wanted.view_of().all { term => keys.view_of().any { key => key.position == term.position && key.collation == term.collation } }) { return false }
+    let order = wanted.clone()
+    for key in keys { if !(wanted.view_of().any { term => key.position == term.position && key.collation == term.collation }) { order.push(key) } }
+    groups.order.keys = order
+    true
+}
+
+/// If the query wants only one min or max, asks for the rows in the order that has it first.
+fn Groups.find_best(mut groups: Groups, first: u64) {
+    if !groups.keys.is_empty() || groups.aggregates.len() != 1 { return }
+    let call = groups.aggregates[0]
+    if call.function != .Min && call.function != .Max { return }
+    let .Column(at) = call.arguments[0] else { return }
+    if at < first { return }
+    let largest = call.function == .Max
+    groups.order = RowOrder { keys: [SortKey { position: at, collation: call.collation, descending: largest, nulls_first: !largest }], skip_nulls: true }
+    groups.first_only = true
+}
+
+/// The groups of the joined rows.
+fn Planner.group(p: Planner, move steps: Vec<JoinStep>, move groups: Groups, group_by: Vec<Expr>) -> Operator {
+    let Groups { keys, more, aggregates, width, label, order, first_only } = move groups
+    let first = p.scopes[p.scopes.len() - 1].first
+    let (plan, in_order) = p.join_steps(move steps, order)
+    if !more.is_empty() { plan = plan.extend(move more, commas(group_by)) }
+    if !keys.is_empty() && !in_order { plan = plan.sort([SortKey { position: key.position - first, ..key } for key in order.keys], width, commas(group_by)) }
+    plan.group(keys, aggregates, width, first_only && in_order, group_by, label)
 }
 
 /// Collects the calls of aggregate functions in an expression. Those inside a query belong to that query.
@@ -319,9 +396,10 @@ fn Expr.push_aggregates(expr: Expr, mut calls: Vec<Expr>) {
 }
 
 /// Plans the rows that UPDATE or DELETE changes. Their rowid is the last value. The scope of the table stays open.
-pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, where: Option<Expr>) -> Operator fails { Refused } {
+pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, not_indexed: bool, where: Option<Expr>) -> Operator fails { Refused } {
     p.scopes.push(Scope.new(0))
-    p.plan_from(.Some(From { first: .Table { name: table.clone(), alias: alias.clone() }, joins: [] }), where)?
+    let steps = p.steps_of(.Some(From { first: .Table { name: table.clone(), alias: alias.clone(), not_indexed }, joins: [] }), where)?
+    p.join_steps(move steps, RowOrder { keys: [], skip_nulls: false }).0
 }
 
 pub fn formulas_of(bounds: Vec<Bound>) -> Vec<Formula> { [bound.formula.clone() for bound in bounds] }

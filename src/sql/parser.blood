@@ -280,7 +280,7 @@ fn Parser.members(mut p: Parser, move value: Expr) -> Expr fails { Refused } {
     if !p.sees("(") {
         let name = p.table_name()?
         if p.sees("(") { fail p.unsupported("functions that give a table") }
-        let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None }, joins: [] }), where: .None, group_by: [], having: .None }
+        let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None, not_indexed: false }, joins: [] }), where: .None, group_by: [], having: .None }
         return .InSelect { value: move value, select: Select { first: .Query(all), rest: [], order_by: [], limit: .None } }
     }
     p.at += 1
@@ -601,14 +601,15 @@ fn Parser.source(mut p: Parser) -> Source fails { Refused } {
     let name = p.table_name()?
     if p.sees("(") { fail p.unsupported("functions that give a table") }
     let alias = p.alias()?
-    p.skip_not_indexed()?
-    .Table { name, alias }
+    .Table { name, alias, not_indexed: p.not_indexed()? }
 }
 
-/// `NOT INDEXED` after a table asks SQLite to use no index. The rows are the same, so it is not in the tree.
-fn Parser.skip_not_indexed(mut p: Parser) fails { Refused } {
+/// `NOT INDEXED` after a table forbids its indexes. The rows are the same without them.
+fn Parser.not_indexed(mut p: Parser) -> bool fails { Refused } {
     if p.sees("INDEXED") { fail p.unsupported("INDEXED BY") }
-    if p.take("NOT") { p.expect("INDEXED")? }
+    if !p.take("NOT") { return false }
+    p.expect("INDEXED")?
+    true
 }
 
 // --- Statements ---
@@ -703,14 +704,14 @@ fn Parser.insert(mut p: Parser, on_conflict: Option<OnConflict>) -> Insert fails
 
 fn Parser.update(mut p: Parser) -> Update fails { Refused } {
     let on_conflict = p.or_action()?
-    let (table, alias) = p.changed_table()?
+    let (table, alias, not_indexed) = p.changed_table()?
     p.expect("SET")?
     let set: Vec<Assignment> = [p.assignment()?]
     while p.take(",") { set.push(p.assignment()?) }
     if p.sees("FROM") { fail p.unsupported("FROM in an UPDATE") }
     let where = p.where()?
     p.refuse_returning()?
-    Update { on_conflict, table, alias, set, where }
+    Update { on_conflict, table, alias, not_indexed, set, where }
 }
 
 fn Parser.assignment(mut p: Parser) -> Assignment fails { Refused } {
@@ -722,18 +723,17 @@ fn Parser.assignment(mut p: Parser) -> Assignment fails { Refused } {
 
 fn Parser.delete(mut p: Parser) -> Delete fails { Refused } {
     p.expect("FROM")?
-    let (table, alias) = p.changed_table()?
+    let (table, alias, not_indexed) = p.changed_table()?
     let where = p.where()?
     p.refuse_returning()?
-    Delete { table, alias, where }
+    Delete { table, alias, not_indexed, where }
 }
 
 /// The table that an UPDATE or a DELETE changes. Here another name needs AS.
-fn Parser.changed_table(mut p: Parser) -> (Name, Option<Name>) fails { Refused } {
+fn Parser.changed_table(mut p: Parser) -> (Name, Option<Name>, bool) fails { Refused } {
     let table = p.table_name()?
     let alias: Option<Name> = if p.take("AS") { .Some(p.name()?) } else { .None }
-    p.skip_not_indexed()?
-    (table, alias)
+    (table, alias, p.not_indexed()?)
 }
 
 fn Parser.refuse_returning(p: Parser) fails { Refused } {

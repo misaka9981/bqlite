@@ -6,6 +6,10 @@ NULLs, equal values, and values of all types, so that conditions are often true,
 The order of the rows is compared only if ORDER BY fixes it. If equal values look different, such as 1 and 1.0, SQLite
 may keep any of them in a group. So such values count as the same here.
 
+Half of the databases have random indexes. sqlite3 gets only the unique ones, and NOT INDEXED after each table, so its
+answers come from the tables alone. bqlite answers twice: with NOT INDEXED, and with its indexes. The script counts how
+many queries used an index.
+
 Run from the repository root: python3 -I tests/compare_queries.py [--full]
 """
 
@@ -20,11 +24,14 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from compare_sql import run
+from compare_sql import plans, run, same_look
 from programs import SQLITE, check
 
 FULL = "--full" in sys.argv
 QUERIES = 300
+NOT_INDEXED = " NOT INDEXED"
+# With two spaces, it stays there for bqlite too.
+ALWAYS = " NOT  INDEXED"
 TABLES = {"r": ["a", "b", "c"], "s": ["a", "b", "d"], "t": ["id", "a", "e"]}
 NUMBERS = ["0", "1", "1", "2", "2", "3", "NULL", "NULL", "1.5", "2.0", "-1"]
 TEXTS = ["'1'", "'2'", "'a'", "'b'", "'2.0'", "''", "X'61'"]
@@ -48,6 +55,8 @@ class Writer:
         # With NOCASE and RTRIM, a group has texts that look different, and SQLite may keep any of them. So there are no groups then.
         self.collated = seed % 4 == 0
         self.names = 0
+        self.indexed = seed % 8 >= 4
+        self.unique = set()
         # The names of real tables.
         self.real = {*TABLES}
 
@@ -71,8 +80,20 @@ class Writer:
                 collation = f" COLLATE {self.pick('NOCASE', 'RTRIM')}" if self.collated and self.chance(0.5) else ""
                 defs.append("id INTEGER PRIMARY KEY" if name == "id" else f"{name} {self.pick('INT', 'INT', 'TEXT', 'REAL', 'NUMERIC', '', '')}{collation}")
             yield f"CREATE TABLE {table}({', '.join(defs)})"
+        for number in range(self.rng.randint(3, 8) if self.indexed else 0):
+            yield self.index(number)
         for table in TABLES:
             yield from self.fill(table)
+
+    def index(self, number):
+        table = self.pick(*TABLES)
+        columns = self.rng.sample(TABLES[table], self.pick(1, 1, 1, 2, 2, 3))
+        unique = self.chance(0.1)
+        parts = [name + self.pick("", "", "", "", " COLLATE NOCASE") + ("" if unique else self.pick("", " DESC")) for name in columns]
+        where = self.pick("", "", "", f" WHERE {columns[-1]} IS NOT NULL", f" WHERE {columns[0]} > 0")
+        if unique:
+            self.unique.add(table)
+        return f"CREATE {'UNIQUE ' if unique else ''}INDEX i{number} ON {table}({', '.join(parts)}){where}"
 
     def fill(self, table):
         for _ in range(self.pick(0, 2, 3, 4, 5)):
@@ -144,7 +165,7 @@ class Writer:
         argument = self.rng.choice(scopes[0].columns)
         if self.chance(0.3):
             argument = f"{argument} {self.pick('+', '*')} {self.value(scopes, depth - 1)}"
-        elif scopes[0].single and self.chance(0.2):
+        elif scopes[0].single and not self.indexed and self.chance(0.2):
             return f"group_concat(CAST({argument} AS INT){self.pick('', ', 7')})"
         return f"{name}({'DISTINCT ' if name in ('count', 'sum') and self.chance(0.3) else ''}{argument})"
 
@@ -163,7 +184,7 @@ class Writer:
             return f"({text}) AS {name}", name, columns, False
         table = self.pick(*TABLES)
         self.real.add(name)
-        return f"{table} AS {name}", name, TABLES[table], True
+        return f"{table} AS {name}{NOT_INDEXED if self.indexed else ''}", name, TABLES[table], True
 
     def source_list(self, outer, depth):
         text, name, columns, real = self.source(outer, depth)
@@ -236,7 +257,7 @@ class Writer:
             keys = [key for key in keys if re.search("[a-z]", key)]
             group = Scope([f"({key})" for key in keys] or ["1"], False)
             values = [self.aggregate(scopes, 1) if self.chance(0.6) else self.value([group], 1) for _ in range(width)]
-            if scope.single and not self.collated and self.chance(0.3):
+            if scope.single and not self.collated and not self.indexed and self.chance(0.3):
                 values[-1] = self.rng.choice(scope.columns)
             if not any(re.match(r"(count|sum|total|avg|min|max|group_concat)\(", value) for value in values) and not keys:
                 values[0] = self.aggregate(scopes, 1)
@@ -270,6 +291,8 @@ class Writer:
             while re.search("UNION|INTERSECT|EXCEPT", query):
                 # If the first part has a REAL column, sqlite3 can turn the numbers of the others into REAL. In a TEXT column, that shows.
                 query = self.query(width, [], 2)
+            # Of equal rows that look different, LIMIT would store the first ones, and an index changes which these are.
+            query = query.replace(NOT_INDEXED, ALWAYS)
             yield f"INSERT INTO {table}({', '.join(columns)}) SELECT * FROM ({query}) ORDER BY {', '.join(f'{i + 1}{self.binary()}' for i in range(width))} LIMIT 4"
         elif kind < 0.75:
             changes = []
@@ -278,10 +301,12 @@ class Writer:
                 # For a join with the table that changes, sqlite3 can use an index that it made before the first change.
                 while re.search(rf"\b{table} AS", value) and re.search(r"JOIN|, [rst(]", value):
                     value = self.value([scope], 2)
-                changes.append(f"{name} = {value}")
-            yield f"UPDATE {table} SET {', '.join(changes)}{self.where([scope], 2)}"
+                changes.append(f"{name} = {value}".replace(NOT_INDEXED, ALWAYS))
+            # The order of the changes decides whether a unique index stops them.
+            hint = "" if not self.indexed else ALWAYS if table in self.unique else NOT_INDEXED
+            yield f"UPDATE {table}{hint} SET {', '.join(changes)}{self.where([scope], 2)}"
         else:
-            yield f"DELETE FROM {table}{self.where([scope], 2)}"
+            yield f"DELETE FROM {table}{NOT_INDEXED if self.indexed else ''}{self.where([scope], 2)}"
             yield from self.fill(table)
 
     def statements(self):
@@ -302,12 +327,6 @@ class Writer:
         yield "COMMIT", True
 
 
-def same_look(printed):
-    """The rows, with 2 for 2.0 and with one kind of zero."""
-    text = re.sub(r"(?<![\w.])(-?\d+)\.0(?![\d.e])", r"\1", printed.decode())
-    return re.sub(r"(?<![\w.])-0(?![\w.])", "0", text).split("\n")
-
-
 def is_known(sql, reason, wanted):
     """Whether only sqlite3 refuses a query, for a reason that does not matter."""
     # If a RIGHT JOIN comes after USING, sqlite3 replaces `*` by names that it then calls ambiguous. bqlite knows which columns are meant.
@@ -315,12 +334,27 @@ def is_known(sql, reason, wanted):
 
 
 def compare(folder, seed):
-    ours, theirs = folder / f"{seed}.db", folder / f"{seed}-sqlite.db"
-    programs.create(ours)
-    statements = list(Writer(seed).statements())
+    writer = Writer(seed)
+    statements = list(writer.statements())
+    # sqlite3 3.54 uses an index for `2 NOT IN (SELECT a FROM t NOT INDEXED)` anyway. If its order is DESC, sqlite3 does not
+    # notice a NULL in it, and gives 1 instead of NULL.
+    wanted = ["SELECT 1 WHERE 0" if sql.startswith("CREATE INDEX") else sql for sql, _ in statements]
+    answers = run([part for part in SQLITE if part != "-bail"] + [str(folder / f"{seed}-sqlite.db")], wanted)
+    counts = collections.Counter()
+    for use_indexes in [False, True] if writer.indexed else [False]:
+        ours = folder / f"{seed}-{use_indexes}.db"
+        programs.create(ours)
+        given = [(sql.replace(NOT_INDEXED, ""), ordered) for sql, ordered in statements] if use_indexes else statements
+        counts += compare_answers(ours, seed, given, answers)
+        if use_indexes:
+            counts += plans(ours, [sql for sql, _ in given if sql.startswith("SELECT") and not sql.startswith("SELECT rowid")])
+    return counts
+
+
+def compare_answers(ours, seed, statements, answers):
     texts = [sql for sql, _ in statements]
     one, our_errors = run([programs.bqlite, "shell", str(ours)], texts)
-    other, their_errors = run([part for part in SQLITE if part != "-bail"] + [str(theirs)], texts)
+    other, their_errors = answers
     counts = collections.Counter(statements=len(statements))
     for number, (sql, ordered) in enumerate(statements):
         reason, wanted = our_errors.get(number), their_errors.get(number)
@@ -349,6 +383,7 @@ def main():
         programs.build(folder)
         counts = sum(programs.run_together([(compare, folder, seed) for seed in range(rounds)]), collections.Counter())
     check(counts["with rows"] > counts["statements"] / 2 and counts["refused by both"] < counts["statements"] / 10, "the queries are too boring", counts)
+    check(counts["search in an index"] > counts["queries with indexes there"] / 10, "too few queries use an index", counts)
     print("  " + ", ".join(f"{what}: {count:,}" for what, count in counts.items()))
     print(f"compare_queries: bqlite and sqlite3 give the same answers for {rounds} random databases ({time.monotonic() - started:.0f} s)")
 

@@ -15,7 +15,7 @@ pub struct Row {
     pub values: Vec<Value>,
 }
 
-/// Reads the rows of a table one at a time, in rowid order.
+/// Reads the rows of a table one at a time, in rowid order or backward.
 pub struct Rows { cursor: Cursor }
 
 /// One row of the list on page 1. Tables, indexes, triggers, and views are all listed there.
@@ -95,7 +95,7 @@ pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { st
     let first = pager.read_page(1)?
     if std.bytes.load_u32_be(first, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
     let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44) }
-    let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX)?
+    let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     while cursor.next(mut pager)? is .Some(raw) {
         let row = decode_record(raw.record)?
         if row.len() != 5 { fail Refused { reason: "the file is damaged: the list of tables has a row without 5 values" } }
@@ -177,8 +177,8 @@ fn stored_schema(sql: str) -> Schema fails { Refused } {
 }
 
 /// The rows with rowids `from` to `to`, both included.
-pub fn Table.rows(table: Table, mut pager: Pager, from: i64, to: i64) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    Rows { cursor: table.tree.rows(mut pager, from, to)? }
+pub fn Table.rows(table: Table, mut pager: Pager, from: i64, to: i64, direction: Direction) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    Rows { cursor: table.tree.rows(mut pager, from, to, direction)? }
 }
 
 /// The next row, or `None` after the last one. Its values are as the schema of the table says.
@@ -199,7 +199,7 @@ pub fn Rows.next(mut rows: Rows, mut pager: Pager, schema: Schema) -> Option<Row
 
 /// The row with this rowid.
 pub fn Table.find_row(table: Table, mut pager: Pager, rowid: i64) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let rows = table.rows(mut pager, rowid, rowid)?
+    let rows = table.rows(mut pager, rowid, rowid, .Forward)?
     rows.next(mut pager, table.schema)?
 }
 

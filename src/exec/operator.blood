@@ -14,7 +14,7 @@ enum Kind {
     /// Rows from the SQL text. A SELECT without a table has one empty row.
     Values(Vec<Vec<Formula>>),
     /// The rows of a table with the rowid after the last column.
-    Scan { table: Table, limits: Vec<RowidLimit> },
+    Scan { table: Table, access: Access },
     /// Only the rows for which all of these are true.
     Filter(Vec<Formula>),
     /// Computes the values of a new row from each row.
@@ -29,7 +29,8 @@ enum Kind {
     /// Remembers the rows of its input. The second input of a join runs many times, and this makes it cheap.
     Keep,
     /// Makes one row from each group of rows. The input is sorted by the keys, so a group ends when they change.
-    Group { keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64 },
+    /// With `first_only`, the first value that is not NULL is the result of the only call.
+    Group { keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, first_only: bool },
     /// The rows of both inputs, one input after the other.
     Append { second_first: bool },
     /// The rows of the first input that are in the second one, or those that are not.
@@ -54,8 +55,9 @@ pub struct SortKey {
 struct State {
     /// How many rows the operator gave so far.
     count: u64,
-    /// Where a scan is.
-    rows: Option<Rows>,
+    /// Where a scan of a table or of an index is.
+    in_table: Option<TableScan>,
+    in_index: Option<IndexScan>,
     /// The keys of the rows that Distinct let through, or that Lookup looks for.
     seen: Set<Vec<u8>>,
     /// All rows of the input, for the operators that need them at once.
@@ -72,7 +74,7 @@ struct State {
     bounds: Option<(u64, u64)>,
 }
 
-fn State.new() -> State { State { count: 0, rows: .None, seen: Set.new(), kept: .None, current: .None, matched: false, partners: [], checked: 0, bounds: .None } }
+fn State.new() -> State { State { count: 0, in_table: .None, in_index: .None, seen: Set.new(), kept: .None, current: .None, matched: false, partners: [], checked: 0, bounds: .None } }
 
 fn operator(move label: str, move kind: Kind, move inputs: Vec<Operator>) -> Operator { Operator { label, kind, inputs, state: State.new() } }
 
@@ -94,19 +96,7 @@ fn Operator.next(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>,
             op.state.count += 1
             .Some([f.value(Here { outer, row: [] }, mut pager, mut queries)? for f in rows[op.state.count - 1]])
         }
-        .Scan { table, limits } => {
-            if op.state.rows.is_none() {
-                let range = range_of(limits, false, outer, mut pager, mut queries)?
-                if range.from > range.to { return .None }
-                op.state.rows = .Some(table.rows(mut pager, range.from, range.to)?)
-            }
-            let rows = std.mem.take(mut op.state.rows) ?? return .None
-            let next = rows.next(mut pager, table.schema)?
-            op.state.rows = .Some(rows)
-            let .Some(row) = next else { return .None }
-            row.values.push(.Integer(row.rowid))
-            .Some(row.values)
-        }
+        .Scan { table, access } => next_scanned(table, access, mut op.state, mut pager, mut queries, outer)?,
         .Filter(conditions) => loop {
             let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
             if all_true(conditions, Here { outer, row }, mut pager, mut queries)? { return .Some(row) }
@@ -130,7 +120,7 @@ fn Operator.next(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>,
             op.state.count += 1
             .Some(rows[op.state.count - 1].clone())
         }
-        .Group { keys, calls, width } => next_group(keys, calls, width, mut op.inputs[0], mut op.state, mut pager, mut queries, outer)?,
+        .Group { keys, calls, width, first_only } => next_group(keys, calls, width, first_only, mut op.inputs[0], mut op.state, mut pager, mut queries, outer)?,
         .Append { second_first } => {
             // `count` is the number of inputs that ended.
             while op.state.count < 2 {
@@ -234,10 +224,7 @@ fn limit_value(limit: Formula, mut pager: Pager, mut queries: Vec<Subquery>) -> 
 /// The operators as a tree. The rows flow from the bottom to the top. Each line after the first starts with `indent`.
 fn Operator.tree(op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, indent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let text = op.label.clone()
-    if op.kind is .Scan { limits, .. } {
-        text.push(": ${range_of(limits, true, [], mut pager, mut queries)?}")
-        for limit in limits { if !limit.value.is_constant() { text.push(", only where ${limit.text}") } }
-    }
+    if op.kind is .Scan { access, .. } { text.push(access.description(mut pager, mut queries)?) }
     text.push("\n")
     for i in 0..op.inputs.len() {
         let (branch, more) = if i + 1 < op.inputs.len() { ("|-- ", "|   ") } else { ("`-- ", "    ") }

@@ -34,7 +34,7 @@ pub fn aggregate_named(name: str, arguments: u64) -> AggregateFunction fails { R
 
 /// The next group. Its row is a row of the group, and then the result of each call.
 /// So a column that is not in GROUP BY has the value of this row: the first one, or the one with the result of min or max.
-fn next_group(keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, mut input: Operator, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn next_group(keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, first_only: bool, mut input: Operator, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let first = std.mem.take(mut state.current)
     if first.is_none() && state.count == 0 { first = input.next(mut pager, mut queries, outer)? }
     let tallies = [Tally.new() for _ in calls]
@@ -46,7 +46,7 @@ fn next_group(keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, mut input:
     }
     state.count += 1
     let _ = add_row(mut tallies, calls, Here { outer, row: chosen }, mut pager, mut queries)?
-    while input.next(mut pager, mut queries, outer)? is .Some(row) {
+    while !(first_only && tallies[0].count > 0) && input.next(mut pager, mut queries, outer)? is .Some(row) {
         for key in keys {
             if compare_values(chosen[key.position], row[key.position], key.collation) != .Equal {
                 state.current = .Some(row)

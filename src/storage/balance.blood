@@ -24,6 +24,10 @@ struct Step {
     max: i64,
 }
 
+/// Which way a cursor goes through a tree.
+@derive(Copy, Eq)
+pub enum Direction { Forward, Backward }
+
 // --- The way down ---
 
 fn open_root(mut p: Pager, root: u32, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } { open_page(mut p, [], root, of_index, std.i64.MIN, std.i64.MAX)? }

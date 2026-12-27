@@ -148,8 +148,9 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
         .InSelect { value, select } => {
             let v = p.bind(value)?
             let (query, column) = p.one_column(select)?
-            let .Subquery { number, correlated } = p.subquery(move query, .In(rule_for(v, column)), "$select") else { return v }
-            plain(.InSubquery { value: v.formula.clone(), number, correlated }, [v])
+            let rule = rule_for(v, column)
+            let .Subquery { number, correlated } = p.subquery(move query, .In(rule), "$select") else { return v }
+            plain(.InSubquery { value: v.formula.clone(), number, correlated, rule }, [v])
         }
     }
 }

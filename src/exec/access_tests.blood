@@ -1,0 +1,196 @@
+namespace bqlite
+
+/// 2000 rows on about 120 pages: `n` has the numbers 0 to 1999 in another order than the rowids, `g` has 0 to 9, and `half` is n / 2.
+priv fn make_spread(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let _ = run(mut db, "CREATE TABLE spread(id INTEGER PRIMARY KEY, n INT, g INT, half REAL, word TEXT)")?
+    for i in 1..=2000 { let _ = run(mut db, "INSERT INTO spread VALUES ($i, $i * 777 % 2000, $i % 10, $i * 777 % 2000 / 2.0, '${"x".repeat(200)}' || $i)")? }
+}
+
+/// The line of EXPLAIN that says how the first table is read, without `scan` and the name of the table.
+priv fn way(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for line in run(mut db, "EXPLAIN $sql")? {
+        let parts = line.split("scan ")
+        if parts.len() < 2 { continue }
+        let at = parts[1].find(": ") ?? 0
+        return parts[1][at + 2..].clone()
+    }
+    ""
+}
+
+priv fn check_ways(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for (sql, wanted) in cases {
+        let found = way(mut db, sql)?
+        if found != wanted { dbg("$sql: $found") }
+        assert found == wanted
+    }
+}
+
+test "a condition uses an index only if the index has the same rules" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, i INT, s TEXT, any, c TEXT COLLATE NOCASE)", "CREATE INDEX by_i ON t(i)", "CREATE INDEX by_s ON t(s)", "CREATE INDEX by_any ON t(any)",
+            "CREATE INDEX by_c ON t(c)", "CREATE TABLE u(i INT, s TEXT)",
+        ] { let _ = run(mut db, sql)? }
+        check_ways(mut db, [
+            ("SELECT * FROM t WHERE i = 5", "with the index by_i, only where (i = 5)"), ("SELECT * FROM t WHERE '5' >= i", "with the index by_i, only where ('5' >= i)"),
+            ("SELECT * FROM t WHERE i IS NULL AND 1", "with the index by_i, only where (i IS NULL)"), ("SELECT * FROM t WHERE i IN (1, 2)", "with the index by_i, only where (i IN (1, 2))"),
+            ("DELETE FROM t WHERE i < 5", "with the index by_i, without reading the table, only where (i < 5)"),
+            ("SELECT * FROM t NOT INDEXED WHERE i = 5", "all rows"), ("UPDATE t NOT INDEXED SET s = 1 WHERE i = 5", "all rows"), ("DELETE FROM t NOT INDEXED WHERE i = 5", "all rows"),
+            // These find almost all rows, or change the value of the column before they compare it.
+            ("SELECT * FROM t WHERE i <> 5", "all rows"), ("SELECT * FROM t WHERE +i = 5", "all rows"), ("SELECT * FROM t WHERE i = 5 OR s = 5", "all rows"), ("SELECT * FROM t WHERE i = s", "all rows"),
+            // The order of an index is that of its collation.
+            ("SELECT * FROM t WHERE s = 'a' COLLATE NOCASE", "all rows"), ("SELECT * FROM t WHERE c > 'a'", "with the index by_c, only where (c > 'a')"), ("SELECT * FROM t WHERE c > 'a' COLLATE BINARY", "all rows"),
+            // As numbers, '5' and '5.0' are equal. In the index of a text column, '50' can stand between them.
+            ("SELECT * FROM t WHERE s = 5", "with the index by_s, only where (s = 5)"), ("SELECT * FROM t WHERE s = CAST(5 AS INT)", "all rows"), ("SELECT * FROM t WHERE any = CAST(5 AS INT)", "all rows"),
+            ("SELECT * FROM t WHERE any = 5", "with the index by_any, only where (any = 5)"), ("SELECT * FROM t WHERE i = CAST(5 AS TEXT)", "with the index by_i, only where (i = CAST(5 AS TEXT))"),
+        ])?
+    }
+}
+
+test "the fixed rule chooses between several ways" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b, c, d UNIQUE)", "CREATE INDEX ab ON t(a, b)", "CREATE INDEX b ON t(b DESC)", "CREATE INDEX c_few ON t(c) WHERE b > 5 AND a IS NOT NULL",
+        ] { let _ = run(mut db, sql)? }
+        check_ways(mut db, [
+            // One row by the rowid, one row by a unique index, then the index with the most known columns, then a range.
+            ("SELECT * FROM t WHERE a = 1 AND b = 2 AND d = 3 AND id = 4", "only rowid 4"),
+            ("SELECT * FROM t WHERE a = 1 AND b = 2 AND d = 3", "with the index sqlite_autoindex_t_1, only where (d = 3)"),
+            ("SELECT * FROM t WHERE a = 1 AND b = 2 AND d > 3", "with the index ab, only where (a = 1) AND (b = 2)"),
+            ("SELECT * FROM t WHERE a = 1 AND b > 2 AND b <= 9 AND c = 3", "with the index ab, only where (a = 1) AND (b > 2) AND (b <= 9)"),
+            ("SELECT * FROM t WHERE a = 1 AND id > 4", "with the index ab, only where (a = 1)"),
+            ("SELECT * FROM t WHERE a > 1 AND b = 2", "with the index b, only where (b = 2)"),
+            ("SELECT * FROM t WHERE a > 1 AND id > 4", "rowids from 5"),
+            ("SELECT * FROM t WHERE b = 2 AND id > 4", "with the index b, only where (b = 2) AND (id > 4)"),
+            // The second column alone is spread over the whole index.
+            ("SELECT * FROM t NOT INDEXED WHERE b = 2", "all rows"),
+            // The rows without an entry in the index are not lost.
+            ("SELECT * FROM t WHERE c = 3", "all rows"), ("SELECT * FROM t WHERE c = 3 AND b > 5", "with the index b, only where (b > 5)"), ("SELECT * FROM t WHERE c = 3 AND b > 6 AND a = 1", "with the index ab, only where (a = 1) AND (b > 6)"),
+            ("SELECT * FROM t WHERE c = 3 AND b > 5 AND a < 9", "with the index c_few, only where (c = 3)"),
+        ])?
+    }
+}
+
+test "a query with an index reads only the pages that it needs" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_spread(mut db)?
+        for sql in ["CREATE INDEX by_n ON spread(n)", "CREATE INDEX by_g_n ON spread(g, n DESC, half)", "CREATE TABLE few(x)", "INSERT INTO few VALUES (3), (700), (5000), (NULL)"] { let _ = run(mut db, sql)? }
+        for (query, wanted, pages) in [
+            // About 7 pages are for the list of tables and the way down in the index, and 2 for each row in the table.
+            ("id FROM spread WHERE n = 700", "1100", 8u64),
+            ("length(word) > 9 FROM spread WHERE n BETWEEN 700 AND 702", "1 1 1", 16),
+            ("length(word) > 9 FROM spread WHERE n > 1997", "1 1", 14),
+            ("length(word) > 9 FROM spread WHERE n < 2", "1 1", 14),
+            ("length(word) > 9 FROM spread WHERE n IN (5, 7, 5.0, '7', NULL, 'x', 9999)", "1 1", 24),
+            ("length(word) > 9 FROM spread WHERE n IN (SELECT x FROM few)", "1 1", 24),
+            ("id FROM spread WHERE id IN (5, 7, 5.0, '7', NULL, 'x', 9999)", "5 7", 14),
+            // Only the entries of the index.
+            ("count(*), sum(n), sum(half), sum(id) FROM spread WHERE g = 3 AND n < 100", "10|460|230.0|9980", 8),
+            ("max(n) FROM spread", "1999", 8), ("min(n) FROM spread", "0", 8), ("max(id) FROM spread", "2000", 6), ("max(n) FROM spread WHERE g = 3", "1991", 8), ("max(n) FROM spread WHERE n < 50", "49", 8),
+            // Without a sort, LIMIT ends the scan early.
+            ("n FROM spread ORDER BY n DESC LIMIT 3", "1999 1998 1997", 9), ("id FROM spread ORDER BY id DESC LIMIT 2", "2000 1999", 6), ("length(word) > 9 FROM spread ORDER BY n LIMIT 3", "1 1 1", 16),
+            ("n FROM spread WHERE g = 3 ORDER BY n LIMIT 2", "1 11", 8), ("g, count(*) FROM spread GROUP BY g LIMIT 1", "0|200", 12),
+            // The values can come from an outer row.
+            ("x, length(word) > 9 FROM few LEFT JOIN spread ON n = x", "3|1 700|1 5000|NULL NULL|NULL", 32),
+            ("x, (SELECT length(word) > 9 FROM spread WHERE n = x) FROM few", "3|1 700|1 5000|NULL NULL|NULL", 32),
+            ("x FROM few WHERE EXISTS (SELECT 1 FROM spread WHERE n = x)", "3 700", 24),
+        ] {
+            db.pages_used = 0
+            let found = std.text.join(run(mut db, "SELECT $query")?, " ")
+            if found != wanted || db.pages_used > pages { dbg("$query: $found, ${db.pages_used} pages") }
+            assert found == wanted
+            assert db.pages_used <= pages
+        }
+        db.pages_used = 0
+        let _ = run(mut db, "UPDATE spread SET n = n + 1 WHERE n >= 1995")?
+        let _ = run(mut db, "DELETE FROM spread WHERE n = 1996")?
+        assert run(mut db, "SELECT n FROM spread WHERE n > 1993")? == ["1994", "1997", "1998", "1999", "2000"]
+        assert db.pages_used < 200
+    }
+}
+
+test "an index gives the order, or the rows are sorted" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT COLLATE NOCASE)", "INSERT INTO t(a, b) VALUES (2, 'x'), (1, 'B'), (NULL, 'a'), (1, 'b'), (2, 'X'), (NULL, NULL), (3, 'c'), (1, 'a')",
+            "CREATE INDEX ab ON t(a, b DESC)", "CREATE TABLE u(x)", "INSERT INTO u VALUES (2), (1)",
+        ] { let _ = run(mut db, sql)? }
+        for (query, wanted, sorts) in [
+            ("t ORDER BY a", "3 6 2 4 8 1 5 7", false), ("t ORDER BY a DESC", "7 5 1 8 4 2 6 3", false),
+            ("t ORDER BY a NULLS LAST", "2 4 8 1 5 7 3 6", true), ("t ORDER BY a DESC NULLS FIRST, id", "3 6 7 1 5 2 4 8", true),
+            ("t ORDER BY a, b DESC", "3 6 2 4 8 1 5 7", false), ("t ORDER BY a DESC, b, id DESC", "7 5 1 8 4 2 6 3", false), ("t ORDER BY a, b DESC, id", "3 6 2 4 8 1 5 7", false),
+            ("t ORDER BY a, b, id", "6 3 8 2 4 1 5 7", true), ("t ORDER BY a DESC, b DESC, id", "7 1 5 2 4 8 3 6", true), ("t ORDER BY a, b DESC, id DESC", "3 6 4 2 8 5 1 7", true),
+            // Here B and b differ.
+            ("t ORDER BY a, b COLLATE BINARY DESC", "3 6 4 8 2 1 5 7", true),
+            // The rowid makes all rows differ, so nothing after it matters. A column with one value does not matter either.
+            ("t ORDER BY id DESC, a", "8 7 6 5 4 3 2 1", false), ("t WHERE a = 1 ORDER BY b DESC", "2 4 8", false), ("t WHERE a = 1 ORDER BY b, a", "8 4 2", false), ("t WHERE a = 1 ORDER BY id", "2 4 8", true),
+            ("t WHERE a IN (3, 1) ORDER BY a DESC", "7 8 4 2", false), ("t WHERE a IN (3, 1) ORDER BY b, id", "8 2 4 7", true), ("t WHERE id IN (5, 1, 3) ORDER BY id DESC", "5 3 1", false),
+            ("t WHERE a > 1 ORDER BY a DESC LIMIT 2", "7 5", false), ("t WHERE a IS NULL ORDER BY b", "6 3", false),
+            // A join keeps the order of its first table, but not that of the second one.
+            ("t JOIN u ON x = a ORDER BY a DESC, t.id DESC", "5 1 8 4 2", true), ("t JOIN u ON x = a ORDER BY a DESC", "5 1 8 4 2", false), ("t JOIN u WHERE id = 1 ORDER BY id, x", "1 1", true), ("t RIGHT JOIN u ON x = a ORDER BY a DESC, id", "1 5 2 4 8", true),
+        ] {
+            let found = std.text.join(run(mut db, "SELECT id FROM $query")?, " ")
+            let sorted = std.text.join(run(mut db, "EXPLAIN SELECT id FROM $query")?, "\n").contains("sort by")
+            if found != wanted || sorted != sorts { dbg("$query: $found, $sorted") }
+            assert found == wanted
+            assert sorted == sorts
+        }
+        // Groups come in the order of ORDER BY if they can.
+        for (query, wanted, sorts) in [
+            ("a, count(*) FROM t GROUP BY a", "NULL|2 1|3 2|2 3|1", false), ("a, count(*) FROM t GROUP BY a ORDER BY a DESC", "3|1 2|2 1|3 NULL|2", false), ("a, count(*) FROM t GROUP BY 1 ORDER BY 1 NULLS LAST", "1|3 2|2 3|1 NULL|2", true),
+            ("a, lower(b), count(*) FROM t GROUP BY b, a ORDER BY a, b DESC LIMIT 3", "NULL|a|1 NULL|NULL|1 1|b|2", false), ("a FROM t GROUP BY a ORDER BY count(*), a", "3 NULL 2 1", true), ("lower(b) FROM t GROUP BY b", "NULL a b c x", true),
+            ("max(a) FROM t WHERE a < 0", "NULL", false), ("min(a) FROM t WHERE id > 5", "1", false), ("max(b), min(a) FROM t", "x|1", false), ("max(a), id FROM t", "3|7", false),
+        ] {
+            let found = std.text.join(run(mut db, "SELECT $query")?, " ")
+            let sorted = std.text.join(run(mut db, "EXPLAIN SELECT $query")?, "\n").contains("sort by")
+            if found != wanted || sorted != sorts { dbg("$query: $found, $sorted") }
+            assert found == wanted
+            assert sorted == sorts
+        }
+    }
+}
+
+test "an index does not change what UPDATE does" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        // The index finds the rows from the largest id to the smallest. In this order, 3 could not become 2.
+        for sql in ["CREATE TABLE t(id INTEGER PRIMARY KEY, a)", "INSERT INTO t VALUES (1, 9), (2, 8), (3, 7)", "CREATE INDEX i ON t(a)", "UPDATE t SET id = id - 1 WHERE a > 0"] { let _ = run(mut db, sql)? }
+        assert way(mut db, "UPDATE t SET id = id - 1 WHERE a > 0")? == "with the index i, without reading the table, only where (a > 0)"
+        assert run(mut db, "SELECT * FROM t")? == ["0|9", "1|8", "2|7"]
+    }
+}
+
+test "the values from an index are the values of the table" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in [
+            "CREATE TABLE t(a TEXT COLLATE NOCASE, id INTEGER PRIMARY KEY, r REAL, other)", "INSERT INTO t VALUES ('Ann', 7, 3.0, 'o'), ('ANN', 8, 2.5, 'o'), ('bob', 9, 1e300, 'o')",
+            "CREATE INDEX i ON t(a, r DESC, id)",
+        ] { let _ = run(mut db, sql)? }
+        // The file stores 3.0 as the integer 3, and the column id not at all.
+        assert way(mut db, "SELECT id, rowid, r, a FROM t WHERE a = 'ann'")? == "with the index i, without reading the table, only where (a = 'ann')"
+        assert run(mut db, "SELECT id, rowid, r, typeof(r), a FROM t WHERE a = 'ann'")? == ["7|7|3.0|real|Ann", "8|8|2.5|real|ANN"]
+        // All names that a query uses count, wherever they stand.
+        for query in [
+            "a, other FROM t WHERE a = 'ann'", "* FROM t WHERE a = 'ann'", "id FROM t WHERE a = 'ann' AND other = 'o'", "id FROM t WHERE a = 'ann' ORDER BY other", "count(other) FROM t WHERE a = 'ann'",
+            "count(*) FROM t WHERE a = 'ann' GROUP BY other", "id FROM t WHERE a = 'ann' GROUP BY id HAVING max(other) = 'o'", "(SELECT other) FROM t WHERE a = 'ann'", "id FROM t WHERE a = 'ann' AND EXISTS (SELECT 1 WHERE other = 'o')",
+        ] {
+            assert way(mut db, "SELECT $query")? == "with the index i, only where (a = 'ann')"
+            assert run(mut db, "SELECT $query")? == run(mut db, "SELECT ${query.replace("FROM t", "FROM t NOT INDEXED")}")?
+        }
+        // USING compares columns that no expression names.
+        let _ = run(mut db, "CREATE TABLE u(other, a)")?
+        let _ = run(mut db, "INSERT INTO u VALUES ('o', 'ann'), ('p', 'ann')")?
+        assert run(mut db, "SELECT u.a, id FROM t JOIN u USING (other) WHERE t.a = 'bob'")? == ["ann|9"]
+    }
+}

@@ -41,7 +41,7 @@ test "a foreign key can refer to unique columns" {
             assert run(mut db, "SELECT x, y FROM child")? == ["ann|9", "ann|8", "NULL|9", "nobody|NULL", "bob|1"]
             // Only upper and lower case change, so the key stays the same.
             let _ = run(mut db, "UPDATE parent SET a = 'ANN' WHERE b = 9")?
-            assert run(mut db, "SELECT x FROM child WHERE y = 9")? == ["ann", "NULL"]
+            assert run(mut db, "SELECT x FROM child WHERE y = 9 ORDER BY rowid")? == ["ann", "NULL"]
             let _ = run(mut db, "DELETE FROM parent WHERE a = 'ann'")?
             assert run(mut db, "SELECT x, y FROM child")? == ["NULL|NULL", "NULL|NULL", "NULL|9", "nobody|NULL", "bob|1"]
         }
