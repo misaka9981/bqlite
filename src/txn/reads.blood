@@ -1,0 +1,135 @@
+namespace bqlite
+
+// What a concurrent transaction read. A tree is sorted, so each search or scan reads one span of it, from one place to
+// another. The span counts as a whole:
+//
+//   rows 1, 5, 9 of a table.   WHERE id BETWEEN 2 AND 8   reads the span 2 to 8, and not only row 5.
+//
+// If somebody else adds row 7, the query would now give another answer. So row 7 touches this span, although nobody saw it.
+// A search that finds nothing reads a span too: the empty place where the row would be.
+//
+// Tables and indexes look alike here. The key of a row in a table is its rowid, and the key of an index entry is the entry.
+
+/// What a transaction read, in all trees.
+pub struct Reads {
+    trees: Vec<TreeReads>,
+    /// A transaction that creates or drops a table or an index counts as one that read everything. Its new trees got pages
+    /// that a commit in between could have taken too, so its changes cannot be made again on newer pages.
+    all: bool,
+}
+
+struct TreeReads {
+    tree: IndexTree,
+    spans: Vec<Span>,
+    /// When there are this many spans, they are put in order, and those that overlap become one.
+    limit: u64,
+}
+
+/// Everything between two places.
+struct Span { low: Place, high: Place }
+
+const FEW_SPANS: u64 = 64
+
+/// A table as a tree with the rowid as the only value of its keys.
+fn Tree.with_keys(t: Tree) -> IndexTree { IndexTree { root: t.root, order: [] } }
+
+fn before_row(rowid: i64) -> Place { Place { key: [.Integer(rowid)], side: .Before } }
+
+/// Between two rowids is nothing, so the place after row 5 is written as the place before row 6. Then the spans of both touch.
+fn after_row(rowid: i64) -> Place { if rowid == std.i64.MAX { Place { key: [], side: .After } } else { before_row(rowid + 1) } }
+
+/// The order of two places. If one key is only the start of the other one, its place is outside all entries that start with it.
+fn compare_places(a: Place, b: Place, order: [KeyPart]) -> Ordering {
+    let found = compare_keys(a.key, b.key, order)
+    if found != .Equal { return found }
+    if a.key.len() < b.key.len() { return if a.side == .Before { .Less } else { .Greater } }
+    if a.key.len() > b.key.len() { return if b.side == .Before { .Greater } else { .Less } }
+    if a.side == b.side { .Equal } else if a.side == .Before { .Less } else { .Greater }
+}
+
+fn Reads.new() -> Reads { Reads { trees: [], all: false } }
+
+/// Remembers that this transaction read a span. The cursors call this for each row that they give, with the span from their
+/// start up to there. So a query that stops early read only up to where it stopped.
+fn Reads.add(mut reads: Reads, tree: IndexTree, move low: Place, move high: Place) {
+    let i = reads.trees.find_index { of => of.tree.root == tree.root }
+    if i.is_none() { reads.trees.push(TreeReads { tree: tree.clone(), spans: [], limit: FEW_SPANS }) }
+    let at = i ?? reads.trees.len() - 1
+    // A scan only makes its last span longer, so a scan of a million rows is one span.
+    let last = reads.trees[at].spans.len()
+    if last > 0 && grow(mut reads.trees[at].spans[last - 1], low, high, tree.order) { return }
+    reads.trees[at].spans.push(Span { low, high })
+    if reads.trees[at].spans.len() >= reads.trees[at].limit {
+        reads.trees[at].merge()
+        reads.trees[at].limit = 2 * reads.trees[at].spans.len() + FEW_SPANS
+    }
+}
+
+/// Makes a span larger if the other one overlaps it or touches it. Returns false if there is something between them.
+fn grow(mut span: Span, low: Place, high: Place, order: [KeyPart]) -> bool {
+    if compare_places(low, span.high, order) == .Greater || compare_places(high, span.low, order) == .Less { return false }
+    if compare_places(low, span.low, order) == .Less { span.low = low.clone() }
+    if compare_places(high, span.high, order) == .Greater { span.high = high.clone() }
+    true
+}
+
+/// Puts the spans in order. After it, no two of them overlap.
+fn TreeReads.merge(mut reads: TreeReads) {
+    let order = reads.tree.order.clone()
+    let spans = std.mem.take(mut reads.spans)
+    spans.sort_by { a, b => compare_places(a.low, b.low, order) }
+    for span in move spans {
+        let last = reads.spans.len()
+        if last == 0 || !grow(mut reads.spans[last - 1], span.low, span.high, order) { reads.spans.push(span) }
+    }
+}
+
+/// The span with this key, if the transaction read it. The spans must be merged.
+fn TreeReads.span_of(reads: TreeReads, key: [Value]) -> Option<Span> {
+    let from: u64 = 0
+    let to = reads.spans.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if reads.spans[middle].low.is_before(key, reads.tree.order) { from = middle + 1 } else { to = middle }
+    }
+    // The last span that starts before the key.
+    if from > 0 && !reads.spans[from - 1].high.is_before(key, reads.tree.order) { .Some(reads.spans[from - 1].clone()) } else { .None }
+}
+
+/// The first change of a commit that touches something that was read, and the span that it touches.
+fn Reads.touched_by(reads: Reads, commit: Commit) -> Option<(RowChange, TreeChange, Span)> {
+    for row in commit.rows {
+        for change in row.changes {
+            for of in reads.trees {
+                if of.tree.root == change.root() && of.span_of(change.key()) is .Some(span) { return .Some((row.clone(), change.clone(), span)) }
+            }
+        }
+    }
+    .None
+}
+
+// --- For messages ---
+
+/// `row 5`, or `rows 2 to 8`.
+fn Span.of_rows(span: Span) -> str {
+    let from: Option<i64> = if span.low.key.is_empty() || span.low.key[0] == .Integer(std.i64.MIN) { .None } else if span.low.key[0] is .Integer(n) { .Some(n) } else { .None }
+    let to: Option<i64> = if !span.high.key.is_empty() && span.high.key[0] is .Integer(n) { .Some(n - 1) } else { .None }
+    match (from, to) {
+        (.Some(a), .Some(b)) => if a == b { "row $a" } else { "rows $a to $b" },
+        (.Some(a), .None) => "all rows from $a on",
+        (.None, .Some(b)) => "all rows up to $b",
+        (.None, .None) => "all rows",
+    }
+}
+
+/// `all entries`, `the entries (30)`, or `the entries from (30) up to (35)`. A key can have only the first values of the entries.
+fn Span.of_entries(span: Span) -> str {
+    let text = "the entries"
+    if span.low.key.is_empty() && span.high.key.is_empty() { return "all entries" }
+    if span.low.side == .Before && span.high.side == .After && span.low.key == span.high.key { return "the entries ${shown_key(span.low.key)}" }
+    if !span.low.key.is_empty() { text.push(" ${if span.low.side == .Before { "from" } else { "after" }} ${shown_key(span.low.key)}") }
+    if !span.high.key.is_empty() { text.push(" ${if span.high.side == .After { "up to" } else { "before" }} ${shown_key(span.high.key)}") }
+    text
+}
+
+fn shown_key(key: [Value]) -> str { "(${std.text.join(["$v" for v in key], ", ")})" }

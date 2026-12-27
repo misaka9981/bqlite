@@ -20,7 +20,9 @@ fn first_page() -> std.bytes.Bytes {
 /// After this returns, a power loss cannot undo it.
 pub fn create(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let path = std.path.join(dir, name)
-    let pager = open_as(path, .ReadWriteCreate)?
+    let recent = new_recent()
+    defer std.sync.Shared.release_mutex(move recent)
+    let pager = open_as(path, .ReadWriteCreate, 1, recent)?
     defer pager.close()
     pager.start_reading()?
     if std.sys.Fs.size(pager.file)? > 0 { fail std.sys.io(.Exists, path) }

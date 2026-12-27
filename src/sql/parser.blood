@@ -630,6 +630,8 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
             .Immediate
         } else if p.take("EXCLUSIVE") {
             .Exclusive
+        } else if p.take("CONCURRENT") {
+            .Concurrent
         } else {
             let _ = p.take("DEFERRED")
             .Deferred

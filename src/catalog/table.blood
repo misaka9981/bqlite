@@ -61,14 +61,22 @@ pub fn create_table(mut pager: Pager, create: CreateTable) needs { std.sys.Fs } 
 
 fn add_to_list(mut pager: Pager, kind: str, name: str, table: str, root: u32, sql: Value) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     let rowid = next_rowid(mut pager, LIST)?
-    let _ = LIST.insert(mut pager, rowid, encode_record([.Text(kind.clone()), .Text(name.clone()), .Text(table.clone()), .Integer(root.to_i64()), sql.clone()]))?
+    let values: Vec<Value> = [.Text(kind.clone()), .Text(name.clone()), .Text(table.clone()), .Integer(root.to_i64()), sql.clone()]
+    pager.note_row_change("sqlite_master", .None, .Some(Row { rowid, values: values.clone() }))
+    let _ = LIST.insert(mut pager, rowid, encode_record(values))?
+}
+
+fn remove_from_list(mut pager: Pager, rowid: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let rows = LIST.rows(mut pager, rowid, rowid, .Forward)?
+    if rows.next(mut pager)? is .Some(old) { pager.note_row_change("sqlite_master", .Some(Row { rowid, values: decode_record(old.record)? }), .None) }
+    let _ = LIST.delete(mut pager, rowid)?
 }
 
 /// Removes a table with its indexes, and gives back all their pages.
 pub fn Table.drop(table: Table, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     for index in table.indexes { index.drop(mut pager)? }
     free_tree(mut pager, table.tree.root, false)?
-    let _ = LIST.delete(mut pager, table.listed_at)?
+    remove_from_list(mut pager, table.listed_at)?
     count_schema_change(mut pager)?
 }
 
@@ -80,6 +88,7 @@ fn count_schema_change(mut pager: Pager) needs { std.sys.Fs } fails { std.sys.Io
     if std.bytes.load_u32_be(first, 44) == 0 { first.put_u32_be(44, 4) }
     first.put_u32_be(56, 1)
     pager.write_page(1, move first)
+    pager.reads.all = true
 }
 
 /// The list of tables as it is when a statement starts.
@@ -204,7 +213,10 @@ pub fn Table.find_row(table: Table, mut pager: Pager, rowid: i64) -> Option<Row>
 }
 
 /// The rowid for a new row that does not say which one it wants.
-pub fn Table.next_rowid(table: Table, mut pager: Pager) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } { next_rowid(mut pager, table.tree)? }
+pub fn Table.next_rowid(table: Table, mut pager: Pager) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let next = next_rowid(mut pager, table.tree)?
+    pager.choose_rowid(table.tree, next)
+}
 
 // These two change only the table and not its indexes. A statement changes rows through `Writer.change_row`.
 
@@ -243,6 +255,10 @@ fn text_or_empty(v: Value) -> str { if v is .Text(text) { text.clone() } else { 
 
 fn next_rowid(mut pager: Pager, tree: Tree) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(largest) = tree.largest_rowid(mut pager)? else { return 1 }
-    if largest == std.i64.MAX { fail Refused { reason: "the largest possible rowid is used. Delete row $largest first, or give a rowid." } }
+    if largest == std.i64.MAX {
+        // It matters that this row is there, so it counts as read.
+        if pager.concurrent { pager.reads.add(tree.with_keys(), before_row(largest), after_row(largest)) }
+        fail Refused { reason: "the largest possible rowid is used. Delete row $largest first, or give a rowid." }
+    }
     largest + 1
 }

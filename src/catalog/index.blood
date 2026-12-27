@@ -104,9 +104,8 @@ pub fn Index.entry(index: Index, schema: Schema, row: Row) -> Vec<Value> {
 pub fn Index.find(index: Index, mut pager: Pager, key: [Value], own: Option<i64>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     // Two NULLs are not equal, so nothing equals a key with NULL.
     if (key.any { value => value is .Null }) { return .None }
-    let cursor = index.tree.entries(mut pager, key, .Before, .Forward)?
+    let cursor = index.tree.entries(mut pager, Place { key: key.to_vec(), side: .Before }, Place { key: key.to_vec(), side: .After }, .Forward)?
     while cursor.next(mut pager)? is .Some(entry) {
-        if compare_keys(key, entry, index.tree.order) != .Equal { return .None }
         if entry[entry.len() - 1] is .Integer(rowid) && own != .Some(rowid) { return .Some(rowid) }
     }
     .None
@@ -135,7 +134,7 @@ pub fn create_index(mut pager: Pager, table: Table, mut index: Index, sql: str, 
 /// Removes an index and gives back its pages.
 pub fn Index.drop(index: Index, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     free_tree(mut pager, index.tree.root, true)?
-    let _ = LIST.delete(mut pager, index.listed_at)?
+    remove_from_list(mut pager, index.listed_at)?
     count_schema_change(mut pager)?
 }
 

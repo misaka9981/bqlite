@@ -286,7 +286,7 @@ fn Wal.read_frames(w: Wal, mut numbers: Vec<u32>) -> Snapshot needs { std.sys.Fs
 
 /// Takes the write lock. Returns false if another program made a commit since this transaction began to read.
 pub fn Wal.start_writing(mut w: Wal) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if !w.index()?.lock(WRITE_LOCK, 1)? { fail Refused { reason: "another program is changing the file. Try again when it is done." } }
+    if !w.index()?.lock(WRITE_LOCK, 1)? { fail Refused { reason: "somebody else is changing the file, another program or another session. Try again when it is done." } }
     w.writes = true
     w.index()?.snapshot()? == .Some(w.now)
 }

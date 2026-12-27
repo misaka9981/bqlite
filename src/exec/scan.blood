@@ -14,15 +14,13 @@ struct TableScan {
 struct IndexScan {
     /// For each of the first columns, its values in the order of the scan.
     values: Vec<Vec<Value>>,
-    /// Where the next column starts and stops, in the direction of the scan.
-    start: Option<End>,
-    stop: Option<End>,
+    /// The smallest and the largest value of the next column, in the order of the index.
+    low: Option<End>,
+    high: Option<End>,
     /// How many searches there are, and how many were started.
     searches: u64,
     started: u64,
     cursor: Option<IndexCursor>,
-    /// The scan goes on until an entry comes after this key.
-    last: Vec<Value>,
 }
 
 /// The next row, with the rowid after the last column.
@@ -88,7 +86,7 @@ fn TableScan.next(mut scan: TableScan, table: Table, direction: Direction, mut p
 // --- In an index ---
 
 fn index_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> IndexScan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let scan = IndexScan { values: [], start: .None, stop: .None, searches: 1, started: 0, cursor: .None, last: [] }
+    let scan = IndexScan { values: [], low: .None, high: .None, searches: 1, started: 0, cursor: .None }
     for i in 0..access.equal.len() {
         let part = access.parts[i].part
         let sorted = access.equal[i].values(outer, mut pager, mut queries)?
@@ -104,7 +102,7 @@ fn index_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec
         scan.searches = 0
         return scan
     }
-    if !access.range.is_empty() && access.runs_down(access.parts[access.equal.len()].part) { scan.start = high; scan.stop = low } else { scan.start = low; scan.stop = high }
+    if !access.range.is_empty() && access.parts[access.equal.len()].part.descending { scan.low = high; scan.high = low } else { scan.low = low; scan.high = high }
     scan
 }
 
@@ -115,7 +113,7 @@ fn Access.runs_down(access: Access, part: KeyPart) -> bool { part.descending != 
 fn IndexScan.next(mut scan: IndexScan, tree: IndexTree, direction: Direction, mut pager: Pager) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     loop {
         if std.mem.take(mut scan.cursor) is .Some(cursor) {
-            if cursor.next(mut pager)? is .Some(entry) && !scan.is_over(entry, tree, direction) {
+            if cursor.next(mut pager)? is .Some(entry) {
                 scan.cursor = .Some(cursor)
                 return .Some(entry)
             }
@@ -123,21 +121,13 @@ fn IndexScan.next(mut scan: IndexScan, tree: IndexTree, direction: Direction, mu
         if scan.started == scan.searches { return .None }
         let key = scan.key(scan.started)
         scan.started += 1
-        scan.last = key.clone()
-        if scan.stop is .Some(end) { scan.last.push(end.value.clone()) }
-        let included = true
-        if scan.start is .Some(end) { key.push(end.value.clone()); included = end.included }
-        // If the entries that equal the key count, the scan starts on their near side, and else on their far side.
-        let side: Side = if included == (direction == .Forward) { .Before } else { .After }
-        scan.cursor = .Some(tree.entries(mut pager, key, side, direction)?)
+        let low = Place { key: key.clone(), side: .Before }
+        let high = Place { key, side: .After }
+        // If the entries that equal an end do not count, the place is on their other side.
+        if scan.low is .Some(end) { low.key.push(end.value.clone()); if !end.included { low.side = .After } }
+        if scan.high is .Some(end) { high.key.push(end.value.clone()); if !end.included { high.side = .Before } }
+        scan.cursor = .Some(tree.entries(mut pager, low, high, direction)?)
     }
-}
-
-/// Whether an entry comes after everything that this search wants.
-fn IndexScan.is_over(scan: IndexScan, entry: Vec<Value>, tree: IndexTree, direction: Direction) -> bool {
-    let order = compare_keys(scan.last, entry, tree.order)
-    if order == .Equal { return scan.stop is .Some(end) && !end.included }
-    order == if direction == .Forward { .Less } else { .Greater }
 }
 
 /// The values of search number `n`. The last column changes fastest, so the searches follow the order of the index.

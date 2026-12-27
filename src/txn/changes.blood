@@ -1,0 +1,58 @@
+namespace bqlite
+
+// What a transaction changed. It is written down twice:
+//
+//   as rows     row 1 of people was ('Ann', 30) and is ('Ann', 31)        for people, and for programs that follow the changes
+//   as trees    table: remove row 1, add row 1 with these bytes           for a commit that must make the changes again
+//               by_age: remove (30, 1), add (31, 1)
+
+/// One row that was inserted, updated, or deleted. An UPDATE has both `old` and `new`, and can give the row another rowid.
+pub struct RowChange {
+    /// The table. Creating or dropping something changes rows of `sqlite_master`.
+    pub table: str,
+    pub old: Option<Row>,
+    pub new: Option<Row>,
+    /// What this meant for the trees of the table and of its indexes, in this order.
+    changes: Vec<TreeChange>,
+}
+
+enum TreeChange {
+    AddRow { tree: Tree, rowid: i64, record: Vec<u8> },
+    RemoveRow { tree: Tree, rowid: i64 },
+    AddEntry { tree: IndexTree, entry: Vec<Value> },
+    RemoveEntry { tree: IndexTree, entry: Vec<Value> },
+}
+
+fn TreeChange.root(change: TreeChange) -> u32 {
+    match change { .AddRow { tree, .. } | .RemoveRow { tree, .. } => tree.root, .AddEntry { tree, .. } | .RemoveEntry { tree, .. } => tree.root }
+}
+
+/// The key in its tree, as in reads.blood.
+fn TreeChange.key(change: TreeChange) -> Vec<Value> {
+    match change { .AddRow { rowid, .. } | .RemoveRow { rowid, .. } => [.Integer(rowid)], .AddEntry { entry, .. } | .RemoveEntry { entry, .. } => entry.clone() }
+}
+
+/// The changes of trees that follow belong to this row.
+fn Pager.note_row_change(mut p: Pager, table: str, old: Option<Row>, new: Option<Row>) {
+    if p.keeps_changes { p.changes.push(RowChange { table: table.clone(), old: old.clone(), new: new.clone(), changes: [] }) }
+}
+
+fn Pager.note_tree_change(mut p: Pager, move change: TreeChange) {
+    if p.keeps_changes { p.changes[p.changes.len() - 1].changes.push(change) }
+}
+
+/// Makes the changes again, on other pages than the first time.
+fn Pager.repeat(mut p: Pager, rows: Vec<RowChange>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    for row in rows {
+        for change in row.changes {
+            let done = match change {
+                .AddRow { tree, rowid, record } => tree.insert(mut p, rowid, record)?,
+                .RemoveRow { tree, rowid } => tree.delete(mut p, rowid)?,
+                .AddEntry { tree, entry } => { tree.insert(mut p, entry)?; true }
+                .RemoveEntry { tree, entry } => tree.delete(mut p, entry)?,
+            }
+            // The transaction read this place, and nobody changed it since then.
+            if !done { fail damaged("a change of ${row.table} cannot be made again, so the table and its indexes do not fit together") }
+        }
+    }
+}

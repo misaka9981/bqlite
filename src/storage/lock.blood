@@ -13,6 +13,7 @@ const SHARED: u64 = 0x40000002
 const SHARED_SIZE: u64 = 510
 
 /// What a pager holds between two calls. It holds an exclusive lock only inside a commit or a repair.
+/// In a concurrent transaction, `Reserved` only means that it may change its own copies of the pages.
 @derive(Copy, Eq, Show)
 pub enum Lock { None, Shared, Reserved }
 

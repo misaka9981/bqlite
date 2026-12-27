@@ -203,7 +203,13 @@ pub struct Delete { pub table: Name, pub alias: Option<Name>, pub not_indexed: b
 pub enum OnConflict { Rollback, Abort, Fail, Ignore, Replace }
 
 @derive(Copy, Eq)
-pub enum BeginMode { Deferred, Immediate, Exclusive }
+pub enum BeginMode {
+    Deferred,
+    Immediate,
+    Exclusive,
+    /// Not in the sqlite3 of today, but in a branch of SQLite with this name.
+    Concurrent,
+}
 
 // --- Tables and indexes ---
 
@@ -422,7 +428,7 @@ impl Show for Statement {
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
             .DropIndex { name, if_exists } => "DROP INDEX ${flag("IF EXISTS ", if_exists)}$name",
-            .Begin(mode) => match mode { .Deferred => "BEGIN", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE" },
+            .Begin(mode) => match mode { .Deferred => "BEGIN", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE", .Concurrent => "BEGIN CONCURRENT" },
             .Commit => "COMMIT",
             .Rollback => "ROLLBACK",
             .JournalMode(mode) => match mode { .None => "PRAGMA journal_mode", .Some(.Wal) => "PRAGMA journal_mode = WAL", .Some(.Delete) => "PRAGMA journal_mode = DELETE" },

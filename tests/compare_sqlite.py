@@ -393,7 +393,8 @@ def same_script(folder):
     runs = []
     for command, db in (([programs.bqlite, "shell"], folder / "script-bqlite.db"), ([part for part in programs.SQLITE if part != "-bail"], folder / "script-sqlite3.db")):
         new_file(db, (4096, 0))
-        done = subprocess.run([*command, str(db)], input=SCRIPT.encode(), capture_output=True)
+        script = programs.for_bqlite(SCRIPT) if command[0] == programs.bqlite else SCRIPT
+        done = subprocess.run([*command, str(db)], input=script.encode(), capture_output=True)
         lines = re.findall(r"near line (\d+)", done.stderr.decode())
         runs.append((done.stdout, lines, done.returncode, sqlite(db, "select * from t; pragma integrity_check;")))
     check(runs[0] == runs[1], "a script gives another result", *runs)

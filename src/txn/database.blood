@@ -1,0 +1,182 @@
+namespace bqlite
+
+// Several transactions that change one file at the same time.
+//
+// `BEGIN CONCURRENT` takes a snapshot and no lock. The transaction changes its own copies of the pages, and writes down what
+// it read and what it changed. At its commit, it takes the write lock, and looks at the commits that came after its snapshot:
+//
+//   none                                      its pages go to the log as they are
+//   some, but they changed nothing it read    it makes its changes again on the newest pages, and those go to the log
+//   one changed something that it read        it fails, and nothing of it stays
+
+/// One open file with its sessions. Each session is a pager with its own transaction.
+pub linear struct Database { path: str, recent: std.sync.Shared<Mutex<Recent>> }
+
+/// What the sessions of a file share. Only this process knows it.
+struct Recent {
+    /// How many sessions are open.
+    sessions: u64,
+    /// The commits that an open concurrent transaction did not see, the oldest first.
+    commits: Vec<Commit>,
+    /// The snapshot of each open concurrent transaction, by the number of its session.
+    snapshots: Map<u64, Snapshot>,
+    /// The largest rowid that each session chose for a new row, by the root of the table and the number of the session.
+    rowids: Map<(u32, u64), i64>,
+}
+
+/// A commit of one of the sessions. `after.commits` is its number.
+struct Commit { session: u64, before: Snapshot, after: Snapshot, rows: Vec<RowChange> }
+
+fn new_recent() -> std.sync.Shared<Mutex<Recent>> { std.sync.Shared.new_mutex(Recent { sessions: 0, commits: [], snapshots: Map.new(), rowids: Map.new() }) }
+
+/// The file at this path, without a session.
+pub fn Database.new(path: str) -> Database { Database { path: path.clone(), recent: new_recent() } }
+
+/// Opens the file once more. Each session needs its own number.
+pub fn Database.open_session(d: Database, number: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } { open_for_session(d.path, number, d.recent)? }
+
+/// The sessions are closed one by one, before or after this.
+pub fn Database.close(move d: Database) {
+    let Database { recent, .. } = move d
+    std.sync.Shared.release_mutex(move recent)
+}
+
+// --- Begin ---
+
+/// Starts a transaction that others do not have to wait for. It can fail at its commit, and then it can be tried again.
+pub fn Pager.begin_concurrent(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
+    p.begin()?
+    if !p.has_log() {
+        p.rollback()
+        fail Refused { reason: "BEGIN CONCURRENT needs a write-ahead log, because old pages must stay readable. Run this first: PRAGMA journal_mode = WAL;" }
+    }
+    p.concurrent = true
+    let (session, now) = (p.session, p.wal.now)
+    std.sync.Shared.with_mutex(p.recent) { mut recent => recent.snapshots.insert(session, now) }
+}
+
+/// The transaction of this session is over, so it needs no old commits any more.
+fn Pager.leave_recent(mut p: Pager) {
+    p.concurrent = false
+    p.reads = Reads.new()
+    p.keeps_changes = false
+    p.changes = []
+    let session = p.session
+    std.sync.Shared.with_mutex(p.recent) { mut recent =>
+        let _ = recent.snapshots.remove(session)
+        recent.forget()
+    }
+}
+
+/// Forgets the commits that every open transaction saw. This happens at the end of each transaction, so nothing else must clean up.
+fn Recent.forget(mut recent: Recent) {
+    let known = recent.commits.len()
+    for snapshot in recent.snapshots.values_view() {
+        for i in 0..known { if recent.commits[i].before.has_same_data(snapshot) { known = i; break } }
+    }
+    recent.commits.drop_front(known)
+    if recent.snapshots.is_empty() { recent.rowids.clear() }
+}
+
+/// Whether a state has the same data as the older snapshot of a transaction that is still open. A checkpoint can start the
+/// log again without a commit. Then the log is empty, and the first salt is another one. No commit can hide behind that:
+/// the log starts again only after everything is in the database file, and nothing gets there while the transaction reads.
+fn Snapshot.has_same_data(now: Snapshot, old: Snapshot) -> bool { now == old || now.frames == 0 && now.commits == old.commits }
+
+// --- New rowids ---
+
+/// The rowid for a new row that does not say which one it wants. `next` is free in this transaction. But another session can
+/// have chosen the same one for a row that is not committed yet, and then both would collide. So this goes behind the choices
+/// of all others. A choice of a transaction that failed leaves a gap.
+/// Choosing is not reading: any free rowid is right, so a commit at the end of the table does not disturb this one.
+fn Pager.choose_rowid(p: Pager, tree: Tree, next: i64) -> i64 {
+    let session = p.session
+    std.sync.Shared.with_mutex(p.recent) { mut recent =>
+        let chosen = next
+        recent.rowids.for_each { key, last => if key.0 == tree.root && key.1 != session && last >= chosen && last < std.i64.MAX { chosen = last + 1 } }
+        recent.rowids.insert((tree.root, session), chosen)
+        chosen
+    }
+}
+
+// --- Commit ---
+
+/// Prepares the commit of a concurrent transaction. After this, it holds the write lock, and its pages belong to the newest state.
+///
+/// Why the result is as if the transactions ran one after another, in the order of their commits:
+///
+///   1. Everything that a transaction does follows from what it reads: which rows it changes, and to what, and which rules
+///      it breaks. A cursor gives it nothing without writing down the span.
+///   2. So if no commit after its snapshot changed something in these spans, it would read the same now, right behind those
+///      commits. It would also do the same. A change of a row depends only on that row, and the transaction read it before:
+///      to find it, or to see that the rowid is free. So `repeat` gives the rows and entries that a new run would give.
+///   3. The write lock stays from this check until the commit is in the log. So nobody gets in between, and its place in the
+///      order is the place of its commit.
+///
+/// A transaction that changed nothing does not come here. Its place is right behind the last commit in its snapshot.
+/// Two things are not in the spans, because any answer to them is right: which rowid is chosen, and which pages are free.
+fn Pager.catch_up(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
+    // If somebody else writes now, this is refused, and the transaction stays open.
+    if p.wal.start_writing()? { return }
+    errdefer p.rollback()
+    let .Some(now) = p.wal.newest_snapshot()? else { fail Refused { reason: "somebody else repairs the log now. $TRY_AGAIN" } }
+    let .Some(commits) = p.commits_until(now) else { fail Refused { reason: "somebody else changed the file after this transaction began, for example another program, and bqlite does not know which rows. $TRY_AGAIN" } }
+    let reads = std.mem.replace(mut p.reads, Reads.new())
+    for of in mut reads.trees { of.merge() }
+    for commit in commits { if p.conflict(reads, commit)? is .Some(reason) { fail Refused { reason: "$reason $TRY_AGAIN" } } }
+
+    try { p.wal.read_again()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Refused { reason: "somebody else is using the log now. $TRY_AGAIN" }, _ => ? }
+    // Without a commit in between, only the log started again, and the pages still fit.
+    if commits.is_empty() { return }
+    let rows = std.mem.replace(mut p.changes, [])
+    p.keeps_changes = false
+    p.changed = Map.new()
+    p.read_state()?
+    p.repeat(rows)?
+    p.changes = rows
+    p.keeps_changes = true
+}
+
+const TRY_AGAIN: str = "Nothing of this transaction was saved. Please try again: run it once more from its BEGIN."
+
+/// The commits between the snapshot of this transaction and the newest state. Each one must start where the one before ended.
+/// If there is a gap, somebody else made a commit there, and this returns `None`.
+fn Pager.commits_until(p: Pager, now: Snapshot) -> Option<Vec<Commit>> {
+    let start = p.wal.now
+    std.sync.Shared.with_mutex(p.recent) { mut recent =>
+        let state = start
+        let found: Vec<Commit> = []
+        for commit in recent.commits {
+            if commit.before.has_same_data(state) { state = commit.after; found.push(commit.clone()) }
+        }
+        if now.has_same_data(state) { Option.Some(found) } else { .None }
+    }
+}
+
+/// Keeps the changes of a commit for the open transactions that did not see it.
+fn Pager.remember_commit(mut p: Pager, before: Snapshot) {
+    let (session, after) = (p.session, p.wal.now)
+    if !p.keeps_changes { return }
+    let rows = std.mem.replace(mut p.changes, [])
+    std.sync.Shared.with_mutex(p.recent) { mut recent => recent.commits.push(Commit { session, before, after, rows }) }
+}
+
+/// Why this transaction cannot come behind the commit. `None` if it can.
+fn Pager.conflict(mut p: Pager, reads: Reads, commit: Commit) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let who = "commit ${commit.after.commits} of session ${commit.session}"
+    if reads.all { return .Some("$who came first, and this transaction creates or drops a table or an index. This works only while nobody else makes a commit. BEGIN IMMEDIATE keeps the others away.") }
+    let .Some((row, change, span)) = reads.touched_by(commit) else { return .None }
+    if change.root() == LIST.root { return .Some("$who created or dropped a table or an index, and every statement of this transaction had read the list of tables.") }
+    let did = match (row.old, row.new) {
+        (.Some(old), .Some(new)) => if old.rowid == new.rowid { "updated row ${old.rowid}" } else { "updated row ${old.rowid} to row ${new.rowid}" },
+        (.Some(old), .None) => "deleted row ${old.rowid}",
+        (_, .Some(new)) => "inserted row ${new.rowid}",
+        _ => "changed something",
+    }
+    let read = if change is .AddRow { .. } | .RemoveRow { .. } { "${span.of_rows()} of ${row.table}" } else {
+        let name = "an index of ${row.table}"
+        for listed in read_catalog(mut p)?.list { if listed.page == change.root().to_i64() { name = "the index ${listed.name}" } }
+        "${span.of_entries()} of $name"
+    }
+    .Some("$who $did of ${row.table}, and this transaction had read $read before.")
+}

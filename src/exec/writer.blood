@@ -122,6 +122,7 @@ fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<
         added = .Some(row)
     }
 
+    pager.note_row_change(w.tables[at].table.schema.name, old, added)
     // A row can refer to itself. So its parents are looked up while the row is there, and its children while it is not.
     if old is .Some(row) {
         w.count_missing_parents(mut pager, at, row, added, -1)?

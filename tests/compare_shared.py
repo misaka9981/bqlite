@@ -253,6 +253,8 @@ SECONDS = 1
 
 
 def main():
+    if programs.CONCURRENT:
+        return print("compare_shared: not run. It is about transactions that wait for each other, and tests/compare_transactions.py is about the others.")
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-shared-") as name:
         folder = pathlib.Path(name)

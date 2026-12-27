@@ -237,9 +237,11 @@ class Writer:
         yield "COMMIT"
 
 
-def run(command, statements):
+def run(command, statements, concurrent=False):
     """Returns the bytes that each statement printed, and the errors by the number of their statement."""
     text = "\n".join(f"{sql};\nSELECT '=== {number}';" for number, sql in enumerate(statements))
+    if command[0] == programs.bqlite:
+        text = programs.for_bqlite(text, concurrent)
     done = subprocess.run(command, input=f".nullvalue NULL\n{text}".encode(), capture_output=True, timeout=600)
     check(done.returncode in (0, 1), "a program stopped", command, done.stderr[-2000:])
     parts = re.split(rb"(?:\A|(?<=\n))=== \d+\n", done.stdout)
@@ -290,7 +292,7 @@ def compare(folder, seed):
     for indexed in [False, True] if writer.indexes else [False]:
         ours = folder / f"{seed}-{indexed}.db"
         programs.create(ours)
-        # Half of the files have a write-ahead log. The answers must not depend on it.
+        # Half of the files have a write-ahead log, and half of these get concurrent transactions. The answers must not depend on it.
         programs.use_wal(ours, always=seed % 2 == 0)
         texts = [sql.replace(" NOT INDEXED", "") for sql in statements] if indexed else statements
         counts += compare_answers(ours, theirs, seed, texts, other, bool(writer.indexes))
@@ -301,7 +303,7 @@ def compare(folder, seed):
 
 def compare_answers(ours, theirs, seed, statements, answers, any_order):
     bqlite_shell, sqlite_shell = [programs.bqlite, "shell"], [part for part in SQLITE if part != "-bail"]
-    one, our_errors = run([*bqlite_shell, str(ours)], statements)
+    one, our_errors = run([*bqlite_shell, str(ours)], statements, concurrent=seed % 4 == 0)
     other, their_errors = answers
     counts = collections.Counter(statements=len(statements))
     for number, sql in enumerate(statements):

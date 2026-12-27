@@ -35,6 +35,7 @@ test "different spellings give the same tree" {
         ("SELECT a x FROM t, u y LEFT OUTER JOIN v ON 1 LIMIT 1, 2", "SELECT a AS x FROM t JOIN u AS y LEFT JOIN v ON 1 LIMIT 2 OFFSET 1"),
         ("REPLACE INTO t VALUES (1)", "INSERT OR REPLACE INTO t VALUES (1)"),
         ("END TRANSACTION", "COMMIT"),
+        ("begin concurrent transaction", "BEGIN CONCURRENT"),
         ("EXPLAIN DELETE FROM t", "EXPLAIN QUERY PLAN DELETE FROM t"),
         (" ; -- nothing\n;", "nothing"),
     ])

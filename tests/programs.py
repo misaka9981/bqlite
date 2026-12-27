@@ -17,8 +17,10 @@ SQLITE = ["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null"]
 
 # What bqlite says if it cannot get a lock.
 BUSY = "another program is using the file"
-# With this variable, every database of these scripts uses a write-ahead log.
-IN_WAL_MODE = "BQLITE_TEST_WAL" in os.environ
+# With the first variable, bqlite gets BEGIN CONCURRENT for each BEGIN. That needs a write-ahead log, and with either
+# variable every database of these scripts has one.
+CONCURRENT = "BQLITE_TEST_CONCURRENT" in os.environ
+IN_WAL_MODE = "BQLITE_TEST_WAL" in os.environ or CONCURRENT
 
 checks = 0
 bqlite = None
@@ -64,6 +66,11 @@ def use_wal(db, always=False):
             if file.read(2) == b"\1\1":
                 file.seek(18)
                 file.write(b"\2\2")
+
+
+def for_bqlite(sql, always=False):
+    """The same SQL, but if all transactions must be concurrent, with BEGIN CONCURRENT. In one session, nobody may notice that."""
+    return re.sub(r"\bBEGIN;", "BEGIN CONCURRENT;", sql) if always or CONCURRENT else sql
 
 
 def unit_test_files(folder, variable, test):
@@ -121,7 +128,7 @@ def sqlite(db, sql):
 
 def shell(db, sql):
     """Runs SQL in one bqlite shell. Returns the bytes that it printed, and its errors."""
-    done = subprocess.run([bqlite, "shell", str(db)], input=sql.encode(), capture_output=True)
+    done = subprocess.run([bqlite, "shell", str(db)], input=for_bqlite(sql).encode(), capture_output=True)
     check(done.returncode == (1 if "error" in done.stderr.decode() else 0), f"the bqlite shell stopped on {db}", sql[-300:], done.stderr.decode()[:500])
     return done.stdout, done.stderr.decode()
 
@@ -144,10 +151,10 @@ def both(db, sql):
 class Session:
     """A program that stays open, so that its transaction does too."""
 
-    def __init__(self, db, command, ask, end):
+    def __init__(self, db, command, ask, end, translate=str):
         """After each answer, the line `ask` makes the program print something that matches `end`. It must not read the file,
         because that would start a transaction after BEGIN."""
-        self.ask, self.end = ask, re.compile(end)
+        self.ask, self.end, self.translate = ask, re.compile(end), translate
         self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def run(self, sql):
@@ -163,7 +170,7 @@ class Session:
         limit.start()
         out = b""
         try:
-            self.process.stdin.write(f"{sql}\n{self.ask}\n".encode())
+            self.process.stdin.write(f"{self.translate(sql)}\n{self.ask}\n".encode())
             self.process.stdin.flush()
             while not (out.endswith(b"\n") and (end := self.end.search(out))):
                 byte = self.process.stdout.read(1)
@@ -194,7 +201,7 @@ def sqlite_session(db):
 
 
 def bqlite_session(db):
-    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$")
+    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite)
 
 
 # Both take SQL that changes a file, so one test can let the two programs take turns.

@@ -21,34 +21,63 @@ pub fn compare_keys(key: [Value], entry: [Value], order: [KeyPart]) -> Ordering 
     .Equal
 }
 
-/// The place next to some equal entries where a cursor starts.
+/// A place between two entries: next to all entries that equal `key`, on one side of them. An empty key equals all entries,
+/// so its two sides are the start and the end of the index.
+pub struct Place { pub key: Vec<Value>, pub side: Side }
+
 @derive(Copy, Eq)
 pub enum Side { Before, After }
+
+/// Whether an entry comes after this place.
+pub fn Place.is_before(place: Place, entry: [Value], order: [KeyPart]) -> bool {
+    let found = compare_keys(place.key, entry, order)
+    found == .Less || found == .Equal && place.side == .Before
+}
 
 /// Gives the entries of an index one at a time. As with `Cursor`, the index must not change meanwhile.
 pub struct IndexCursor {
     /// The place between two entries. In each page, the entries before `at` are on the left. Empty after the last entry.
     path: Vec<Step>,
-    order: Vec<KeyPart>,
+    tree: IndexTree,
+    low: Place,
+    high: Place,
     direction: Direction,
     levels: u64,
     /// The last entry that came from an interior page.
     border: Option<Vec<Value>>,
 }
 
-/// A cursor that starts on this side of the entries that equal `key`. From there it goes to the end of the index, or
-/// backward to its start. An empty key equals all entries.
+/// A cursor for the entries between two places. Backward, it starts with the last one.
 ///
-///   30 | 31 32 ...    the entries after 30:         entries([30], .After, .Forward)
-///   | 30 31 32 ...    the entries from 30 on:       entries([30], .Before, .Forward)
-///   ... 28 29 | 30    the entries before 30:        entries([30], .Before, .Backward)
-pub fn IndexTree.entries(t: IndexTree, mut p: Pager, key: [Value], side: Side, direction: Direction) -> IndexCursor needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let path = t.path_to(mut p, key, side)?
-    IndexCursor { levels: path.len(), path, order: t.order.clone(), direction, border: .None }
+///   28 29 | 30 30 | 31 32       only 30:            from (30, Before) to (30, After)
+///   28 29 30 30 | 31 32 |       more than 30:       from (30, After) to ([], After)
+///   | 28 29 | 30 30 31 32       less than 30:       from ([], Before) to (30, Before)
+pub fn IndexTree.entries(t: IndexTree, mut p: Pager, move low: Place, move high: Place, direction: Direction) -> IndexCursor needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let start = if direction == .Forward { low.clone() } else { high.clone() }
+    let path = t.path_to(mut p, start.key, start.side)?
+    IndexCursor { levels: path.len(), path, tree: t.clone(), low, high, direction, border: .None }
 }
 
 /// The next entry, or `None` after the last one. The last value is the rowid.
 pub fn IndexCursor.next(mut c: IndexCursor, mut p: Pager) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let forward = c.direction == .Forward
+    let found = c.step(mut p)?
+    // An entry behind the end was not asked for, so it does not count as read.
+    if found is .Some(entry) && (if forward { c.high.is_before(entry, c.tree.order) } else { !c.low.is_before(entry, c.tree.order) }) {
+        c.path = []
+        found = .None
+    }
+    if p.concurrent {
+        // Up to this entry, or everything if there is no other one.
+        let (low, high) = (c.low.clone(), c.high.clone())
+        if found is .Some(entry) { if forward { high = Place { key: entry.clone(), side: .After } } else { low = Place { key: entry.clone(), side: .Before } } }
+        p.reads.add(c.tree, move low, move high)
+    }
+    found
+}
+
+/// The next entry of the index, also behind the end of the cursor.
+fn IndexCursor.step(mut c: IndexCursor, mut p: Pager) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let backward = c.direction == .Backward
     while !c.path.is_empty() {
         let last = c.path.len() - 1
@@ -61,9 +90,9 @@ pub fn IndexCursor.next(mut c: IndexCursor, mut p: Pager) -> Option<Vec<Value>> 
         }
         let i = if backward { at - 1 } else { at }
         c.path[last].at = if backward { i } else { i + 1 }
-        let entry = p.entry(c.path[last].page, i, c.order.len())?
+        let entry = p.entry(c.path[last].page, i, c.tree.order.len())?
         // An entry of an interior page stands between two leaf pages. In a damaged file, pages can repeat. This check ends that.
-        if c.border is .Some(border) && (compare_keys(border, entry, c.order) != if backward { .Greater } else { .Less }) { fail damaged("the entries of an index are not in order") }
+        if c.border is .Some(border) && (compare_keys(border, entry, c.tree.order) != if backward { .Greater } else { .Less }) { fail damaged("the entries of an index are not in order") }
         if !leaf {
             c.border = .Some(entry.clone())
             // On to the first leaf page of the next child, or to the last one of the child before.
@@ -115,6 +144,7 @@ pub fn IndexTree.insert(t: IndexTree, mut p: Pager, entry: Vec<Value>) needs { s
     let path = t.path_to(mut p, entry, .Before)?
     let cell = p.new_entry(entry)?
     insert_cell(mut p, mut path, cell)?
+    if p.keeps_changes { p.note_tree_change(.AddEntry { tree: t.clone(), entry: entry.clone() }) }
 }
 
 fn Pager.new_entry(mut p: Pager, entry: Vec<Value>) -> LooseCell needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
@@ -128,6 +158,7 @@ pub fn IndexTree.delete(t: IndexTree, mut p: Pager, entry: Vec<Value>) -> bool n
     let path = t.path_to(mut p, entry, .Before)?
     let .Some(holder) = holder_of(path) else { return false }
     if compare_keys(entry, p.entry(path[holder].page, path[holder].at, t.order.len())?, t.order) != .Equal { return false }
+    if p.keeps_changes { p.note_tree_change(.RemoveEntry { tree: t.clone(), entry: entry.clone() }) }
     let last = path.len() - 1
     if holder == last {
         p.free_overflow(path[last].page.cell(path[last].at)?)?

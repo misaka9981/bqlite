@@ -52,7 +52,7 @@ def answers(bqlite, path, records):
         text = [f".nullvalue {NULL}", "BEGIN;"]
         for number, lines in enumerate(records):
             text += [sql_of(lines).rstrip().rstrip(";") + ";", f"SELECT '=== {number}';"]
-        done = subprocess.run([bqlite, "shell", f"{folder}/slt.db"], input="\n".join(text).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        done = subprocess.run([bqlite, "shell", f"{folder}/slt.db"], input=programs.for_bqlite("\n".join(text)).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     check(done.returncode in (0, 1), f"bqlite stopped in {path}", done.stdout[-1000:])
     parts = re.split(r"(?:\A|(?<=\n))=== \d+\n", done.stdout.decode())
     check(len(parts) == len(records) + 1, f"bqlite did not answer everything in {path}")

@@ -1,0 +1,53 @@
+namespace bqlite
+
+priv const NUMBERS: Tree = Tree { root: 2 }
+
+/// The rows that count as read.
+priv fn read_rows(reads: Reads) -> str {
+    let spans = reads.trees[0].clone()
+    spans.merge()
+    std.text.join([span.of_rows() for span in spans.spans], ", ")
+}
+
+test "spans that touch or overlap become one" {
+    let reads = Reads.new()
+    for (from, to) in [(5i64, 5i64), (1, 2), (3, 3), (9, 12), (10, 11), (6, 6), (20, 20)] { reads.add(NUMBERS.with_keys(), before_row(from), after_row(to)) }
+    assert read_rows(reads) == "rows 1 to 3, rows 5 to 6, rows 9 to 12, row 20"
+}
+
+test "the largest rowid has a place too" {
+    let reads = Reads.new()
+    reads.add(NUMBERS.with_keys(), before_row(std.i64.MAX), after_row(std.i64.MAX))
+    let spans = reads.trees[0]
+    assert spans.span_of([.Integer(std.i64.MAX)]) is .Some(_)
+    assert spans.span_of([.Integer(std.i64.MAX - 1)]) is .None
+}
+
+test "what was read needs little memory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.use_log(true)?
+        db.begin()?
+        make_numbers(mut db)?
+        let _ = run(mut db, "CREATE INDEX by_half ON numbers(half)")?
+        db.commit()?
+        db.begin_concurrent()?
+        // A scan of all rows, forward and backward, in the table and in an index.
+        for sql in ["SELECT id, word FROM numbers", "SELECT id, word FROM numbers ORDER BY id DESC", "SELECT half FROM numbers ORDER BY half DESC"] {
+            assert run(mut db, sql)?.len() == 1000
+        }
+        for of in db.reads.trees { assert of.spans.len() == 1 }
+        db.rollback()
+        db.begin_concurrent()?
+        // Every row alone, in an order in which no row comes after its neighbor. In the end, that is everything.
+        for i in 0..1000 { let _ = run(mut db, "SELECT word FROM numbers WHERE id = ${i * 7 % 1000 + 1}")? }
+        for of in db.reads.trees { assert of.spans.len() < 1000 }
+        let table = db.reads.trees.find_index { of => of.tree.root != LIST.root } ?? 0
+        db.reads.trees[table].merge()
+        assert db.reads.trees[table].spans.len() == 1
+        db.rollback()
+    }
+}

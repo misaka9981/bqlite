@@ -1,0 +1,301 @@
+namespace bqlite
+
+/// One file with two sessions.
+priv linear struct Two { database: Database, a: Pager, b: Pager }
+
+priv fn Two.close(move two: Two) needs { std.sys.Fs } {
+    let Two { database, a, b } = move two
+    a.close()
+    b.close()
+    database.close()
+}
+
+/// People with the rowids 1, 5, and 9 and the ages 30, 40, and 50. The file uses a log.
+priv fn two_sessions() -> Two needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all("/data")?
+    create("/data", "school.db")?
+    let database = Database.new(SCHOOL)
+    errdefer database.close()
+    let a = database.open_session(1)?
+    errdefer a.close()
+    a.use_log(true)?
+    commit_alone(mut a, [
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name, age)", "CREATE INDEX by_age ON people(age)", "CREATE TABLE notes(x)",
+        "INSERT INTO people VALUES (1, 'Ann', 30), (5, 'Bob', 40), (9, 'Cid', 50)",
+    ])?
+    Two { a: move a, b: database.open_session(2)?, database: move database }
+}
+
+/// A concurrent transaction from its begin to its commit.
+priv fn commit_alone(mut p: Pager, statements: [str]) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.begin_concurrent()?
+    errdefer p.rollback()
+    for sql in statements { let _ = run(mut p, sql)? }
+    p.commit()?
+}
+
+/// Why a commit fails, or an empty text.
+priv fn why_no_commit(mut p: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { p.commit()?; "" } catch { Refused { reason } => reason, _ => ? }
+}
+
+priv fn rows_now(mut p: Pager, query: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.begin()?
+    defer p.rollback()
+    run(mut p, query)?
+}
+
+/// Session a reads and writes a note. Before its commit, session b makes one. Returns why the commit of a fails.
+priv fn meet(from_a: str, from_b: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let two = two_sessions()?
+    defer two.close()
+    two.a.begin_concurrent()?
+    let _ = run(mut two.a, from_a)?
+    let _ = run(mut two.a, "INSERT INTO notes VALUES ('from a')")?
+    commit_alone(mut two.b, [from_b.clone()])?
+    let reason = why_no_commit(mut two.a)?
+    assert !two.a.in_transaction()
+    let notes = rows_now(mut two.b, "SELECT x FROM notes WHERE x = 'from a'")?
+    assert notes.len() == if reason == "" { 1 } else { 0 }
+    assert reason == "" || reason.contains("Please try again")
+    reason
+}
+
+test "a commit in between is a conflict only if it touches something that was read" {
+    let cases: Vec<(str, str, str)> = [
+        // A range counts with its empty places, and only up to its ends.
+        ("SELECT * FROM people WHERE id BETWEEN 2 AND 8", "INSERT INTO people VALUES (7, 'Dan', 1)", "commit 2 of session 2 inserted row 7 of people, and this transaction had read rows 2 to 8 of people"),
+        ("SELECT * FROM people WHERE id BETWEEN 2 AND 8", "UPDATE people SET name = 'x' WHERE id = 5", "updated row 5"),
+        ("SELECT * FROM people WHERE id BETWEEN 2 AND 8", "UPDATE people SET id = 6 WHERE id = 9", "updated row 9 to row 6"),
+        ("SELECT * FROM people WHERE id BETWEEN 2 AND 8", "INSERT INTO people VALUES (10, 'Dan', 1)", ""),
+        ("SELECT * FROM people WHERE id BETWEEN 2 AND 8", "DELETE FROM people WHERE id = 9", ""),
+        // So does a search that finds nothing.
+        ("SELECT * FROM people WHERE id = 3", "INSERT INTO people VALUES (3, 'Dan', 1)", "had read row 3 of people"),
+        ("SELECT * FROM people WHERE id = 3", "INSERT INTO people VALUES (4, 'Dan', 1)", ""),
+        ("DELETE FROM people WHERE id = 3", "INSERT INTO people VALUES (3, 'Dan', 1)", "had read row 3 of people"),
+        ("SELECT count(*) FROM people WHERE age = 33", "INSERT INTO people VALUES (3, 'Dan', 33)", "the entries (33) of the index by_age"),
+        ("SELECT count(*) FROM people WHERE age = 33", "INSERT INTO people VALUES (3, 'Dan', 34)", ""),
+        // A query that stops early read only up to there, in both directions.
+        ("SELECT * FROM people LIMIT 1", "UPDATE people SET name = 'x' WHERE id = 5", ""),
+        ("SELECT * FROM people LIMIT 1", "INSERT INTO people VALUES (0, 'Dan', 1)", "all rows up to 1"),
+        ("SELECT * FROM people ORDER BY id DESC LIMIT 1", "UPDATE people SET name = 'x' WHERE id = 5", ""),
+        ("SELECT * FROM people ORDER BY id DESC LIMIT 1", "INSERT INTO people VALUES (10, 'Dan', 1)", "all rows from 9 on"),
+        ("SELECT age FROM people ORDER BY age DESC LIMIT 1", "INSERT INTO people VALUES (10, 'Dan', 45)", ""),
+        ("SELECT age FROM people ORDER BY age DESC LIMIT 1", "INSERT INTO people VALUES (10, 'Dan', 55)", "by_age"),
+        // The last row that it gave counts too.
+        ("SELECT id FROM people LIMIT 1", "DELETE FROM people WHERE id = 1", "deleted row 1"),
+        ("SELECT id FROM people ORDER BY id DESC LIMIT 1", "DELETE FROM people WHERE id = 9", "deleted row 9"),
+        ("SELECT age FROM people ORDER BY age LIMIT 1", "DELETE FROM people WHERE id = 1", "by_age"),
+        ("SELECT age FROM people ORDER BY age DESC LIMIT 1", "DELETE FROM people WHERE id = 9", "by_age"),
+        // An index has its own spans.
+        ("SELECT count(*) FROM people WHERE age > 40", "UPDATE people SET age = 45 WHERE id = 1", "the entries after (40) of the index by_age"),
+        ("SELECT count(*) FROM people WHERE age > 40", "DELETE FROM people WHERE age = 40", ""),
+        ("SELECT count(*) FROM people WHERE age > 40", "UPDATE people SET name = 'x' WHERE id = 9", ""),
+        ("SELECT count(*), max(name) FROM people", "DELETE FROM people WHERE id = 9", "deleted row 9 of people, and this transaction had read all rows of people"),
+        // Two new rows without a rowid get different ones. The same given rowid is a conflict.
+        ("INSERT INTO people(name) VALUES ('Dan')", "INSERT INTO people(name) VALUES ('Eve')", ""),
+        ("INSERT INTO people(id) VALUES (20)", "INSERT INTO people(id) VALUES (20)", "had read row 20"),
+        ("INSERT INTO people(name) VALUES ('Dan')", "INSERT INTO people(id) VALUES (10)", "had read row 10"),
+        // Every statement reads the list of tables.
+        ("SELECT 1", "CREATE TABLE more(x)", "read the list of tables"),
+        ("CREATE TABLE more(x)", "INSERT INTO people(name) VALUES ('Eve')", "creates or drops a table"),
+    ]
+    for (from_a, from_b, wanted) in cases {
+        let reason = provide { std.sys.MemFs } { meet(from_a, from_b)? }
+        dbg("$from_a / $from_b: $reason")
+        assert if wanted == "" { reason == "" } else { reason.contains(wanted) }
+    }
+}
+
+test "a commit on newer pages keeps the table and its indexes together" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "UPDATE people SET age = 31, name = 'Anna' WHERE id = 1")?
+        let _ = run(mut two.a, "DELETE FROM people WHERE id = 5")?
+        // So many rows that the trees of b have other pages than those of a.
+        two.b.begin_concurrent()?
+        for i in 100..400 { let _ = run(mut two.b, "INSERT INTO people VALUES ($i, '${"x".repeat(100)}', $i)")? }
+        two.b.commit()?
+        two.a.commit()?
+        for query in ["SELECT id FROM people WHERE age < 102", "SELECT id FROM people NOT INDEXED WHERE age < 102"] {
+            assert rows_now(mut two.b, query)?.len() == 4
+        }
+        assert rows_now(mut two.b, "SELECT id, name, age FROM people WHERE age = 31")? == ["1|Anna|31"]
+        assert rows_now(mut two.b, "SELECT count(*) FROM people WHERE age IN (30, 40)")? == ["0"]
+        assert rows_now(mut two.b, "SELECT count(*) FROM people")? == ["302"]
+    }
+}
+
+test "a statement that failed is not made again at the commit" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "INSERT INTO people VALUES (20, 'Dan', 60)")?
+        assert why_not(mut two.a, "INSERT INTO people VALUES (21, 'Eve', 61), (20, 'Eve', 62)")? != ""
+        commit_alone(mut two.b, ["INSERT INTO notes VALUES (1)"])?
+        two.a.commit()?
+        assert rows_now(mut two.b, "SELECT id FROM people WHERE id > 9")? == ["20"]
+        assert rows_now(mut two.b, "SELECT age FROM people WHERE age > 50")? == ["60"]
+    }
+}
+
+test "a transaction sees its snapshot and its own changes, and one that only reads never fails" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.begin_concurrent()?
+        assert run(mut two.a, "SELECT sum(age) FROM people")? == ["120"]
+        commit_alone(mut two.b, ["UPDATE people SET age = age + 1"])?
+        assert run(mut two.a, "SELECT sum(age) FROM people")? == ["120"]
+        two.a.commit()?
+        assert rows_now(mut two.a, "SELECT sum(age) FROM people")? == ["123"]
+    }
+}
+
+test "a commit while somebody else writes is refused, and the transaction stays open" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "INSERT INTO notes VALUES (1)")?
+        two.b.begin()?
+        let _ = run(mut two.b, "UPDATE people SET age = 0")?
+        assert why_no_commit(mut two.a)?.contains("is changing the file")
+        two.b.commit()?
+        assert why_no_commit(mut two.a)? == ""
+        assert rows_now(mut two.b, "SELECT sum(age), (SELECT count(*) FROM notes) FROM people")? == ["0|1"]
+    }
+}
+
+test "a commit of another program is a conflict for everybody" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "INSERT INTO notes VALUES (1)")?
+        // This pager shares nothing with the sessions, as another program does.
+        let stranger = Pager.open(SCHOOL)?
+        defer stranger.close()
+        commit_alone(mut stranger, ["INSERT INTO people(name) VALUES ('Dan')"])?
+        commit_alone(mut two.b, ["INSERT INTO people(name) VALUES ('Eve')"])?
+        assert why_no_commit(mut two.a)?.contains("another program")
+    }
+}
+
+test "a checkpoint that empties the log is not a commit" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        let _ = two.b.checkpoint(.Passive)?
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "INSERT INTO notes VALUES (1)")?
+        assert !two.b.checkpoint(.Truncate)?.busy
+        assert why_no_commit(mut two.a)? == ""
+        assert rows_now(mut two.b, "SELECT x FROM notes")? == ["1"]
+    }
+}
+
+test "old commits are kept as long as a transaction needs them, and not longer" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        let known: fn(Two) -> u64 = { two => std.sync.Shared.with_mutex(two.database.recent) { mut recent => recent.commits.len() } }
+        for i in 0..3 { commit_alone(mut two.b, ["INSERT INTO notes VALUES ($i)"])? }
+        assert known(two) == 0
+        two.a.begin_concurrent()?
+        for i in 0..3 { commit_alone(mut two.b, ["INSERT INTO notes VALUES ($i)"])? }
+        assert known(two) == 3
+        two.a.rollback()
+        assert known(two) == 0
+    }
+}
+
+test "each session chooses other rowids for new rows" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.begin_concurrent()?
+        two.b.begin_concurrent()?
+        let _ = run(mut two.a, "INSERT INTO people(name) VALUES ('a1')")?
+        let _ = run(mut two.b, "INSERT INTO people(name) VALUES ('b1'), ('b2')")?
+        let _ = run(mut two.a, "INSERT INTO people(name) VALUES ('a2')")?
+        two.b.commit()?
+        two.a.commit()?
+        assert rows_now(mut two.a, "SELECT id, name FROM people WHERE id > 9")? == ["10|a1", "11|b1", "12|b2", "13|a2"]
+        // Nobody else is there, so the next row comes right behind the last one.
+        commit_alone(mut two.a, ["DELETE FROM people WHERE id > 5", "INSERT INTO people(name) VALUES ('a3')"])?
+        assert rows_now(mut two.a, "SELECT id FROM people WHERE id > 5")? == ["6"]
+        // Behind the largest rowid is no place. That is true only as long as this row is there, so it counts as read.
+        commit_alone(mut two.a, ["INSERT INTO people(id) VALUES (9223372036854775807)"])?
+        two.a.begin_concurrent()?
+        assert why_not(mut two.a, "INSERT INTO people(name) VALUES ('a4')")?.contains("largest possible rowid")
+        let _ = run(mut two.a, "INSERT INTO notes VALUES (1)")?
+        commit_alone(mut two.b, ["DELETE FROM people WHERE id > 6"])?
+        assert why_no_commit(mut two.a)?.contains("deleted row 9223372036854775807")
+    }
+}
+
+test "BEGIN CONCURRENT needs a log" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        db.commit()?
+        let reason = try { db.begin_concurrent()?; "" } catch { Refused { reason } => reason, _ => ? }
+        assert reason.contains("PRAGMA journal_mode = WAL;")
+        assert !db.in_transaction()
+    }
+}
+
+/// Session 2 makes a commit, and then session 1 makes its changes again on the new pages. `done` counts the commits.
+priv fn two_commits(mut done: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let recent = new_recent()
+    defer std.sync.Shared.release_mutex(move recent)
+    let a = open_for_session(SCHOOL, 1, recent)?
+    defer a.kill()
+    let b = open_for_session(SCHOOL, 2, recent)?
+    defer b.kill()
+    a.begin_concurrent()?
+    for i in 200..204 { let _ = run(mut a, "INSERT INTO people VALUES ($i, '${"a".repeat(3000)}', $i)")? }
+    commit_alone(mut b, ["INSERT INTO people VALUES (100, '${"b".repeat(9000)}', 100)"])?
+    done += 1
+    a.commit()?
+    done += 1
+}
+
+test "a power loss during a commit on newer pages leaves the old state or the new one" {
+    let file = provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        two.close()
+        std.sys.Fs.read(SCHOOL)?
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let losses: Vec<u64> = [0, 0, 0]
+        let step: u64 = 1
+        loop {
+            let finished = false
+            for seed in 0..16u64 {
+                prepare(file, false)?
+                let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
+                let done: i64 = 0
+                finished = try { two_commits(mut done)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false }
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                let db = Pager.open(SCHOOL)?
+                defer db.close()
+                // Every text is read to its end, and the index must have the same rows.
+                let found = rows_now(mut db, "SELECT count(*), total(trim(name, 'ab') = '') FROM people WHERE id >= 100")?
+                let state = ["0|0.0", "1|1.0", "5|5.0"].find_index { text => found == [text.clone()] }
+                assert state is .Some(_)
+                assert (state ?? 0).to_i64() >= done
+                assert rows_now(mut db, "SELECT count(*) FROM people WHERE age >= 100")? == ["${[0u64, 1, 5][state ?? 0]}"]
+                losses[state ?? 0] += 1
+            }
+            if finished { break }
+            step += 1
+        }
+        dbg("steps=$step: ${losses[0]} times no commit, ${losses[1]} times one, ${losses[2]} times both")
+        assert losses.all { n => n > 0 }
+    }
+}

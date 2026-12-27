@@ -31,7 +31,8 @@ priv fn check_index(mut db: Pager, tree: IndexTree, expected: Vec<Vec<Value>>) -
 }
 
 priv fn entries_from(mut db: Pager, tree: IndexTree, key: Vec<Value>, side: Side, direction: Direction) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let cursor = tree.entries(mut db, key, side, direction)?
+    let place = Place { key: key.clone(), side }
+    let cursor = if direction == .Forward { tree.entries(mut db, place, Place { key: [], side: .After }, direction)? } else { tree.entries(mut db, Place { key: [], side: .Before }, place, direction)? }
     let found: Vec<Vec<Value>> = []
     while cursor.next(mut db)? is .Some(entry) { found.push(entry) }
     found
@@ -172,7 +173,7 @@ test "a search in an index reads one page per level" {
         let tree = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
         tree.fill(mut db, [[.Integer(i * 2), .Integer(i)] for i in 0i64..100000])?
         db.pages_used = 0
-        let cursor = tree.entries(mut db, [.Integer(77777)], .Before, .Forward)?
+        let cursor = tree.entries(mut db, Place { key: [.Integer(77777)], side: .Before }, Place { key: [], side: .After }, .Forward)?
         assert cursor.next(mut db)? == .Some([.Integer(77778), .Integer(38889)])
         assert db.pages_used == 3
     }

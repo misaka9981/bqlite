@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 8.
+Done: blocks 1 to 8, and 9a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -370,15 +370,18 @@ COMMIT: nobody committed since 7
 - **It writes down what it read,** in the cursors of tables and indexes. A range counts as a whole, so a new row inside it counts too. A search that finds nothing is a read as well.
 - **At the commit,** bqlite takes the write lock and compares the reads with the changes of every commit since the snapshot. If they touch, the transaction fails and can be tried again. If not, its changes are made again on the newest pages. So the result is always as if the transactions ran one after another in the order of their commits.
 - **A transaction that only reads never fails.** Its snapshot is the state after some commit.
-- **New rowids** come from a counter that all sessions share, so that two inserts at the end do not collide. As with a sequence in PostgreSQL, a failed transaction leaves a gap.
+- **New rowids** come from a counter that all sessions share, so that two inserts at the end do not collide. As with a sequence in PostgreSQL, a failed transaction leaves a gap. The counter lives only while a concurrent transaction is open, so one session alone never leaves a gap.
 - **Other programs may write too.** bqlite does not know which rows such a commit changed, so an open concurrent transaction that wrote something must then try again.
-- **Creating or dropping tables and indexes** changes the list of tables, which every statement reads. So it makes all other concurrent transactions try again.
+- **Creating or dropping tables and indexes** changes the list of tables, which every statement reads. So it makes all other concurrent transactions try again. A concurrent transaction that does it must itself try again after any other commit, because its new trees got page numbers that the other commit could have taken too.
 - **The changes of old commits are forgotten** when no open transaction has an older snapshot. The commit or the end of the last such transaction does that. There is no cleaner in the background.
+- **Measured:** in 20,000 random histories, every result was as if the committed transactions ran one after another. Of 31,749 concurrent transactions with changes, 7,416 failed. 53% of these failures were not needed: the commit touched something that was read, but the answer would have been the same. In 10 fixed histories, PostgreSQL 18.3 with SERIALIZABLE lets the same transactions commit in 9. In the other one it fails a transaction that bqlite commits. A scan of a million rows takes 0.17 seconds instead of 0.13 when it writes down what it reads.
+- **Not covered:** an ordinary transaction that began to write before the second session opened keeps no list of its changes. So its commit counts as one of another program, and open concurrent transactions must try again. A transaction with 100,000 searches for single rows needs 9 MB to remember them.
 
 ### 9b: threads and shared syncs
 
 - **Each session has its own pager,** so threads read and compute at the same time. Only the commit goes one after another.
-- **One sync for many commits:** transactions that wait for the write lock are written together, as one commit of the log. Each one is answered only after the sync. So eight writers do not wait for eight syncs.
+- **One sync for many commits:** a commit takes its turn, checks its reads, and adds its pages to the log, but does not sync yet. The next one can already build on it. Then one of them syncs the log for all that are in it, and only then others see these commits, and each one is answered. While that sync runs, the next commits gather. So eight writers do not wait for eight syncs. If the sync fails, all commits that wait for it fail.
+- **After a crash,** the log can hold commits that were not answered yet. Recovery keeps the first ones that are complete. This is right: they are a start of the same order.
 - **The commit knows every changed row, its old and new values, and its place in the order.** A later stream of changes can start from there.
 
 ## Block 10: statistics and hash joins

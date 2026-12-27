@@ -259,7 +259,7 @@ def pragmas(folder):
     check(lines == wanted, "the PRAGMAs print something else in sqlite3", lines, wanted)
     check(any(int(line.split("|")[1]) > 900 for line in lines if "|" in line), "no log was long", lines)
     # In sqlite3 a checkpoint is refused only after the transaction read something.
-    for sql in ("BEGIN; INSERT INTO t VALUES(1, 1); PRAGMA wal_checkpoint;", "PRAGMA journal_mode = WAL; BEGIN; PRAGMA journal_mode = DELETE;"):
+    for sql in ("PRAGMA journal_mode = WAL; BEGIN; INSERT INTO t VALUES(1, 1); PRAGMA wal_checkpoint;", "PRAGMA journal_mode = WAL; BEGIN; PRAGMA journal_mode = DELETE;"):
         done = subprocess.run([*programs.SQLITE, str(theirs)], input=sql.encode(), capture_output=True)
         check(done.returncode and "inside a transaction" in shell(ours, sql)[1], f"both programs must refuse {sql}")
 

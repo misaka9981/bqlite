@@ -197,9 +197,8 @@ fn Writer.children(w: Writer, mut pager: Pager, key: ForeignKey, parent: Row) ->
     if key.child_index is .Some((i, places)) {
         let index = table.indexes[i]
         let first = [wanted[place].clone() for place in places]
-        let cursor = index.tree.entries(mut pager, first, .Before, .Forward)?
+        let cursor = index.tree.entries(mut pager, Place { key: first.clone(), side: .Before }, Place { key: first, side: .After }, .Forward)?
         while cursor.next(mut pager)? is .Some(entry) {
-            if compare_keys(first, entry, index.tree.order) != .Equal { break }
             // The parent itself can have an entry here while it changes, but it is not in the table then.
             if entry[entry.len() - 1] is .Integer(rowid) && table.find_row(mut pager, rowid)?.is_some() { found.push(rowid) }
         }
