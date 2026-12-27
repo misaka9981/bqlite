@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 7.
+Done: blocks 1 to 7, and 8a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -327,6 +327,9 @@ WAL:               school.db      | page 1 | page 2 | page 3 |            stays 
 - **Recovery** is reading the log up to the last valid commit. There is nothing to undo.
 - **A checkpoint** syncs the log, copies the newest pages into the database file, syncs it, and only then may the log start again from its beginning with a new salt. Each sync needs a test that fails without it.
 - **sqlite3 is the judge** in both directions: it reads and recovers our logs, and we do the same with its logs, also after a crash.
+- **A commit costs one sync instead of five.** On the first machine it did 249 commits per second with the log, and 57 with the journal. bqlite always asks the disk to empty its own cache (`F_FULLFSYNC`). sqlite3 on macOS does not by default. That makes it about 100 times faster, but a power loss can then undo commits.
+- **The other syncs:** the log's header before new frames, the log's name in the folder once, frames that another program wrote before they are copied, and the database file before the log starts again.
+- **Until 8b, one program at a time** uses a file with a log. bqlite holds SQLite's exclusive lock for that, as sqlite3 does with `PRAGMA locking_mode = EXCLUSIVE`.
 
 ### 8b: reading during a write
 

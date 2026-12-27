@@ -327,7 +327,7 @@ def refusals(folder):
         ("create virtual table t using fts5(a, b);", "no page in the file", "no page in the file"),
         ("create table t(a, b); insert into t values(1, cast(x'ff' as text));", "not UTF-8", None),
         ("pragma encoding = 'UTF-16le'; create table t(a, b);", "UTF-16", "UTF-16"),
-        ("pragma journal_mode = wal; create table t(a, b);", "WAL", "WAL"),
+        ("pragma journal_mode = wal; create table t(a, b);", None, None),
         ("create view t as select 1; create table u(a);", "views", "views"),
         ("create table t(a, b); insert into t(rowid) values(9223372036854775807);", None, "largest possible rowid"),
     ]):

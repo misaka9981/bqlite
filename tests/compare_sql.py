@@ -290,6 +290,8 @@ def compare(folder, seed):
     for indexed in [False, True] if writer.indexes else [False]:
         ours = folder / f"{seed}-{indexed}.db"
         programs.create(ours)
+        # Half of the files have a write-ahead log. The answers must not depend on it.
+        programs.use_wal(ours, always=seed % 2 == 0)
         texts = [sql.replace(" NOT INDEXED", "") for sql in statements] if indexed else statements
         counts += compare_answers(ours, theirs, seed, texts, other, bool(writer.indexes))
         if indexed:

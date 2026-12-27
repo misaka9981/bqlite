@@ -274,7 +274,10 @@ def main():
         folder = pathlib.Path(path)
         programs.build(folder)
         # The slowest come first, so that none of them is left alone at the end.
-        jobs = [(unit_test_trees, folder / "trees"), (append_many, folder), (million_rows, folder), (open_during_changes, folder)]
+        jobs = [(unit_test_trees, folder / "trees"), (append_many, folder), (million_rows, folder)]
+        if not programs.IN_WAL_MODE:
+            # Until block 8b, a file with a log belongs to one program at a time.
+            jobs.append((open_during_changes, folder))
         jobs += [(take_turns, folder, shape, order) for shape in SHAPES for order in ORDERS]
         jobs += [(many_tables, folder, shape) for shape in SHAPES[:4]]
         jobs += [(damaged, folder, seed) for seed in range(8)]

@@ -15,10 +15,9 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
-from programs import both, check, refused, run_bqlite, shell, sqlite
+from programs import BUSY, both, bqlite_session, check, refused, run_bqlite, shell, sqlite, sqlite_session
 
 MAGIC = bytes.fromhex("d9d505f920a163d7")
-BUSY = "another program is using the file"
 
 seen = {"old": 0, "new": 0, "repaired": 0, "unchanged": 0, "segments": 0}
 found = set()
@@ -41,37 +40,6 @@ def files(db):
     """The bytes of the database and of its journal, or None without a journal."""
     journal = journal_of(db)
     return db.read_bytes(), journal.read_bytes() if journal.exists() else None
-
-
-class Session:
-    """A program that stays open, so that its transaction does too."""
-
-    def __init__(self, db, command):
-        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-    def run(self, sql):
-        """Runs SQL and returns what the program printed for it, errors too."""
-        self.process.stdin.write(f"{sql}\nSELECT 'end of answer';\n".encode())
-        self.process.stdin.flush()
-        out = b""
-        while not out.endswith(b"end of answer\n"):
-            byte = self.process.stdout.read(1)
-            if not byte:
-                check(False, "a program stopped too early", sql, out.decode())
-            out += byte
-        return out.decode().removesuffix("end of answer\n")
-
-    def leave(self):
-        self.process.stdin.close()
-        return self.process.stdout.read().decode(), self.process.wait()
-
-
-def sqlite_session(db):
-    return Session(db, [arg for arg in programs.SQLITE if arg != "-bail"])
-
-
-def bqlite_session(db):
-    return Session(db, [programs.bqlite, "shell"])
 
 
 # --- Power losses inside a bqlite commit ---
@@ -277,6 +245,8 @@ def lock_page(folder):
 
 
 def main():
+    if programs.IN_WAL_MODE:
+        return print("compare_recovery: not run. It is about journals, and tests/compare_wal.py does the same for logs.")
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-recovery-") as name:
         folder = pathlib.Path(name)

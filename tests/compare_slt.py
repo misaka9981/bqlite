@@ -45,8 +45,9 @@ WORDS = re.compile(r"\w+")
 
 def answers(bqlite, path, records):
     """Runs the SQL of all records in one shell. Returns the lines that each one printed."""
+    programs.bqlite = bqlite
     with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([bqlite, "create", folder, "slt.db"], check=True, capture_output=True)
+        programs.create(pathlib.Path(folder) / "slt.db")
         # One transaction that never ends saves a sync for each statement.
         text = [f".nullvalue {NULL}", "BEGIN;"]
         for number, lines in enumerate(records):

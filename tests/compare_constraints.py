@@ -209,6 +209,8 @@ def compare(folder, name, statements, dump, start_in_sqlite=0):
         shutil.copyfile(theirs, ours)
     else:
         programs.create(ours)
+    # Half of the files have a write-ahead log. The rules must not depend on it.
+    programs.use_wal(ours, always=len(statements) % 2 == 0)
     script = [sql for statement in statements[start_in_sqlite:] for sql in (statement, *dump)]
     one, our_errors = run([programs.bqlite, "shell", str(ours)], ["SELECT 1", *script])
     other, their_errors = run([*sqlite_shell, str(theirs)], [KEEP_KEYS, *script])

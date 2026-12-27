@@ -649,12 +649,35 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
     if p.take("EXPLAIN") {
         if p.take("QUERY") { p.expect("PLAN")? }
         if p.sees("EXPLAIN") { fail p.expected("the statement to explain") }
+        if p.sees("PRAGMA") { fail p.unsupported("EXPLAIN PRAGMA") }
         return .Explain(p.statement()?)
     }
-    for word in ["ALTER", "ANALYZE", "ATTACH", "DETACH", "PRAGMA", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
+    if p.take("PRAGMA") { return p.pragma()? }
+    for word in ["ALTER", "ANALYZE", "ATTACH", "DETACH", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
         if p.sees(word) { fail p.unsupported(word) }
     }
     fail p.expected("a statement such as SELECT")
+}
+
+/// Reads a PRAGMA from its name. SQLite ignores one that it does not know. bqlite refuses it, because the
+/// program that sends it could believe that something changed.
+fn Parser.pragma(mut p: Parser) -> Statement fails { Refused } {
+    let is_mode = p.take("journal_mode")
+    if !is_mode && !p.take("wal_checkpoint") { fail p.unsupported("PRAGMA ${p.next().shown(p.sql)}") }
+    let in_parentheses = p.take("(")
+    if !in_parentheses && !p.take("=") { return if is_mode { .JournalMode(.None) } else { .Checkpoint(.Passive) } }
+    // DELETE is a keyword, so it is not a name.
+    let value = if p.take("DELETE") { "delete" } else { std.text.ascii_lower_str(p.name()?.text) }
+    if in_parentheses { p.expect(")")? }
+    match value {
+        "delete" if is_mode => .JournalMode(.Some(.Delete)),
+        "wal" if is_mode => .JournalMode(.Some(.Wal)),
+        "passive" if !is_mode => .Checkpoint(.Passive),
+        "full" if !is_mode => .Checkpoint(.Full),
+        "restart" if !is_mode => .Checkpoint(.Restart),
+        "truncate" if !is_mode => .Checkpoint(.Truncate),
+        _ => fail p.unsupported("$value here. ${if is_mode { "The journal modes are DELETE and WAL" } else { "A checkpoint is PASSIVE, FULL, RESTART, or TRUNCATE" }}"),
+    }
 }
 
 /// Steps over the word TRANSACTION and a name after it. They mean nothing, not even in `BEGIN TRANSACTION IMMEDIATE`.

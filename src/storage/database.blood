@@ -25,6 +25,8 @@ pub fn create(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError,
     pager.start_reading()?
     if std.sys.Fs.size(pager.file)? > 0 { fail std.sys.io(.Exists, path) }
     pager.start_writing()?
+    // The log of a deleted database would count as a part of the new one. The commit makes sure that it cannot come back.
+    if std.sys.Fs.exists(pager.wal.path)? { std.sys.Fs.remove(pager.wal.path)? }
     pager.write_page(1, first_page())
     pager.commit()?
 }
@@ -35,6 +37,6 @@ pub fn read_header(path: str) -> Header needs { std.sys.Fs } fails { std.sys.IoE
     defer pager.close()
     pager.start_reading()?
     let bytes = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(pager.file, 0, HEADER_SIZE, mut bytes)?
+    let _ = pager.read_newest(1, HEADER_SIZE, mut bytes)?
     decode(bytes.view_of())?
 }

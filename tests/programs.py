@@ -15,6 +15,11 @@ PUBLIC = ROOT / ".toolchain" / "slt"
 PUBLIC_FILES = 36
 SQLITE = ["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null"]
 
+# What bqlite says if it cannot get a lock.
+BUSY = "another program is using the file"
+# With this variable, every database of these scripts uses a write-ahead log.
+IN_WAL_MODE = "BQLITE_TEST_WAL" in os.environ
+
 checks = 0
 bqlite = None
 empty, creating = None, threading.Lock()
@@ -48,6 +53,17 @@ def create(db):
                 empty = (pathlib.Path(folder) / "empty.db").read_bytes()
     check(not db.exists(), f"{db} exists already")
     db.write_bytes(empty)
+    use_wal(db)
+
+
+def use_wal(db, always=False):
+    """Turns the log on if all files must have one: the two version numbers in the header become 2."""
+    if (always or IN_WAL_MODE) and db.exists() and db.stat().st_size and not db.with_name(db.name + "-journal").exists():
+        with db.open("r+b") as file:
+            file.seek(18)
+            if file.read(2) == b"\1\1":
+                file.seek(18)
+                file.write(b"\2\2")
 
 
 def unit_test_files(folder, variable, test):
@@ -99,6 +115,7 @@ def sqlite(db, sql):
     """Runs SQL in the real sqlite3 and returns its output lines."""
     done = subprocess.run([*SQLITE, str(db)], input=sql.encode(), capture_output=True)
     check(done.returncode == 0 and not done.stderr, f"sqlite3 failed on {db}", sql[:300], done.stderr.decode())
+    use_wal(db)
     return done.stdout.decode().splitlines()
 
 
@@ -122,6 +139,46 @@ def both(db, sql):
     different = next((pair for pair in zip(lines, wanted) if pair[0] != pair[1]), (len(lines), len(wanted)))
     check(lines == wanted, f"bqlite and sqlite3 print other rows on {db}", sql[:300], f"bqlite:  {different[0]}", f"sqlite3: {different[1]}")
     return lines
+
+
+class Session:
+    """A program that stays open, so that its transaction does too."""
+
+    def __init__(self, db, command):
+        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def run(self, sql):
+        """Runs SQL and returns what the program printed for it, errors too."""
+        self.process.stdin.write(f"{sql}\nSELECT 'end of answer';\n".encode())
+        self.process.stdin.flush()
+        out = b""
+        # A program that cannot answer must end this test, and not hold it forever.
+        limit = threading.Timer(60, self.process.kill)
+        limit.start()
+        while not out.endswith(b"end of answer\n"):
+            byte = self.process.stdout.read(1)
+            if not byte:
+                check(False, "a program stopped too early, or did not answer in a minute", sql[-300:], out.decode()[-300:])
+            out += byte
+        limit.cancel()
+        return out.decode().removesuffix("end of answer\n")
+
+    def leave(self):
+        self.process.stdin.close()
+        return self.process.stdout.read().decode(), self.process.wait()
+
+    def kill(self):
+        """Ends the program without a chance to clean up."""
+        self.process.kill()
+        self.leave()
+
+
+def sqlite_session(db):
+    return Session(db, [arg for arg in SQLITE if arg != "-bail"])
+
+
+def bqlite_session(db):
+    return Session(db, [bqlite, "shell"])
 
 
 # Both take SQL that changes a file, so one test can let the two programs take turns.

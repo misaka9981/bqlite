@@ -229,6 +229,12 @@ BEGIN IMMEDIATE
 ROLLBACK TRANSACTION
 BEGIN EXCLUSIVE
 ROLLBACK
+PRAGMA journal_mode
+PRAGMA Journal_Mode = 'wal'
+PRAGMA journal_mode(delete)
+PRAGMA wal_checkpoint
+PRAGMA wal_checkpoint = "full"
+PRAGMA wal_checkpoint([Truncate])
 CREATE TABLE a1(a)
 CREATE TABLE IF NOT EXISTS a2(a, b INTEGER, c VARCHAR(10), d DECIMAL ( 10 , 2 ), e UNSIGNED BIG INT, f "odd type", g double precision NOT NULL DEFAULT 1)
 create  table   "a 3" ( a  ) -- the end
@@ -376,6 +382,9 @@ CREATE INDEX i ON t(a + 1)
 CREATE TABLE z(x DEFERRABLE)
 ALTER TABLE t RENAME TO z
 PRAGMA page_size
+PRAGMA journal_mode = PERSIST
+PRAGMA wal_checkpoint(anything)
+EXPLAIN PRAGMA journal_mode
 SAVEPOINT x
 ANALYZE
 VACUUM

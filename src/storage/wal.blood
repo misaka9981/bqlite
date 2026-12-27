@@ -1,0 +1,275 @@
+namespace bqlite
+
+/// The write-ahead log holds new pages, so that a commit does not have to touch the database file.
+///
+///   log:     | header | frame | frame | ...
+///   header:  | magic | version | page size | restarts | salt 1 | salt 2 | sum 1 | sum 2 |
+///   frame:   | page number | page count | salt 1 | salt 2 | sum 1 | sum 2 | the new page |
+///
+/// All numbers have 4 bytes, the high byte first. The page count says how many pages the database has
+/// after the commit. Only the last frame of a commit has it. The others have 0 there.
+///
+/// A frame counts only if three things are true:
+///   - Its salts are those of the header. Frames from before the log started again have other salts.
+///   - Its sums are right. They add up everything from the start of the log, so one bad frame ends the log.
+///   - It belongs to a commit whose last frame is there too.
+pub linear struct Wal {
+    /// `None` while the database does not use a log.
+    file: Option<std.os.Fd>,
+    path: str,
+    folder: str,
+    /// Whether the frames, and the name of the log, are known to survive a power loss.
+    frames_are_safe: bool,
+    name_is_safe: bool,
+    page_size: u32,
+    /// How the sums read the bytes. sqlite3 writes logs in the byte order of its computer.
+    high_byte_first: bool,
+    restarts: u32,
+    salt_1: u32,
+    salt_2: u32,
+    /// The sum up to the last frame that counts. The next frame goes on from here.
+    sum: Sum,
+    /// How many frames count.
+    pub frames: u64,
+    /// How many of them are safe in the database file too. If all are, the next commit starts the log again.
+    pub copied: u64,
+    /// How many pages the database has. Only if `frames` is not 0.
+    pub page_count: u32,
+    /// Which frame has the newest version of a page. The first frame has the number 0.
+    newest: Map<u32, u64>,
+}
+
+const WAL_MAGIC: u32 = 0x377f0682
+const WAL_VERSION: u32 = 3007000
+const WAL_HEADER_SIZE: u64 = 32
+const FRAME_HEADER_SIZE: u64 = 24
+
+/// For a database without a log until now.
+pub fn Wal.new(path: str, folder: str) -> Wal {
+    Wal {
+        file: .None,
+        path: path.clone(),
+        folder: folder.clone(),
+        frames_are_safe: false,
+        name_is_safe: false,
+        page_size: 0,
+        high_byte_first: false,
+        restarts: 0,
+        salt_1: 0,
+        salt_2: 0,
+        sum: Sum { one: 0, two: 0 },
+        frames: 0,
+        copied: 0,
+        page_count: 0,
+        newest: Map.new(),
+    }
+}
+
+pub fn Wal.is_open(w: Wal) -> bool { w.file is .Some(_) }
+
+/// Opens the log, or makes an empty one, and finds the frames that count. This is all that a log needs after
+/// a power loss: there is nothing to undo, because the frames of a commit without an end do not count.
+/// Only one program at a time may have the log open. The database has pages of `page_size` bytes.
+pub fn Wal.open(mut w: Wal, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !w.is_open() {
+    let file = std.sys.Fs.open(w.path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    // Another program wrote them, and it can have stopped before its sync.
+    w.frames_are_safe = false
+    w.name_is_safe = false
+    w.forget_frames()
+    w.read_frames(file, page_size)?
+    close_if_open(std.mem.replace(mut w.file, .Some(move file)))
+}
+
+/// Closes the log and leaves its file as it is.
+pub fn Wal.close(move w: Wal) needs { std.sys.Fs } {
+    let Wal { file, .. } = move w
+    close_if_open(move file)
+}
+
+/// Deletes the file of the log. All frames must be safe in the database file.
+pub fn Wal.delete(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } requires w.copied == w.frames {
+    std.sys.Fs.remove(w.path)?
+    close_if_open(std.mem.replace(mut w.file, .None))
+    w.forget_frames()
+}
+
+fn close_if_open(move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move file is .Some(open) { std.sys.Fs.close_quiet(move open) }
+}
+
+fn Wal.forget_frames(mut w: Wal) {
+    w.frames = 0
+    w.copied = 0
+    w.newest = Map.new()
+}
+
+fn Wal.read_frames(mut w: Wal, file: std.os.Fd, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let start = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(file, 0, WAL_HEADER_SIZE, mut start)? < WAL_HEADER_SIZE { return }
+    w.restarts = std.bytes.load_u32_be(start, 12)
+    w.salt_1 = std.bytes.load_u32_be(start, 16)
+    w.salt_2 = std.bytes.load_u32_be(start, 20)
+    let magic = std.bytes.load_u32_be(start, 0)
+    // The last bit of the magic number is the byte order of the sums.
+    w.high_byte_first = magic & 1 == 1
+    w.page_size = std.bytes.load_u32_be(start, 8)
+    w.sum = Sum { one: 0, two: 0 }.add(start.view_of()[..24], w.high_byte_first)
+    if magic & 0xfffffffe != WAL_MAGIC || !is_power_of_two(w.page_size, 512) || w.sum != sum_at(start, 24) { return }
+    if std.bytes.load_u32_be(start, 4) != WAL_VERSION { fail Refused { reason: "the write-ahead log ${w.path} is from a newer SQLite. Open the file once with that sqlite3." } }
+    if w.page_size != page_size { fail Refused { reason: "the write-ahead log ${w.path} has pages of ${w.page_size} bytes, and the database has pages of $page_size bytes, so they do not belong together" } }
+
+    let size = FRAME_HEADER_SIZE + w.page_size.to_u64()
+    let frame = std.bytes.Bytes.with_capacity(size)
+    let sum = w.sum
+    // The pages of the commit that is being read. They count when its last frame is right.
+    let numbers: Vec<u32> = []
+    loop {
+        frame.clear()
+        let at = w.place_of(w.frames + numbers.len())
+        if std.sys.Fs.read_at(file, at, size, mut frame)? < size { return }
+        let number = std.bytes.load_u32_be(frame, 0)
+        let page_count = std.bytes.load_u32_be(frame, 4)
+        if number == 0 || std.bytes.load_u32_be(frame, 8) != w.salt_1 || std.bytes.load_u32_be(frame, 12) != w.salt_2 { return }
+        sum = sum.add_frame(frame, w.high_byte_first)
+        if sum != sum_at(frame, 16) { return }
+        numbers.push(number)
+        if page_count != 0 {
+            w.count_frames(numbers, sum, page_count)
+            numbers.clear()
+        }
+    }
+}
+
+/// From now on, the next frames count. They have the newest versions of these pages.
+fn Wal.count_frames(mut w: Wal, numbers: [u32], sum: Sum, page_count: u32) {
+    for number in numbers {
+        w.newest.insert(number, w.frames)
+        w.frames += 1
+    }
+    w.sum = sum
+    w.page_count = page_count
+}
+
+/// Where a frame starts.
+fn Wal.place_of(w: Wal, frame: u64) -> u64 { WAL_HEADER_SIZE + frame * (FRAME_HEADER_SIZE + w.page_size.to_u64()) }
+
+/// Whether the newest version of the page is in the log.
+pub fn Wal.has_page(w: Wal, number: u32) -> bool { w.newest.contains(number) }
+
+/// The pages that the log has.
+pub fn Wal.pages(w: Wal) -> Vec<u32> { w.newest.keys() }
+
+/// Reads the first `size` bytes of the newest version of a page, and returns how many there were.
+pub fn Wal.read_page(w: Wal, number: u32, size: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.newest.get_cloned(number) is .Some(frame) && w.file is .Some(file) {
+        return std.sys.Fs.read_at(file, w.place_of(frame) + FRAME_HEADER_SIZE, size, mut into)?
+    }
+    0
+}
+
+/// Adds one commit: these pages, after which the database has `page_count` pages. After it, the commit
+/// survives a power loss. If this fails, the log is as it was before.
+pub fn Wal.append(mut w: Wal, pages: Map<u32, std.bytes.Bytes>, page_count: u32, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.copied == w.frames { w.start_again(page_size)? }
+    // A complete commit would count when the next program opens the log, even if this one reported a failure.
+    errdefer w.cut_tail()
+    w.frames_are_safe = false
+    let numbers = pages.keys()
+    let sum = w.sum
+    for i in 0..numbers.len() {
+        if pages.get_view(numbers[i]) is .Some(page) && w.file is .Some(file) {
+            let frame = std.bytes.Bytes.zeroed(FRAME_HEADER_SIZE)
+            frame.put_u32_be(0, numbers[i])
+            // This number is what makes the frames a commit.
+            frame.put_u32_be(4, if i + 1 == numbers.len() { page_count } else { 0 })
+            frame.put_u32_be(8, w.salt_1)
+            frame.put_u32_be(12, w.salt_2)
+            frame.push_bytes(page.view_of())
+            sum = sum.add_frame(frame, w.high_byte_first)
+            frame.put_u32_be(16, sum.one)
+            frame.put_u32_be(20, sum.two)
+            let _ = std.sys.Fs.write_at(file, w.place_of(w.frames + i), frame.view_of())?
+        }
+    }
+    w.make_safe()?
+    w.count_frames(numbers, sum, page_count)
+}
+
+/// Starts the log from its beginning, over the old frames. They must be safe in the database file.
+/// The new salt is what makes the old frames behind the new ones worthless.
+fn Wal.start_again(mut w: Wal, page_size: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.page_size = page_size
+    w.high_byte_first = false
+    w.restarts = w.restarts.wrapping_add(1)
+    w.salt_1 = w.salt_1.wrapping_add(1)
+    let start = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
+    start.put_u32_be(0, WAL_MAGIC)
+    start.put_u32_be(4, WAL_VERSION)
+    start.put_u32_be(8, page_size)
+    start.put_u32_be(12, w.restarts)
+    start.put_u32_be(16, w.salt_1)
+    start.put_u32_be(20, w.salt_2)
+    let sum = Sum { one: 0, two: 0 }.add(start.view_of()[..24], w.high_byte_first)
+    start.put_u32_be(24, sum.one)
+    start.put_u32_be(28, sum.two)
+    if w.file is .Some(file) {
+        let _ = std.sys.Fs.write_at(file, 0, start.view_of())?
+        // A new frame could reach the disk before the new header. Then the old header would still be there,
+        // and some old frames in front of the new one would count again, without the commits after them.
+        std.sys.Fs.sync(file, .Stable)?
+    }
+    w.forget_frames()
+    w.sum = sum
+}
+
+/// After it, every frame and the name of the log survive a power loss.
+pub fn Wal.make_safe(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.frames_are_safe { return }
+    if w.file is .Some(file) { std.sys.Fs.sync(file, .Stable)? }
+    if !w.name_is_safe {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.folder))?
+        w.name_is_safe = true
+    }
+    w.frames_are_safe = true
+}
+
+/// Removes what is behind the last frame that counts. If this fails too, the next commit writes over it.
+fn Wal.cut_tail(w: Wal) needs { std.sys.Fs } {
+    if w.file is .Some(file) { std.sys.Fs.truncate(file, w.place_of(w.frames)) ?? () }
+}
+
+/// Makes the log empty. All frames must be safe in the database file.
+pub fn Wal.empty(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } requires w.copied == w.frames {
+    if w.file is .Some(file) { std.sys.Fs.truncate(file, 0)? }
+    w.forget_frames()
+}
+
+/// Two sums over numbers of 4 bytes. Each one adds the other, so the order of the bytes matters too.
+/// Unlike the checksum of the journal, they read every byte.
+@derive(Copy, Eq)
+struct Sum { one: u32, two: u32 }
+
+fn Sum.add(s: Sum, bytes: [u8], high_byte_first: bool) -> Sum {
+    let (one, two) = (s.one, s.two)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (first, second) = if high_byte_first {
+            (std.bytes.load_u32_be(bytes, at), std.bytes.load_u32_be(bytes, at + 4))
+        } else {
+            (std.bytes.load_u32_le(bytes, at), std.bytes.load_u32_le(bytes, at + 4))
+        }
+        one = one.wrapping_add(first).wrapping_add(two)
+        two = two.wrapping_add(second).wrapping_add(one)
+        at += 8
+    }
+    Sum { one, two }
+}
+
+/// Adds the page number, the page count, and the page. The salts and the sums themselves are left out.
+fn Sum.add_frame(s: Sum, frame: std.bytes.Bytes, high_byte_first: bool) -> Sum {
+    s.add(frame.view_of()[..8], high_byte_first).add(frame.view_of()[FRAME_HEADER_SIZE..], high_byte_first)
+}
+
+/// The two sums that are stored at a place.
+fn sum_at(bytes: std.bytes.Bytes, at: u64) -> Sum { Sum { one: std.bytes.load_u32_be(bytes, at), two: std.bytes.load_u32_be(bytes, at + 4) } }

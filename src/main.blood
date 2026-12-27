@@ -260,6 +260,13 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
             // If a rule is still broken, the transaction stays open.
             return try { shell.pager.commit()? } catch { Refused { reason } => shell.report(reason), _ => ? }
         }
+        .JournalMode(mode) => return shell.run_journal_mode(mode)?,
+        .Checkpoint(mode) => {
+            if !alone { return shell.report("a checkpoint cannot run inside a transaction. End it with COMMIT or ROLLBACK first.") }
+            let counts = if shell.pager.checkpoint(mode == .Truncate)? is .Some((frames, copied)) { "$frames|$copied" } else { "-1|-1" }
+            // The first number would be 1 if another program had stopped the checkpoint.
+            return std.sys.Stdio.write_out("0|$counts\n")?
+        }
         _ => {}
     }
     // Without BEGIN, the statement is a transaction of its own.
@@ -280,6 +287,20 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
         },
         e => fail e,
     }
+}
+
+/// Changes the journal mode if there is a new one, and prints the mode.
+fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let alone = !shell.pager.in_transaction()
+    if alone { shell.pager.begin()? }
+    let has_log = shell.pager.has_log()
+    if alone { shell.pager.rollback() }
+    if mode is .Some(wanted) && (wanted == .Wal) != has_log {
+        if !alone { return shell.report("the journal mode cannot change inside a transaction. End it with COMMIT or ROLLBACK first.") }
+        has_log = !has_log
+        shell.pager.use_log(has_log)?
+    }
+    std.sys.Stdio.write_out(if has_log { "wal\n" } else { "delete\n" })?
 }
 
 /// A statement that is ready to run.

@@ -15,9 +15,20 @@ pub enum Statement {
     Begin(BeginMode),
     Commit,
     Rollback,
+    /// `PRAGMA journal_mode`, with a new mode or without.
+    JournalMode(Option<JournalMode>),
+    /// `PRAGMA wal_checkpoint`.
+    Checkpoint(CheckpointMode),
     /// `EXPLAIN` and `EXPLAIN QUERY PLAN` both ask for the plan of a statement.
     Explain(Statement),
 }
+
+@derive(Copy, Eq)
+pub enum JournalMode { Delete, Wal }
+
+/// These differ only in what they do about other programs, and `Truncate` also makes the log empty.
+@derive(Copy, Eq)
+pub enum CheckpointMode { Passive, Full, Restart, Truncate }
 
 /// The name of a table, a column, or anything else.
 pub struct Name {
@@ -414,6 +425,13 @@ impl Show for Statement {
             .Begin(mode) => match mode { .Deferred => "BEGIN", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE" },
             .Commit => "COMMIT",
             .Rollback => "ROLLBACK",
+            .JournalMode(mode) => match mode { .None => "PRAGMA journal_mode", .Some(.Wal) => "PRAGMA journal_mode = WAL", .Some(.Delete) => "PRAGMA journal_mode = DELETE" },
+            .Checkpoint(mode) => match mode {
+                .Passive => "PRAGMA wal_checkpoint",
+                .Full => "PRAGMA wal_checkpoint(FULL)",
+                .Restart => "PRAGMA wal_checkpoint(RESTART)",
+                .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+            },
             .Explain(statement) => "EXPLAIN QUERY PLAN $statement",
         })
     }
