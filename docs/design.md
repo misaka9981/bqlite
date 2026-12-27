@@ -71,7 +71,7 @@ record:| header size (varint) | one type code per column (varints) | the values,
 - **Every table owns one page.** A new table's page is added at the end of the file. A full page, or a row too long for a page, is refused with a clear message, and nothing is written. Block 4 removes this limit.
 - **Page 1 is a leaf page too.** It starts at byte 100, and its rows are `type, name, tbl_name, rootpage, sql`. Creating a table inserts one such row. So the list of tables uses the same code as every table.
 - **The stored SQL quotes every name:** `CREATE TABLE "people"("name", "age")`, so that a keyword is safe as a name. Names that start with `sqlite_`, duplicate tables, and duplicate columns are refused, ignoring case.
-- **Any SQLite file can be read** if the table is one leaf page and has no overflow. Page size and reserved bytes come from the file header. Everything else is refused with a reason: a page with children, an overflowing row, a WAL file, text that is not UTF-8.
+- **Any SQLite file can be read** if the table is one leaf page and has no overflow. Page size and reserved bytes come from the file header. Everything else is refused with a reason: a page with children (until block 4), an overflowing row (until block 4), a WAL file, text that is not UTF-8.
 - **Writing is allowed only into tables that bqlite could have made:** the stored SQL has the exact form above, and no index or trigger belongs to the table. Otherwise bqlite could break rules that it does not know yet.
 - **Every change** updates the header in place: change counter, the matching number at byte 92, the page count, and the schema cookie when a table is created. Other header bytes keep their values.
 - **Delete** rebuilds the page without the row. It uses no free-block list. `insert` rebuilds the page when free space is scattered. A page made by `sqlite3` can have free blocks, so the reader and the rebuild must accept them.
@@ -112,3 +112,46 @@ recover: a journal is there, and no program is writing: copy the old pages back,
 - **Shell:** `begin`, `commit`, and `rollback`. Without `begin`, each command is its own transaction. A refused command inside a transaction undoes only itself. Leaving the shell rolls back an open transaction and says so.
 - **If only the last folder sync fails,** the change is in the file, and the message says that a power loss could still undo it.
 - **Not covered:** a journal from a sqlite3 run with `synchronous=off` is not synced before it is used. A super-journal is refused even if sqlite3 would discard it. Several transactions at once (block 9), and readers during a commit (block 8). Symptom: "another program is using the file".
+
+## Block 4: rows and tables of any size
+
+Question: how does a table find one row among a million without reading them all?
+
+### 4a: long rows and free pages
+
+```text
+long row:   leaf cell: | size | rowid | first part of the record | next page |
+            overflow page: | next page | more of the record |   ... the last one has next page 0
+free pages: header bytes 32 to 39 -> trunk page: | next trunk | how many | free page | free page | ... |
+```
+
+| File | Owns |
+|---|---|
+| `src/storage/free_list.blood` | Which pages are free, in SQLite's format: take a page, give a page back |
+| `src/storage/overflow.blood` | The part of a record that does not fit in its page: write a chain, read it, free it |
+
+- **`Pager.allocate_page`** takes a free page first, and otherwise adds one at the end. `Pager.free_page` gives one back. The file never shrinks.
+- **How much of a long record stays in the page** follows SQLite's formula exactly, because sqlite3 computes it instead of storing it.
+- **Damaged chains** end in a refusal, never in an endless loop: a chain that is too short, too long, or that points outside the file.
+
+### 4b: the B-tree
+
+```text
+                 | rows up to 50 | rows up to 90 | the rest |        interior page: only rowids and page numbers
+                  /               |               \
+        | 1 ... 50 |       | 51 ... 90 |       | 91 ... 120 |        leaf pages: the rows
+```
+
+| File | Owns |
+|---|---|
+| `src/storage/page.blood` | One page, leaf or interior, as bytes: replaces `leaf.blood`. No file access |
+| `src/storage/tree.blood` | A table as a tree of pages, known by its root page number: find a row, insert, delete, and a cursor that walks the rows in order |
+| `src/storage/pager.blood` | Adds a page cache with a fixed limit |
+
+- **The root keeps its page number,** because the list of tables stores it. A full root moves its content into a new child and becomes the parent.
+- **Page 1 is the root of the list of tables,** and its header starts at byte 100. It can split like any other root.
+- **Splits and merges** rebalance a page with its neighbors, so that no page stays empty and the tree stays balanced. sqlite3 rejects a page without cells below the root.
+- **Adding rows at the end** must fill pages almost completely, because most tables grow that way.
+- **The cache** keeps clean pages between transactions while the change counter stays the same. Changed pages stay in memory until commit, as before.
+- **The cursor** gives one row at a time, so that a scan does not load the whole table. Block 5 reads rows only through it.
+- **Damaged trees** end in a refusal: a page that is its own ancestor, a wrong kind of page, rowids out of order.
