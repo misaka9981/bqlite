@@ -19,7 +19,7 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/storage/` | The file: header, pages, reading and writing them. The journal, the page cache, the B-tree |
 | `src/record/` | Values and rows as bytes |
 | `src/catalog/` | Which tables exist, and the operations on them |
-| `src/sql/`, `src/exec/` | Added in block 5: the parser, and the operators that run a query |
+| `src/sql/`, `src/exec/` | Block 5: SQL text into a syntax tree, and the operators that run a query |
 | `src/txn/` | Added in block 9: transactions and row versions |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
 | `tools/` | The pinned Blood release, and `test-all`, which runs every check |
@@ -161,3 +161,64 @@ free pages: header bytes 32 to 39 -> trunk page: | next trunk | how many | free 
 - **Damaged trees** end in a refusal: a page that is its own ancestor, a wrong kind of page, rowids out of order.
 - **Measured** with `tests/compare_tree.py`: in a table of 1,000,000 rows, one row costs 4 pages (page 1, and one for each of 3 levels). A scan reads all 30,367 pages in 5.5 MiB of memory. 100,000 rows added at the end fill leaf pages to 99.5%, the same as sqlite3.
 - **Not covered:** a table must not change while a cursor is open on it. The cursor would still see old pages. A huge transaction keeps all its changed pages in memory.
+
+## Block 5: SQL and the executor
+
+Question: how does a line of SQL turn into work on pages?
+
+```text
+"SELECT name FROM people WHERE age > 30 ORDER BY name"
+   | 5a  tokens:     SELECT  name  FROM  people  WHERE  age  >  30 ...
+   | 5a  syntax:     Select { columns, from, where, order_by }          what the text says
+   v 5b  plan:       Project <- Sort <- Filter <- Scan(people)          how to do it
+run      next row:   Project asks Sort, Sort asks Filter, Filter asks Scan, Scan asks the cursor
+```
+
+Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggregates, and subqueries.
+
+### Rules for all of block 5
+
+- **SQLite's meaning.** The same text must give the same rows in `sqlite3`: types, comparisons, `NULL`, integer division, overflow to real, how a real is printed. sqlite3 is the judge, with the public sqllogictest files as the source of questions.
+- **A tree of operators.** Each one gives its next row when the one above asks. State that changes lives in a struct. A plan can be printed as a tree with `EXPLAIN`.
+- **Tables are read only through `Rows.next`,** as before.
+- **Nothing is guessed.** SQL that bqlite does not support is refused, and the message names the part. It never gives rows for a query that it understood only in part.
+
+### 5a: from text to a syntax tree
+
+| File | Owns |
+|---|---|
+| `src/sql/token.blood` | Text into tokens, with their positions |
+| `src/sql/syntax.blood` | The types of the syntax tree, and a tree back into SQL text |
+| `src/sql/parser.blood` | Tokens into a syntax tree |
+
+- **Parsed now, even if a later part runs it:** the `SELECT` of the public test files (joins, subqueries, aggregates, `CASE`, `CAST`, `UNION` and the like, `ORDER BY`, `LIMIT`), `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE` with constraints, `DROP TABLE`, `BEGIN`, `COMMIT`, `ROLLBACK`, `EXPLAIN`.
+- **Operator precedence** follows SQLite's table. The proof: bqlite prints each query with every parenthesis written out, and sqlite3 gives the same rows for both texts.
+- **Errors** say what was found, what was expected, and where.
+- **Depth is limited,** as in SQLite, so that a deep expression is refused and does not overflow the stack.
+
+### 5b: queries on one table
+
+| File | Owns |
+|---|---|
+| `src/catalog/schema.blood` | What a stored `CREATE TABLE` means: columns, their affinity, the column that is the rowid |
+| `src/exec/expr.blood` | The value of an expression for one row |
+| `src/exec/plan.blood` | A syntax tree into a tree of operators. Finds which column each name means |
+| `src/exec/operator.blood` | The operators: scan, filter, project, sort, distinct, limit |
+| `src/exec/change.blood` | `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP TABLE` |
+| `tests/compare_slt.py` | Runs sqllogictest files, and counts what passes, what is refused, and why |
+
+- **The shell takes SQL.** The commands of blocks 2 to 4 go away. What is not SQL starts with a dot, as in sqlite3: `.tables`, `.schema`, `.stats`, `.help`. Rows print as `value|value`, like sqlite3, so that a test can give one text to both programs.
+- **`INTEGER PRIMARY KEY`** is the rowid under another name. Its value in the record is null.
+- **Affinity** is applied when a value is stored and when values are compared, by SQLite's rules. A `REAL` column stores 3.0 as the integer 3 and gives it back as 3.0.
+- **`UPDATE` and `DELETE` first collect the rowids,** then change the rows. Otherwise a changed row could move in front of the cursor and be changed twice.
+- **Rowid conditions** (`rowid = 5`, `BETWEEN`) go to the scan as a range, so that finding one row stays at one page per level. Other choices between plans wait for blocks 7 and 10.
+- **A table whose rules bqlite cannot keep is read-only,** as before: constraints (block 6), indexes (block 7), triggers.
+- **A failed statement** changes nothing, even after many rows.
+
+### 5c: joins, aggregates, and subqueries
+
+- **Joins** are nested loops: for each row on the left, all rows on the right. Inner, cross, and left joins. Block 10 adds hash joins.
+- **Aggregates:** `count`, `sum`, `total`, `avg`, `min`, `max`, `group_concat`, with `DISTINCT`, `GROUP BY`, and `HAVING`. Groups come from sorted input, as in SQLite.
+- **Subqueries** as a value, in `IN`, in `EXISTS`, and in `FROM`. One that uses columns of the outer query runs again for each outer row. One that does not runs once.
+- **`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`.**
+- **Not covered:** views, window functions, `WITH`. A sort and a group keep all rows in memory.
