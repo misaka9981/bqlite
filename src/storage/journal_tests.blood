@@ -1,0 +1,70 @@
+namespace bqlite
+
+const NONCE: u32 = 7
+
+/// A journal with the old pages 1 and 2, each 512 bytes, of a file with 2 pages.
+priv fn two_pages() -> std.bytes.Bytes {
+    let journal = new_journal(2, NONCE, 2, 512)
+    push_old_page(mut journal, NONCE, 1, Vec.filled<u8>(512, 0xAA))
+    push_old_page(mut journal, NONCE, 2, Vec.filled<u8>(512, 0xBB))
+    journal
+}
+
+/// The page numbers that `read_journal` finds, or `None` if the journal has no valid header.
+priv fn numbers(journal: [u8]) -> Option<Vec<u32>> fails { Refused } {
+    match read_journal(journal)? { .Some(old) => .Some([page.number for page in old.pages]), .None => .None }
+}
+
+test "a journal has exactly these bytes" {
+    let journal = two_pages()
+    assert journal.len() == 512 + 2 * (4 + 512 + 4)
+    assert journal.view_of()[0..28] == [
+        0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7,
+        0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 2, 0, 0, 0, 2, 0,
+    ]
+    // The checksum is 7 plus the bytes 312 and 112 of the page: 7 + 2 * 0xAA = 347.
+    assert std.bytes.load_u32_be(journal, 512 + 4 + 512) == 347
+    assert numbers(journal)? == .Some([1, 2])
+}
+
+test "reading stops at the first damaged record" {
+    let journal = two_pages()
+    assert numbers(journal.view_of()[..journal.len() - 1])? == .Some([1])
+    // Byte 312 of page 2 is one that the checksum adds.
+    journal.set(512 + 520 + 4 + 312, 0)
+    assert numbers(journal)? == .Some([1])
+    journal.set(512 + 4 + 112, 0)
+    assert numbers(journal)? == .Some([])
+}
+
+test "a journal without a valid header is ignored" {
+    let journal = two_pages()
+    assert numbers([])? == .None
+    assert numbers(journal.view_of()[..511])? == .None
+    for i in 0..JOURNAL_START { journal.set(i, 0) }
+    assert numbers(journal)? == .None
+}
+
+/// Whether bqlite leaves this journal to sqlite3 instead of deleting it.
+priv fn refuses_journal(journal: [u8]) -> bool {
+    try { let _ = read_journal(journal)?; false } catch { Refused { .. } => true }
+}
+
+test "a journal from before 2008 has no page size and is refused" {
+    let journal = two_pages()
+    journal.put_u32_be(24, 0)
+    assert refuses_journal(journal)
+}
+
+test "a journal with a super-journal is refused" {
+    let journal = two_pages()
+    let name = "/data/x-mj1"
+    let sum: u32 = 0
+    for i in 0..name.len() { sum += name.byte(i).to_u32() }
+    journal.push_u32_be(lock_page(512))
+    journal.push_str(name)
+    journal.push_u32_be(name.len().to_u32())
+    journal.push_u32_be(sum)
+    journal.push_bytes(JOURNAL_MAGIC)
+    assert refuses_journal(journal)
+}

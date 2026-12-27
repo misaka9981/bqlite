@@ -12,54 +12,13 @@ import sys
 import tempfile
 import time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import programs
+from programs import change, check, refused, shell, sqlite
+
 SEEDS = range(3)
 # (page size, reserved bytes per page) of the files that sqlite3 makes.
 SHAPES = [(512, 0), (512, 32), (1024, 0), (4096, 0), (4096, 12), (65536, 0), (65536, 12)]
-
-checks = 0
-
-
-def check(ok, what, *details):
-    global checks
-    checks += 1
-    if not ok:
-        print("DIFFERENCE:", what, *details, sep="\n  ")
-        sys.exit(1)
-
-
-# --- The two programs ---
-
-
-def sqlite(db, sql):
-    """Runs SQL in the real sqlite3 and returns its output lines."""
-    command = ["/usr/bin/sqlite3", "-batch", "-bail", "-init", "/dev/null", str(db)]
-    done = subprocess.run(command, input=sql.encode(), capture_output=True)
-    check(done.returncode == 0 and not done.stderr, f"sqlite3 failed on {db}", sql[:300], done.stderr.decode())
-    return done.stdout.decode().splitlines()
-
-
-def shell(db, commands):
-    """Runs commands in one bqlite shell and returns what it printed, without the greeting."""
-    done = subprocess.run([BQLITE, "shell", str(db)], input="\n".join(commands).encode(), capture_output=True)
-    check(done.returncode == 0, f"the bqlite shell stopped on {db}", commands[-1][:300], done.stderr.decode()[:500])
-    return done.stdout.split(b"\n", 1)[1], done.stderr.decode()
-
-
-def change(db, commands):
-    """Runs commands that must all work."""
-    out, errors = shell(db, commands)
-    check(errors == "", f"bqlite refused a good command on {db}", errors)
-    return out.decode().splitlines()
-
-
-def refused(db, command, reason):
-    """Runs a command that must be refused for `reason`, without changing the file."""
-    before = db.read_bytes()
-    out, errors = shell(db, [command])
-    check(out == b"" and errors.startswith("error: ") and reason in errors, f"expected a refusal: {command[:100]}", f"wanted: {reason}", out[:200], errors)
-    check(db.read_bytes() == before, f"a refused command changed the file: {command[:100]}")
-
 
 # --- Values ---
 
@@ -234,7 +193,7 @@ def some(rng, expected):
 def new_file(db, shape):
     """Lets bqlite make an empty file, or sqlite3 one with this (page size, reserved bytes)."""
     if shape is None:
-        subprocess.run([BQLITE, "create", str(db.parent), db.name], check=True, capture_output=True)
+        subprocess.run([programs.bqlite, "create", str(db.parent), db.name], check=True, capture_output=True)
     else:
         sqlite(db, f"pragma page_size={shape[0]};\n.filectrl reserve_bytes {shape[1]}\npragma user_version=1;")
 
@@ -293,7 +252,8 @@ def sqlite_writes(folder, seed, shape):
     agree(db, "t", columns, expected, "after sqlite3 wrote it")
     sqlite_delete(db, "t", expected, some(rng, expected))
     root = int(sqlite(db, "select rootpage from sqlite_schema where name = 't';")[0])
-    free_blocks_read += db.read_bytes()[(root - 1) * page_size :][1:3] != b"\0\0"
+    has_free_block = db.read_bytes()[(root - 1) * page_size :][1:3] != b"\0\0"
+    free_blocks_read += has_free_block
     agree(db, "t", columns, expected, "after sqlite3 deleted rows")
     refused(db, "insert t 1 2 3", "index i")
 
@@ -375,7 +335,7 @@ def refusals(folder):
 
     # Tables and files that sqlite3 made and bqlite must not change, or cannot read.
     only_reads = "Change this table with sqlite3"
-    for sql, read_reason, write_reason in [
+    for number, (sql, read_reason, write_reason) in enumerate([
         ("create table t(a, b);", None, only_reads),
         ('create table "t"("a" text, "b");', None, only_reads),
         ('create table "t"("a",  "b");', None, only_reads),
@@ -391,8 +351,8 @@ def refusals(folder):
         ('pragma journal_mode = wal; create table "t"("a", "b");', "WAL", "WAL"),
         ('create view t as select 1; create table "u"("a");', "no table t", "no table t"),
         ('create table "t"("a", "b"); insert into t(rowid) values(9223372036854775807);', None, "largest possible rowid"),
-    ]:
-        made = folder / f"made-{checks}.db"
+    ]):
+        made = folder / f"made-{number}.db"
         sqlite(made, sql)
         if read_reason:
             refused(made, "select t", read_reason)
@@ -435,21 +395,18 @@ def refusals(folder):
 
 
 def main():
-    global BQLITE
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-judge-") as name:
         folder = pathlib.Path(name)
-        BQLITE = str(folder / "bqlite")
-        subprocess.run(["tools/blood", "build", "-o", BQLITE], cwd=ROOT, check=True, capture_output=True)
-        refusals(folder)
+        programs.build(folder)
+        jobs = [(refusals, folder)]
         for seed in SEEDS:
-            bqlite_writes(folder, seed)
-            for shape in SHAPES:
-                sqlite_writes(folder, seed, shape)
-            for shape in [None, *SHAPES]:
-                take_turns(folder, seed, shape)
+            jobs.append((bqlite_writes, folder, seed))
+            jobs += [(sqlite_writes, folder, seed, shape) for shape in SHAPES]
+            jobs += [(take_turns, folder, seed, shape) for shape in [None, *SHAPES]]
+        programs.run_together(jobs)
     check(free_blocks_read > 0, "no page from sqlite3 had a free block, so that case was not tested")
-    print(f"bqlite and sqlite3 agree: {checks} checks, {free_blocks_read} pages with free blocks, {time.monotonic() - began:.0f} seconds")
+    print(f"bqlite and sqlite3 agree: {programs.checks} checks, {free_blocks_read} pages with free blocks, {time.monotonic() - began:.0f} seconds")
 
 
 main()

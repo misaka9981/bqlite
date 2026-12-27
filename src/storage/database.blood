@@ -3,8 +3,9 @@ namespace bqlite
 const NEW_PAGE_SIZE: u32 = 4096
 
 /// The only page of an empty database: the file header, then a table page with no rows.
+/// The commit that writes it sets the change counter to 1.
 fn first_page() -> std.bytes.Bytes {
-    let header = encode(Header { page_size: NEW_PAGE_SIZE, reserved: 0, change_counter: 1, page_count: 1 })
+    let header = encode(Header { page_size: NEW_PAGE_SIZE, reserved: 0, change_counter: 0, page_count: 1 })
     let page = std.bytes.Bytes.zeroed(NEW_PAGE_SIZE.to_u64())
     page.copy_from_slice(0, header.view_of(), 0, HEADER_SIZE)
     // 13 marks a page that holds table rows.
@@ -14,23 +15,26 @@ fn first_page() -> std.bytes.Bytes {
     page
 }
 
-/// Creates the empty database `name` in the folder `dir`. Fails if that file exists.
+/// Creates the empty database `name` in the folder `dir`. Fails if that file exists, except when it
+/// is empty: a power loss during an earlier `create` can leave such a file.
 /// After this returns, a power loss cannot undo it.
-pub fn create(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = std.sys.Fs.open(std.path.join(dir, name), std.sys.OpenHow.ReadWriteCreateNew)?
-    defer std.sys.Fs.close_quiet(move file)
-    std.sys.Fs.write_all(file, first_page().view_of())?
-    // The first sync makes the bytes durable.
-    std.sys.Fs.sync(file, std.os.SyncMode.Stable)?
-    // The file's name is stored in the folder, so the folder needs its own sync.
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+pub fn create(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = std.path.join(dir, name)
+    let pager = open_as(path, .ReadWriteCreate)?
+    defer pager.close()
+    pager.start_reading()?
+    if std.sys.Fs.size(pager.file)? > 0 { fail std.sys.io(.Exists, path) }
+    pager.start_writing()?
+    pager.write_page(1, first_page())
+    pager.commit()?
 }
 
 /// Reads the header of the database file at `path`.
-pub fn read_header(path: str) -> Header needs { std.sys.Fs } fails { std.sys.IoError, BadHeader } {
-    let file = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    defer std.sys.Fs.close_quiet(move file)
+pub fn read_header(path: str) -> Header needs { std.sys.Fs } fails { std.sys.IoError, BadHeader, Refused } {
+    let pager = Pager.open(path)?
+    defer pager.close()
+    pager.start_reading()?
     let bytes = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(file, 0, HEADER_SIZE, mut bytes)?
+    let _ = std.sys.Fs.read_at(pager.file, 0, HEADER_SIZE, mut bytes)?
     decode(bytes.view_of())?
 }

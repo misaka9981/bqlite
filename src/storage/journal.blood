@@ -1,0 +1,120 @@
+namespace bqlite
+
+/// The rollback journal holds old pages, so that a half-finished change can be undone.
+///
+///   journal: | header, padded to one sector | record | record | ...
+///   header:  | 8 magic bytes | records | nonce | pages in the database | sector size | page size |
+///   record:  | page number | the old page | checksum |
+///
+/// All numbers have 4 bytes, the high byte first. sqlite3 can write several segments. Each one has
+/// a header at the start of a sector, and records after it.
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+
+const SECTOR: u64 = 512
+
+/// The magic bytes and the number of records. While these are zero, the journal does not count.
+pub const JOURNAL_START: u64 = 12
+
+/// The state of the database file before the change.
+pub struct OldState {
+    pub page_size: u32,
+    pub page_count: u32,
+    pub pages: Vec<OldPage>,
+}
+
+@derive(Copy)
+pub struct OldPage {
+    pub number: u32,
+    /// Where the content of the page starts in the journal.
+    pub at: u64,
+}
+
+/// Starts a journal for `records` pages. The caller adds each page with `push_old_page`.
+/// The nonce goes into every checksum, so that a record from an older journal does not match.
+pub fn new_journal(records: u32, nonce: u32, page_count: u32, page_size: u32) -> std.bytes.Bytes {
+    let journal = std.bytes.Bytes.zeroed(SECTOR)
+    journal.copy_from_slice(0, JOURNAL_MAGIC, 0, 8)
+    journal.put_u32_be(8, records)
+    journal.put_u32_be(12, nonce)
+    journal.put_u32_be(16, page_count)
+    journal.put_u32_be(20, SECTOR.to_u32())
+    journal.put_u32_be(24, page_size)
+    journal
+}
+
+pub fn push_old_page(mut journal: std.bytes.Bytes, nonce: u32, number: u32, page: [u8]) {
+    journal.push_u32_be(number)
+    journal.push_bytes(page)
+    journal.push_u32_be(checksum(nonce, page))
+}
+
+/// Reads a journal. Returns `None` if it has no valid header, so there is nothing to undo.
+/// Reading ends at the first damaged record. A page behind it was never changed in the database,
+/// because its record was not yet safe.
+pub fn read_journal(journal: [u8]) -> Option<OldState> fails { Refused } {
+    if journal.len() < SECTOR || journal[0..8] != JOURNAL_MAGIC { return .None }
+    let page_count = std.bytes.load_u32_be(journal, 16)
+    let sector = std.bytes.load_u32_be(journal, 20)
+    let page_size = std.bytes.load_u32_be(journal, 24)
+    if page_size == 0 {
+        fail Refused { reason: "a change by a very old SQLite (before 3.5.8) was interrupted. Open the file once with sqlite3 to repair it." }
+    }
+    if !is_power_of_two(sector, 32) || !is_power_of_two(page_size, 512) { return .None }
+    if names_super_journal(journal) {
+        fail Refused { reason: "a change across several files was interrupted, and bqlite can repair only one file. Open the file once with sqlite3 to repair it." }
+    }
+
+    let old = OldState { page_size, page_count, pages: [] }
+    let step = sector.to_u64()
+    let record_size = page_size.to_u64() + 8
+    let at: u64 = 0
+    while at + step <= journal.len() && journal[at..at + 8] == JOURNAL_MAGIC {
+        let records = std.bytes.load_u32_be(journal, at + 8).to_u64()
+        let nonce = std.bytes.load_u32_be(journal, at + 12)
+        at += step
+        // sqlite3 writes -1 when it does not sync. It means: records up to the end of the file.
+        if records == 0xffffffff { records = (journal.len() - at) / record_size }
+        for _ in 0..records {
+            if at + record_size > journal.len() { return .Some(old) }
+            let number = std.bytes.load_u32_be(journal, at)
+            if number == 0 || number == lock_page(page_size) { return .Some(old) }
+            // A page behind the old end of the file disappears when the file gets its old size.
+            if number <= page_count {
+                let page = journal[at + 4..at + 4 + page_size.to_u64()]
+                if std.bytes.load_u32_be(journal, at + record_size - 4) != checksum(nonce, page) { return .Some(old) }
+                old.pages.push(OldPage { number, at: at + 4 })
+            }
+            at += record_size
+        }
+        // The next header starts at a full sector.
+        at = (at + step - 1) / step * step
+    }
+    .Some(old)
+}
+
+/// SQLite's checksum adds only every 200th byte. It finds a record that is missing or from an older
+/// journal, but not every torn one. That is why a journal must be synced before its start is written.
+fn checksum(nonce: u32, page: [u8]) -> u32 {
+    let sum = nonce
+    let at = page.len() - 200
+    loop {
+        sum = sum.wrapping_add(page[at].to_u32())
+        if at < 200 { return sum }
+        at -= 200
+    }
+}
+
+/// Whether the journal ends with the name of a super-journal, which lists the journals of several files.
+///
+///   end: | name | length of the name | sum of the bytes of the name | 8 magic bytes |
+fn names_super_journal(journal: [u8]) -> bool {
+    let end = journal.len() - 16
+    if journal[end + 8..] != JOURNAL_MAGIC { return false }
+    let length = std.bytes.load_u32_be(journal, end).to_u64()
+    if length == 0 || length > end { return false }
+    let sum: u32 = 0
+    for byte in journal[end - length..end] { sum = sum.wrapping_add(byte.to_u32()) }
+    sum == std.bytes.load_u32_be(journal, end + 4)
+}
+
+fn is_power_of_two(n: u32, least: u32) -> bool { n >= least && n <= 65536 && n & (n - 1) == 0 }

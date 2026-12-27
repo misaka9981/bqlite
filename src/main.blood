@@ -19,8 +19,12 @@ fn run_create(dir: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
             std.sys.Stdio.eprintln("$path already exists, and it was not changed. Choose another name, or move that file away first.")
             return 1
         },
-        e => {
-            std.sys.Stdio.eprintln("cannot create $path: ${e.kind}")
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot create $path: $kind")
+            return 1
+        },
+        Refused { reason } => {
+            std.sys.Stdio.eprintln("cannot create $path: $reason")
             return 1
         },
     }
@@ -33,6 +37,10 @@ fn run_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
     let h = try { read_header(path)? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("cannot read $path: $kind")
+            return 1
+        },
+        Refused { reason } => {
+            std.sys.Stdio.eprintln("cannot read $path: $reason")
             return 1
         },
         reason => {
@@ -49,8 +57,12 @@ const HELP: str = r#"commands:
   insert NAME VALUE VALUE ...    add a row, as in: insert people 'Ann' 30
   select NAME                    show all rows as rowid|value|value
   delete NAME ROWID              remove one row, as in: delete people 2
+  begin                          start a transaction: the changes after it belong together
+  commit                         save all changes since begin
+  rollback                       forget all changes since begin
   help                           show this list
   exit                           leave the shell
+Without begin, each command is saved at once.
 A value is null, a number (30 or 1.5), text ('Ann' or 'it''s'), or bytes (X'00FF').
 "#
 
@@ -59,6 +71,16 @@ fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     // This says what the file is, and stops here if it is not a database.
     let status = run_info(path)?
     if status != 0 { return status }
+    let pager = Pager.open(path)?
+    defer pager.close()
+    let end = run_commands(mut pager, path)?
+    if pager.in_transaction() {
+        std.sys.Stdio.eprintln("the open transaction was rolled back. To keep its changes, run commit before you leave.")
+    }
+    end
+}
+
+fn run_commands(mut pager: Pager, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let input = std.io.StdinLineReader.new(std.io.Options.default())
     let typing = std.sys.Stdio.is_tty(0)
     loop {
@@ -68,7 +90,8 @@ fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
             let words = split_words(line)?
             if words.is_empty() { continue }
             if words[0].text == "exit" { return 0 }
-            run_command(path, words)?
+            let answer = run_command(mut pager, words)?
+            std.sys.Stdio.write_out(answer)?
         } catch {
             std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: cannot use $path: $kind"),
             std.Malformed { .. } => std.sys.Stdio.eprintln("error: that line is not UTF-8 text, so it was not run."),
@@ -81,38 +104,71 @@ fn run_shell(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
     }
 }
 
-fn run_command(path: str, words: Vec<Word>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+/// Runs one command and returns what to print.
+fn run_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let command = words[0].text.clone()
-    if command == "help" { return std.sys.Stdio.write_out(HELP)? }
+    if command == "help" { return HELP }
+    if command == "begin" || command == "commit" || command == "rollback" {
+        if words.len() > 1 { fail Refused { reason: "$command stands alone. Run: $command" } }
+        return run_transaction_command(mut pager, command)?
+    }
     if command != "table" && command != "insert" && command != "select" && command != "delete" {
         fail Refused { reason: "there is no command $command. To see all commands, run: help" }
     }
+    if pager.in_transaction() { return run_table_command(mut pager, words)? }
+
+    // Without `begin`, the command is a transaction of its own.
+    pager.begin()?
+    errdefer pager.rollback()
+    let answer = run_table_command(mut pager, words)?
+    pager.commit()?
+    answer
+}
+
+fn run_transaction_command(mut pager: Pager, command: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if command == "begin" {
+        if pager.in_transaction() { fail Refused { reason: "a transaction is open already. End it with commit or rollback first." } }
+        pager.begin()?
+        return "began a transaction\n"
+    }
+    if !pager.in_transaction() { fail Refused { reason: "no transaction is open. To start one, run: begin" } }
+    if command == "commit" {
+        pager.commit()?
+        return "committed\n"
+    }
+    pager.rollback()
+    "rolled back\n"
+}
+
+fn run_table_command(mut pager: Pager, words: Vec<Word>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let command = words[0].text.clone()
     if words.len() < 2 { fail Refused { reason: "$command needs the name of a table. To see an example, run: help" } }
     let name = words[1].text.clone()
     let rest = words.view_of()[2..]
 
     if command == "table" {
-        create_table(path, name, [word.text.clone() for word in rest])?
-        std.sys.Stdio.write_out("created table $name\n")?
+        create_table(mut pager, name, [word.text.clone() for word in rest])?
+        "created table $name\n"
     } else if command == "insert" {
         let values: Vec<Value> = []
         for word in rest { values.push(if word.quoted { .Text(word.text.clone()) } else { parse_value(word.text)? }) }
-        let rowid = insert(path, name, values)?
-        std.sys.Stdio.write_out("inserted row $rowid\n")?
+        "inserted row ${insert(mut pager, name, values)?}\n"
     } else if command == "select" {
         if !rest.is_empty() { fail Refused { reason: "select shows all rows and takes only a table name. Run: select $name" } }
-        for row in scan(path, name)? {
-            let line = "${row.rowid}"
-            for value in row.values { line.push("|$value") }
-            std.sys.Stdio.write_out("$line\n")?
+        let lines = ""
+        for row in scan(pager, name)? {
+            lines.push("${row.rowid}")
+            for value in row.values { lines.push("|$value") }
+            lines.push("\n")
         }
+        lines
     } else {
         if rest.len() != 1 { fail Refused { reason: "delete needs one rowid, as in: delete $name 2" } }
         let rowid = try { std.num.parse_i64(rest[0].text)? } catch {
             std.Malformed { .. } | std.Overflow { .. } => fail Refused { reason: "${rest[0].text} is not a rowid. Give the number that select shows first, as in: delete $name 2" },
         }
-        delete(path, name, rowid)?
-        std.sys.Stdio.write_out("deleted row $rowid\n")?
+        delete(mut pager, name, rowid)?
+        "deleted row $rowid\n"
     }
 }
 

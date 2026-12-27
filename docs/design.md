@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 and 2.
+Done: blocks 1 to 3.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -85,7 +85,8 @@ record:| header size (varint) | one type code per column (varints) | the values,
 Question: what happens if the power fails halfway through a change that touches several pages?
 
 ```text
-commit:  1 save the OLD pages in school.db-journal     sync the journal, sync the folder
+commit:  1 save the OLD pages in school.db-journal     sync it, write its first 12 bytes, sync it again,
+                                                        sync the folder
          2 write the NEW pages into school.db          sync the database
          3 delete the journal, sync the folder         <- this is the moment of commit
 recover: a journal is there, and no program is writing: copy the old pages back, then delete it
@@ -101,7 +102,7 @@ recover: a journal is there, and no program is writing: copy the old pages back,
 
 - **One owner for writes.** Only the pager writes, extends, truncates, or syncs the database file. It also updates the header's change counter, page count, and the number at byte 92, once per commit.
 - **Changed pages stay in memory until commit.** So `rollback` before a commit only forgets them, and the file was never touched.
-- **All four syncs are required.** For each one there is a test that fails without it. "Old or new, never a mixture" and "a finished commit is not lost" are separate tests.
+- **All five syncs are required.** For each one there is a test that fails without it. The journal needs two, as in SQLite: its checksum reads only every 200th byte, so a torn journal can look complete. Its first 12 bytes stay zero until the rest is safe, and until then the journal does not count. "Old or new, never a mixture" and "a finished commit is not lost" are separate tests.
 - **Recovery can be interrupted too.** Running it again gives the same file.
 - **A failed commit** (disk full, I/O error) puts the old pages back and reports the failure. If that also fails, the journal stays for the next open.
 - **Journals from sqlite3 are recovered as well:** several segments, a page count of -1, another sector size or page size. A journal that is empty or starts with zeros is finished and is ignored. A journal that names a super-journal belongs to a change across several files: refuse it, and change nothing.
@@ -109,4 +110,5 @@ recover: a journal is there, and no program is writing: copy the old pages back,
 - **`create` uses the same path:** a power loss inside it leaves no file, an empty file, or a complete database. `create` accepts an existing file of 0 bytes, because that is an unfinished create.
 - **The page at 1 GiB** holds SQLite's lock bytes and is never used for data. The pager skips it when it adds a page.
 - **Shell:** `begin`, `commit`, and `rollback`. Without `begin`, each command is its own transaction. A refused command inside a transaction undoes only itself. Leaving the shell rolls back an open transaction and says so.
-- **Not covered:** several transactions at once (block 9), and readers during a commit (block 8). Symptom: "another program is using the file".
+- **If only the last folder sync fails,** the change is in the file, and the message says that a power loss could still undo it.
+- **Not covered:** a journal from a sqlite3 run with `synchronous=off` is not synced before it is used. A super-journal is refused even if sqlite3 would discard it. Several transactions at once (block 9), and readers during a commit (block 8). Symptom: "another program is using the file".

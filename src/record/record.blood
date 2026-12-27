@@ -1,6 +1,6 @@
 namespace bqlite
 
-/// Why bqlite did not do what it was asked. A refused change writes nothing to the file.
+/// Why bqlite did not do what it was asked. The file is as before, except when the reason says otherwise.
 @derive(Eq)
 pub struct Refused { pub reason: str }
 
