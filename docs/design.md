@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: block 1.
+Done: blocks 1 and 2.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -79,3 +79,34 @@ record:| header size (varint) | one type code per column (varints) | the values,
 - **Durability:** a command answers only after a sync, so a finished change cannot be lost. A power loss during a command can still leave some pages old and some new. Block 3 fixes this.
 - **Not covered:** two programs on one file at the same time. Symptom: lost rows. A column declared `INTEGER PRIMARY KEY` by `sqlite3` reads as null, because its value is the rowid. For the same reason a `REAL` column that holds 3.0 reads as 3, and defaults from `ALTER TABLE ADD COLUMN` read as null. Block 5 reads the declaration.
 - **Not covered:** a `-journal` file that a crashed `sqlite3` left behind is ignored. Block 3 reads it.
+
+## Block 3: atomic commit
+
+Question: what happens if the power fails halfway through a change that touches several pages?
+
+```text
+commit:  1 save the OLD pages in school.db-journal     sync the journal, sync the folder
+         2 write the NEW pages into school.db          sync the database
+         3 delete the journal, sync the folder         <- this is the moment of commit
+recover: a journal is there, and no program is writing: copy the old pages back, then delete it
+```
+
+| File | Owns |
+|---|---|
+| `src/storage/journal.blood` | The rollback journal's bytes, in SQLite's format: write one, read one, know a complete one from a torn one |
+| `src/storage/lock.blood` | SQLite's locks on the database file: shared, reserved, pending, exclusive, on SQLite's byte positions |
+| `src/storage/pager.blood` | `Pager`: one open database file. Reads pages, keeps changed pages in memory, commits or rolls back, recovers when it opens a file or starts to read |
+| `src/storage/database.blood` | Only what is left of `create` and `read_header` |
+| `src/catalog/table.blood` | The same operations, on a `Pager` instead of a path. They no longer write or sync anything themselves |
+
+- **One owner for writes.** Only the pager writes, extends, truncates, or syncs the database file. It also updates the header's change counter, page count, and the number at byte 92, once per commit.
+- **Changed pages stay in memory until commit.** So `rollback` before a commit only forgets them, and the file was never touched.
+- **All four syncs are required.** For each one there is a test that fails without it. "Old or new, never a mixture" and "a finished commit is not lost" are separate tests.
+- **Recovery can be interrupted too.** Running it again gives the same file.
+- **A failed commit** (disk full, I/O error) puts the old pages back and reports the failure. If that also fails, the journal stays for the next open.
+- **Journals from sqlite3 are recovered as well:** several segments, a page count of -1, another sector size or page size. A journal that is empty or starts with zeros is finished and is ignored. A journal that names a super-journal belongs to a change across several files: refuse it, and change nothing.
+- **Locks follow SQLite's protocol,** so that bqlite and sqlite3 can use one file at the same time, and so that nobody rolls back the journal of a change that is still running. A lock that is taken gives an immediate refusal that says another program is using the file.
+- **`create` uses the same path:** a power loss inside it leaves no file, an empty file, or a complete database. `create` accepts an existing file of 0 bytes, because that is an unfinished create.
+- **The page at 1 GiB** holds SQLite's lock bytes and is never used for data. The pager skips it when it adds a page.
+- **Shell:** `begin`, `commit`, and `rollback`. Without `begin`, each command is its own transaction. A refused command inside a transaction undoes only itself. Leaving the shell rolls back an open transaction and says so.
+- **Not covered:** several transactions at once (block 9), and readers during a commit (block 8). Symptom: "another program is using the file".
