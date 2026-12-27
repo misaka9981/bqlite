@@ -295,3 +295,66 @@ index on people(age):   ... | 29, rowid 7 | 30, rowid 2 | 30, rowid 9 | 31, rowi
 - **The choice is a fixed rule** without statistics: the rowid first, then a unique index with all columns equal, then the most equal columns. Block 10 replaces the rule by costs. Symptom until then: a query that finds half of the table gets slower with an index.
 - **A query gives the same rows with and without an index.** The tests run both.
 - **Not covered:** `WITHOUT ROWID` tables, indexes on expressions, `REINDEX`.
+
+## Block 8: write-ahead log
+
+Question: can others read while someone writes?
+
+```text
+rollback journal:  save the old pages, then change the database file      a writer stops all readers
+WAL:               school.db      | page 1 | page 2 | page 3 |            stays as it is for a while
+                   school.db-wal  | page 2, new | page 3, new, commit 1 | page 2, newer, commit 2 |
+                                                               ^ a reader that began here never looks further
+```
+
+### 8a: the log
+
+| File | Owns |
+|---|---|
+| `src/storage/wal.blood` | The log's bytes in SQLite's format: frames, checksums, which frames count |
+| `src/storage/pager.blood` | Reads the newest version of a page that its transaction may see, and commits to the log or through the journal |
+
+- **`PRAGMA journal_mode = WAL` and `= DELETE`** switch the file, as in sqlite3. `PRAGMA wal_checkpoint` copies the log into the database file. Other `PRAGMA`s stay refused, so that tests can still give one text to both programs.
+- **A commit appends its changed pages** and syncs the log once. The last frame has the new page count, and that marks the commit. A frame counts only if the checksums of all frames up to it are right.
+- **Recovery** is reading the log up to the last valid commit. There is nothing to undo.
+- **A checkpoint** syncs the log, copies the newest pages into the database file, syncs it, and only then may the log start again from its beginning with a new salt. Each sync needs a test that fails without it.
+- **sqlite3 is the judge** in both directions: it reads and recovers our logs, and we do the same with its logs, also after a crash.
+
+### 8b: reading during a write
+
+| File | Owns |
+|---|---|
+| `src/storage/wal_index.blood` | SQLite's index of the log, in the file `-shm`: which frame has which page, how far each reader may look, and the locks |
+
+- **A reader remembers the last commit when it starts,** and sees only frames up to there. So it never waits, and never sees a half change. One program can write at a time.
+- **The index has SQLite's format and locks,** so that bqlite and sqlite3 can use one file at the same time. Blood has no shared memory that can be written. bqlite reads and writes the `-shm` file with ordinary calls instead, which on this system show the same bytes.
+- **A checkpoint may not pass a reader:** it copies only what every reader may see already. The log starts again only when no reader needs it. Symptom of a reader that never ends: the log grows without limit.
+- **A transaction that read an old state may not write.** It is refused at once, because its reads are no longer true.
+
+## Block 9: several writers
+
+Question: can two people write at the same time?
+
+```text
+transaction A                    transaction B
+reads the snapshot of commit 7   reads the snapshot of commit 7
+changes row 1, in memory         changes row 2, in memory
+commit: did anyone change what I read since 7?  no  -> the trees get the changes, commit 8
+                                 commit: did anyone change what I read since 7?  no  -> commit 9
+```
+
+| File | Owns |
+|---|---|
+| `src/txn/database.blood` | One open file with its sessions. Gives out snapshots and commit numbers |
+| `src/txn/versions.blood` | The old versions of rows and index entries that an open snapshot still needs |
+| `src/txn/transaction.blood` | What one transaction read and changed, and its commit |
+
+- **The trees in the file always have the newest committed state.** Older versions are only in memory, for the snapshots that are still open. After a crash nobody needs them. So the file stays a normal SQLite file at every moment, and sqlite3 can read it while bqlite runs. This is simpler than Turso's way, which keeps new versions outside the file and must then lock out sqlite3.
+- **A transaction keeps its changes to itself** until the commit. The "next visible row" function puts three things together: the tree, the old versions that this snapshot needs, and the transaction's own changes. Nothing above it changes.
+- **Changing a row that another transaction changed** fails at once, if that one is still open or committed after my snapshot.
+- **At the commit,** bqlite checks whether a later commit changed anything that this transaction read: rows, and also ranges, so that a new row in a range counts. If so, the transaction fails and can be tried again. So the result is always the same as if the transactions ran one after another.
+- **The commit that ends the last need for a version removes it.** There is no cleaner in the background.
+- **Commits go one after another** through the log of block 8. The waiting is short, because the work was done before.
+- **`BEGIN CONCURRENT`** starts such a transaction. Changing tables or indexes needs to be alone.
+- **All writers are in one process.** It holds SQLite's write lock while such transactions are open, so another program can read, but not write.
+- **The commit knows every changed row, its old and new values, and its number.** A later stream of changes can start from there.
