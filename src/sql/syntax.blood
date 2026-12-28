@@ -26,6 +26,8 @@ pub enum Statement {
     JournalMode(Option<JournalMode>),
     /// `PRAGMA wal_checkpoint`.
     Checkpoint(CheckpointMode),
+    /// `PRAGMA busy_timeout`, with a new number of milliseconds or without.
+    BusyTimeout(Option<u64>),
     /// `ANALYZE`, with the name of a table or an index, or without one for everything.
     Analyze(Option<Name>),
     /// `EXPLAIN` and `EXPLAIN QUERY PLAN` both ask for the plan of a statement.
@@ -487,6 +489,7 @@ impl Show for Statement {
                 .Restart => "PRAGMA wal_checkpoint(RESTART)",
                 .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
             },
+            .BusyTimeout(milliseconds) => "PRAGMA busy_timeout${if milliseconds is .Some(n) { " = $n" } else { "" }}",
             .Analyze(name) => "ANALYZE${after(" ", name)}",
             .Explain(statement) => "EXPLAIN QUERY PLAN $statement",
             .ExplainAnalyze(select) => "EXPLAIN ANALYZE $select",

@@ -220,8 +220,10 @@ def share_a_file(folder):
     check(BUSY in ours.run("COMMIT;"), "bqlite must not commit while sqlite3 reads")
     other.run("commit;")
     check("database is locked" in other.run("insert into people values('Zoe', 1);"), "sqlite3 must find the database locked")
-    check(other.run("select name from people;") == "Ann\nBob\nEve\n", "sqlite3 must read the old rows until bqlite commits")
+    # As with two programs of sqlite3: until this COMMIT is tried again or given up, new readers stay out, so that it gets its turn.
+    check("database is locked" in other.run("select name from people;"), "a COMMIT that was refused must keep new readers out")
     check(ours.run("COMMIT;") == "", "bqlite cannot commit after the reader is gone")
+    check(other.run("select name from people;") == "Ann\nBob\nEve\nDan\n", "sqlite3 must read the new rows after bqlite committed")
     check(other.run("insert into people values('Zoe', 1);") == "", "sqlite3 cannot write after bqlite committed")
     ours.run("BEGIN; DELETE FROM people;")
     out, status = ours.leave()

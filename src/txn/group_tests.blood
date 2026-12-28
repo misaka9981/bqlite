@@ -117,7 +117,7 @@ priv fn next_step_of(mut p: Pager, me: u64, read_all: bool, mut e: GroupTruth, m
             let later = e.log.view_of()[m.snapshot..]
             let conflict = later.any { session => session == STRANGER || m.read_all }
             let on_unpublished = e.log.len() > e.published
-            let error = try { if p.append_in_turn()? > 0 { return }; "" } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
+            let error = try { p.append_in_turn()?; "" } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
             if error == "" {
                 assert !conflict
                 if on_unpublished { happened.on_unpublished += 1 }
@@ -313,12 +313,12 @@ priv fn three_commits(late: bool, mut answers: u64) needs { std.sys.Fs } fails {
     change_counters(mut one, 1)?
     change_counters(mut two, 2)?
     change_counters(mut three, 3)?
-    let _ = one.append_in_turn()?
-    let _ = two.append_in_turn()?
-    if !late { let _ = three.append_in_turn()? }
+    one.append_in_turn()?
+    two.append_in_turn()?
+    if !late { three.append_in_turn()? }
     match move one.next_step() {
         .Sync(sync) => {
-            if late { let _ = three.append_in_turn()? }
+            if late { three.append_in_turn()? }
             let error: Option<str> = try { one.wal.sync()?; Option.None } catch { e => Option.Some("${e.kind}") }
             one.end_sync(sync, error)
         }
@@ -371,11 +371,11 @@ test "when a sync fails, the commits that wait for it fail, and so do those that
         two.begin_concurrent()?
         change_counters(mut one, 1)?
         change_counters(mut two, 2)?
-        assert one.append_in_turn()? == 0
+        one.append_in_turn()?
         match move one.next_step() {
             .Sync(sync) => {
                 // This one builds on the pages of the first.
-                assert two.append_in_turn()? == 0
+                two.append_in_turn()?
                 one.end_sync(sync, .Some("the disk is broken"))
             }
             .Wait(flag) => { std.sync.Shared.release(move flag); assert false }
@@ -415,7 +415,7 @@ priv fn two_failures(at: u64, stranger_comes: bool) -> bool needs { std.sim.Disk
     two.begin_concurrent()?
     change_counters(mut one, 1)?
     change_counters(mut two, 2)?
-    assert one.append_in_turn()? == 0
+    one.append_in_turn()?
     let failed = false
     match move one.next_step() {
         .Sync(sync) => {
@@ -437,7 +437,7 @@ priv fn two_failures(at: u64, stranger_comes: bool) -> bool needs { std.sim.Disk
     failed
 }
 
-priv fn why_no_append(mut p: Pager) -> str needs { std.sys.Fs } { try { let _ = p.append_in_turn()?; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" } }
+priv fn why_no_append(mut p: Pager) -> str needs { std.sys.Fs } { try { p.append_in_turn()?; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" } }
 
 test "a write that fails ends all commits that wait, and the sync that still runs for them changes nothing any more" {
     let file = make_counters()
@@ -469,7 +469,7 @@ test "after the last session deleted the log, the next commit locks the new one"
             commit_of(mut one, 1)?
             one.begin_concurrent()?
             change_counters(mut one, 1)?
-            assert one.append_in_turn()? == 0
+            one.append_in_turn()?
             // Before the commit has its answer, no other program may write.
             let stranger = Pager.open(SCHOOL)?
             defer stranger.close()
@@ -502,10 +502,10 @@ test "a commit that cannot read the pages of one before it leaves nothing of the
             two.begin_concurrent()?
             change_counters(mut one, 1)?
             change_counters(mut two, 2)?
-            assert one.append_in_turn()? == 0
+            one.append_in_turn()?
             // The read number `at` fails. Often that is before this commit or after it.
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
-            let appended = try { let _ = two.append_in_turn()?; true } catch { Refused { .. } | std.sys.IoError { .. } => false }
+            let appended = try { two.append_in_turn()?; true } catch { Refused { .. } | std.sys.IoError { .. } => false }
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
             if !appended { failed += 1 }
             match move one.next_step() {

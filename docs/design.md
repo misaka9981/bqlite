@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 12.
+Done: blocks 1 to 12, and 13a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -398,7 +398,7 @@ COMMIT: nobody committed since 7
 
   One sync takes 4.0 ms, so nobody gets more than about 249 syncs per second. While one half of the writers waits for a sync, the other half appends. So a sync saves about half as many commits as there are writers. Eight threads that scan a table make 152 scans per second, and one makes 23.
 - **Checked:** 5,000 random histories with real threads, 500 kills, and a power loss, a failing sync, and a failing write at every call on the simulated disk.
-- **Not covered:** while writers never pause, the log cannot start again, so it grows. A `COMMIT` that meets another program's write is refused at once instead of waiting. The transaction stays open, and `COMMIT` can be tried again. Under heavy load, `tests/compare_shared.py` failed once in 18 runs because too many reads were refused. The cause is not known.
+- **Not covered:** while writers never pause, the log cannot start again, so it grows. Block 13a lets a `COMMIT` wait for another program's write. Under heavy load, `tests/compare_shared.py` failed once in 18 runs because too many reads were refused. The cause is not known.
 
 ## Block 10: statistics and hash joins
 
@@ -595,3 +595,46 @@ Middle times in ms. All programs ran in turn on the same computer.
 | Sum of a million rows | 35 | 145 | 72 |
 | A million rows in 10 groups | 183 | 683 | 88 |
 | ORDER BY of 200,000 rows | 66 | 99 | 67 |
+
+## Block 13: many writers without errors
+
+Question: what should a writer do while somebody else writes?
+
+```text
+before:  session 1   writes ........ commits
+         session 2      refused, although it did nothing wrong
+now:     session 1   writes ........ commits, wakes 2
+         session 2      stands in line ............... writes ........ commits, wakes 3
+```
+
+| Part | What changes |
+|---|---|
+| 13a | A writer waits for its turn |
+| 13b | Single statements of several sessions share a sync, as the commits of `BEGIN CONCURRENT` do |
+| 13c | The log has a limit, also if the writers never pause |
+
+### 13a: waiting
+
+| File | Owns |
+|---|---|
+| `src/txn/turns.blood` | The line of the sessions of one process, and the breaks for other programs. Its first lines say why no two sessions wait for each other forever |
+| `src/storage/lock.blood` | `Patience`: how often and how long to ask for a lock that another program holds |
+| `tests/compare_waiting.py` | Who waits and who is refused at once, with sqlite3 as the judge |
+
+- **`PRAGMA busy_timeout`** says for how many milliseconds a session waits. It is 0 in `shell`, where all sessions share one thread, and 5,000 in `parallel`.
+- **In one process, the sessions stand in line.** The first that asks is the first that writes, and it is woken. Only the first in line asks the system for the lock.
+- **Between programs, nobody can wake the other one.** So bqlite asks again after 1, 2, 5, and up to 100 ms, as sqlite3 does.
+- **Who has read something may not wait.** With a log, the other commit makes its snapshot old. With a journal, the other one waits until this one stops to read, so both would wait forever. It is refused at once, as in sqlite3.
+- **Who waits knows nothing of the file yet.** So after the wait it sees the newest state.
+- **The turn ends after the locks are released,** also if the session fails, gives up, or closes. Otherwise all others of the process would be stuck.
+- **With a journal, readers stand in line too.** Without that, one commit follows the other so fast that a reader seldom gets in: with 6 writers and 200 ms of patience, 9 of 60 reads were refused, and none with the line.
+- **The group of 9b is one member of the line.** New commits join it only while nobody else stands in line. The break of 200 ms after 2 busy seconds now counts for all sessions that wait for each other.
+- **Measured:** four sessions with 400 single UPDATEs each. Before, 1,200 to 1,240 of the 1,600 were refused. Now none is, and all of them take 8 seconds with a log and 31 with a journal. One session alone is as fast as before. How long one INSERT took with 16 sessions and a log, in ms:
+
+| | commits per second | middle | 99th percentile | longest |
+|---|---|---|---|---|
+| bqlite | 199 | 72 | 275 | 276 |
+| sqlite3 | 221 | 4 | 1,847 | 3,179 |
+
+  sqlite3 has no line. Whoever has just written usually gets the lock again, and the others sleep. bqlite is fair, and pays for it with its breaks, which cost about a tenth of the commits.
+- **Not covered:** each wait for a lock may take the whole time, so a statement with a journal can wait twice as long as the pragma says. A session that never waits makes no break for other programs. A TRUNCATE checkpoint of sqlite3 and a waiting concurrent `COMMIT` can stop each other until one of them gives up.

@@ -1,0 +1,192 @@
+namespace bqlite
+
+// Which session of this process may ask for the write lock of the file.
+//
+// Only one can write at a time. If all of them asked the system for the lock again and again, the luckiest one would get it.
+// So they stand in line, and only the first one asks. It is woken when its turn comes.
+//
+//   session 1   writes ........ done, wakes 2
+//   session 2     waits ............. asks for the lock, writes ........ done, wakes 3
+//   session 3        waits ................................................. commits, wakes 4 ... \ one sync
+//   session 4          waits ............................................................ commits / for both
+//
+// The commits of BEGIN CONCURRENT share the turn of their group: see group.blood. The first of them gets the turn like everybody
+// else. When it has the lock, those right behind it come too, and so do new ones, as long as nobody else stands in line.
+//
+// Why no two sessions wait for each other forever:
+//
+//   1. Who stands in line has no lock on the file, because it did not begin yet. There are two exceptions. A checkpoint has the
+//      lock for checkpoints, and nobody in line and nobody who has the turn waits for that one. A COMMIT after BEGIN CONCURRENT
+//      still has its snapshot, like a reader. Only a checkpoint waits for such readers, and it stops when one stands in line.
+//   2. Who has the turn waits for another program, for readers, or for the end of a break. A reader never waits for the turn:
+//      what it wants to write is refused at once. A break is over after 200 ms, and all other waits end with busy_timeout.
+//   3. Nobody sleeps while it holds one of the mutexes in `Common`.
+
+/// What a session wants to do in its turn.
+@derive(Copy, Eq)
+enum Want {
+    /// To begin to read a file with a journal, between two commits.
+    Read,
+    Write,
+    /// To commit together with others.
+    Group,
+}
+
+@derive(Copy, Eq)
+enum Turn { Nobody, One(u64), Group }
+
+struct Turns {
+    now: Turn,
+    line: Vec<InLine>,
+    /// How many commits came into the group, but are not in the log yet. The group may not end before.
+    coming: u64,
+    /// Since when the lock was never free for long, and when the last turn ended.
+    busy_since: u64,
+    free_since: u64,
+}
+
+/// A session that waits, by its number.
+struct InLine { session: u64, want: Want, turn_came: std.sync.Shared<std.sync.WaitFlag> }
+
+fn InLine.release(move waiter: InLine) {
+    let InLine { turn_came, .. } = move waiter
+    std.sync.Shared.release(move turn_came)
+}
+
+fn Turns.new() -> Turns { Turns { now: .Nobody, line: Vec.new_linear<InLine>(), coming: 0, busy_since: 0, free_since: 0 } }
+
+fn Turns.close(move turns: Turns) {
+    let Turns { line, .. } = move turns
+    Vec.drain_with(move line) { move waiter => waiter.release() }
+}
+
+/// Takes the turn if nobody else has it or waits for it. Returns whether the session has it now.
+fn Turns.take_if_free(mut turns: Turns, session: u64, want: Want) -> bool {
+    if turns.now == .One(session) { return true }
+    if !turns.line.is_empty_linear() { return false }
+    turns.let_in_one(session, want)
+}
+
+/// Gives the turn to the session, or a part of the turn of the group. Returns false if somebody else has it.
+fn Turns.let_in_one(mut turns: Turns, session: u64, want: Want) -> bool {
+    if turns.now == .Nobody {
+        turns.now = .One(session)
+        let now = std.perf.now_ns()
+        if now - turns.free_since >= BREAK_NS { turns.busy_since = now }
+        return true
+    }
+    if turns.now != .Group || want != .Group || turns.needs_break() { return false }
+    turns.coming += 1
+    true
+}
+
+/// Goes to the end of the line. The flag is set when the turn comes.
+fn Turns.line_up(mut turns: Turns, session: u64, want: Want) -> std.sync.Shared<std.sync.WaitFlag> {
+    let turn_came = std.sync.Shared.new(std.sync.WaitFlag.new())
+    turns.line.push_linear(InLine { session, want, turn_came: turn_came.share() })
+    turn_came
+}
+
+fn Turns.is_in_line(turns: Turns, session: u64) -> bool { turns.line.view_linear().any { waiter => waiter.session == session } }
+
+/// The session ends its turn, or leaves the line. If somebody else can go on now, this wakes it.
+fn Turns.leave(mut turns: Turns, session: u64) {
+    for i in 0..turns.line.len_linear() {
+        if turns.line[i].session == session {
+            if turns.line.try_remove(i) is .Some(waiter) { waiter.release() }
+            break
+        }
+    }
+    if turns.now == .One(session) { turns.end() } else { turns.let_in() }
+}
+
+fn Turns.end(mut turns: Turns) {
+    turns.now = .Nobody
+    turns.free_since = std.perf.now_ns()
+    turns.let_in()
+}
+
+/// The session that has the turn shares it from now on. It is the first commit in the group.
+fn Turns.open_group(mut turns: Turns) {
+    turns.now = .Group
+    turns.coming = 1
+    turns.let_in()
+}
+
+/// Wakes everybody at the start of the line who can go on now.
+fn Turns.let_in(mut turns: Turns) {
+    while !turns.line.is_empty_linear() {
+        let (session, want) = (turns.line[0].session, turns.line[0].want)
+        if !turns.let_in_one(session, want) { return }
+        if turns.line.try_remove(0) is .Some(waiter) {
+            std.sync.Shared.with(waiter.turn_came) { flag => flag.notify_all() }
+            waiter.release()
+        }
+    }
+}
+
+// --- Breaks for other programs ---
+
+/// With many writers, somebody always waits when a turn ends, so the lock would never be free for long. Other programs can only
+/// ask for it again and again, and a sleeping sqlite3 does so every 100 ms. So after 2 seconds, nobody takes the lock until it
+/// was free for 200 ms. A session that never has to wait for its turn makes no break, unless it uses BEGIN CONCURRENT.
+const BUSY_NS: u64 = 2000000000
+const BREAK_NS: u64 = 200000000
+
+fn Turns.needs_break(turns: Turns) -> bool { std.perf.now_ns() - turns.busy_since >= BUSY_NS }
+
+/// How many nanoseconds the session must sleep before it may use its turn. 0 if there is no break.
+fn Turns.break_left(mut turns: Turns, session: u64) -> u64 {
+    if turns.now != .One(session) || !turns.needs_break() { return 0 }
+    let now = std.perf.now_ns()
+    if now - turns.free_since < BREAK_NS { return BREAK_NS - (now - turns.free_since) }
+    turns.busy_since = now
+    0
+}
+
+// --- The side of a session ---
+
+fn Pager.patience(p: Pager) -> Patience { Patience.new(p.busy_timeout) }
+
+/// Waits for the turn of this session. Returns false if the time is over. Then the session is not in line any more.
+/// A break is no lock that somebody holds, so a session whose turn came does not give up because of it.
+fn Pager.wait_for_turn(p: Pager, want: Want, patience: Patience) -> bool {
+    let session = p.session
+    let came: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex(p.common.turns) { mut turns =>
+        if turns.take_if_free(session, want) { Option.None } else { Option.Some(turns.line_up(session, want)) }
+    }
+    let waited = came.is_some()
+    if move came is .Some(flag) {
+        let in_time = std.sync.Shared.with(flag) { flag => flag.wait_timeout(patience.left()) }
+        std.sync.Shared.release(move flag)
+        // The turn can also come right after the time is over. Then the session is not in line any more, and has it.
+        if !in_time {
+            let too_late = std.sync.Shared.with_mutex(p.common.turns) { mut turns =>
+                let waits = turns.is_in_line(session)
+                if waits { turns.leave(session) }
+                waits
+            }
+            if too_late { return false }
+        }
+    }
+    if want == .Group || want == .Write && waited {
+        loop {
+            let left = std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.break_left(session) }
+            if left == 0 { break }
+            sleep(left)
+        }
+    }
+    true
+}
+
+/// For a session that may not wait.
+fn Pager.take_turn_if_free(p: Pager) -> bool {
+    let session = p.session
+    std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.take_if_free(session, .Write) }
+}
+
+/// This session does not write any more. It must release its locks before this.
+fn Pager.leave_turn(p: Pager) {
+    let session = p.session
+    std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.leave(session) }
+}

@@ -1,0 +1,422 @@
+namespace bqlite
+
+// The sessions of these tests have real threads. A thread that must be in line before the next step says so by being there:
+// `wait_for_line` looks for it. So no test depends on how fast the computer is.
+
+/// Far more than any test needs, so that only a session that nobody wakes reaches it.
+const LONG_TIMEOUT: u64 = 60000
+
+const SECOND: u64 = 1000000000
+
+/// A table for the numbers of the sessions, in the order in which they wrote.
+priv fn make_visits(has_log: bool) -> Database needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all("/data")?
+    create("/data", "school.db")?
+    let database = Database.new(SCHOOL)
+    errdefer database.close()
+    database.busy_timeout = LONG_TIMEOUT
+    let p = database.open_session(99)?
+    defer p.close()
+    if has_log { p.use_log(true)? }
+    p.begin_to_write()?
+    let _ = run(mut p, "CREATE TABLE visits(id INTEGER PRIMARY KEY, session)")?
+    p.commit()?
+    database
+}
+
+priv fn visits(database: Database) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let p = database.open_session(98)?
+    defer p.close()
+    rows_now(mut p, "SELECT session FROM visits ORDER BY id")?
+}
+
+/// A concurrent transaction chooses its rowid long before its commit, and then another one could have the same. So it gets a free one.
+priv fn visit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } { let _ = run(mut p, "INSERT INTO visits VALUES (${if p.concurrent { "-${p.session}" } else { "NULL" }}, ${p.session})")? }
+
+/// Why a visit failed, or an empty text. With a log, also the number of its commit.
+@derive(Eq, Show)
+priv struct VisitAnswer { error: str, made: Option<u32> }
+
+/// A thread with its own session. It writes its number once.
+priv fn visit_in_thread(move database: Database, session: u64, concurrent: bool, busy_timeout: u64) -> VisitAnswer needs { std.sys.Fs } {
+    defer database.close()
+    let made: Option<u32> = .None
+    let error = try {
+        let p = database.open_session(session)?
+        defer p.close()
+        p.busy_timeout = busy_timeout
+        if concurrent { p.begin_concurrent()? } else { p.begin_to_write()? }
+        visit(mut p)?
+        p.commit()?
+        made = p.made
+        ""
+    } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+    VisitAnswer { error, made }
+}
+
+/// Why a commit fails, or an empty text. Inside `scope`, a test must not end before it joined its threads.
+priv fn commit_error(mut p: Pager) -> str needs { std.sys.Fs } { try { p.commit()?; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" } }
+
+/// Waits until so many sessions stand in line.
+priv fn wait_for_line(database: Database, length: u64) {
+    let since = std.perf.now_ns()
+    loop {
+        let waiting = std.sync.Shared.with_mutex(database.common.turns) { mut turns => turns.line.len_linear() }
+        if waiting == length { return }
+        assert std.perf.now_ns() - since < 20 * SECOND
+        sleep(1000000)
+    }
+}
+
+test "who asks first writes first, also between commits that share a sync" {
+    for has_log in [true, false] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let database = make_visits(has_log)?
+            defer database.close()
+            // A transaction keeps a list of its changes only if there is another session when it begins. Without it, others must try again.
+            let idle = database.open_session(97)?
+            defer idle.close()
+            let first = database.open_session(1)?
+            defer first.close()
+            first.begin_to_write()?
+            visit(mut first)?
+            let others: Vec<VisitAnswer> = []
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<VisitAnswer, std.tasks.NoError>>()
+                for session in 2..10u64 {
+                    // 4, 5, and 8 share the turn of a group, if there is a log.
+                    tasks.push_linear(fork { visit_in_thread(database.share(), session, has_log && (session == 4 || session == 5 || session == 8), LONG_TIMEOUT) })
+                    wait_for_line(database, session - 1)
+                }
+                assert commit_error(mut first) == ""
+                Vec.drain_with(move tasks) { move task => others.push(task.join_ok()) }
+            }
+            if has_log {
+                let made = first.made ?? 0
+                for visit in others { made += 1; assert visit == VisitAnswer { error: "", made: .Some(made) } }
+            } else { assert visits(database)? == ["$n" for n in 1..10u64] }
+        }
+    }
+}
+
+test "a session that gives up leaves the line, and the next one does not wait for it" {
+    for has_log in [true, false] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let database = make_visits(has_log)?
+            defer database.close()
+            let first = database.open_session(1)?
+            defer first.close()
+            first.begin_to_write()?
+            visit(mut first)?
+            // This session has used the file before, and stays open after it gave up. If it still stood in line, it would get a turn
+            // that it never ends.
+            let idle = database.open_session(5)?
+            defer idle.close()
+            idle.begin()?
+            idle.rollback()
+            idle.busy_timeout = 20
+            assert try { idle.begin_to_write()?; false } catch { Refused { .. } => true, _ => ? }
+            wait_for_line(database, 0)
+            scope {
+                let second = fork { visit_in_thread(database.share(), 2, false, 300) }
+                wait_for_line(database, 1)
+                let third = fork { visit_in_thread(database.share(), 3, false, LONG_TIMEOUT) }
+                wait_for_line(database, 2)
+                // The error is the same as without waiting.
+                assert std.tasks.Task.join_ok(move second).error.contains(if has_log { "somebody else is changing the file" } else { "another program is using the file" })
+                wait_for_line(database, 1)
+                assert commit_error(mut first) == ""
+                assert std.tasks.Task.join_ok(move third).error == ""
+            }
+            assert visits(database)? == ["1", "3"]
+            // Nobody has the turn any more.
+            assert visit_in_thread(database.share(), 4, false, 0).error == ""
+        }
+    }
+}
+
+test "a session that gives up because of another program does not keep the turn" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let database = make_visits(true)?
+        defer database.close()
+        let stranger = Pager.open(SCHOOL)?
+        defer stranger.close()
+        for concurrent in [false, true] {
+            let p = database.open_session(1)?
+            defer p.close()
+            p.busy_timeout = 20
+            if concurrent {
+                p.begin_concurrent()?
+                visit(mut p)?
+            }
+            stranger.begin_to_write()?
+            if concurrent {
+                assert commit_error(mut p).contains("somebody else is changing the file")
+            } else {
+                assert try { p.begin_to_write()?; false } catch { Refused { .. } => true, _ => ? }
+            }
+            stranger.rollback()
+            // The session is still open, and the concurrent transaction too.
+            assert p.in_transaction() == concurrent
+            assert visit_in_thread(database.share(), 2, false, 0).error == ""
+        }
+        assert visits(database)? == ["2", "2"]
+    }
+}
+
+priv fn visits_in_thread(move database: Database) -> Vec<str> needs { std.sys.Fs } {
+    defer database.close()
+    try { visits(database)? } catch { Refused { reason } => [reason], std.sys.IoError { kind, .. } => ["$kind"] }
+}
+
+test "with a journal, a reader gets in between two commits" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let database = make_visits(false)?
+        defer database.close()
+        let old_reader = database.open_session(4)?
+        defer old_reader.close()
+        old_reader.begin()?
+        let first = database.open_session(1)?
+        defer first.close()
+        first.begin_to_write()?
+        visit(mut first)?
+        // From now on, it keeps new readers out.
+        first.busy_timeout = 0
+        assert commit_error(mut first) != ""
+        scope {
+            let reader = fork { visits_in_thread(database.share()) }
+            wait_for_line(database, 1)
+            let next = fork { visit_in_thread(database.share(), 2, false, LONG_TIMEOUT) }
+            wait_for_line(database, 2)
+            old_reader.rollback()
+            assert commit_error(mut first) == ""
+            assert std.tasks.Task.join_ok(move reader) == ["1"]
+            assert std.tasks.Task.join_ok(move next).error == ""
+        }
+        assert visits(database)? == ["1", "2"]
+    }
+}
+
+/// The disk is broken.
+priv layer NoWrites: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Denied, "") }
+    ..
+}
+
+test "whatever ends the transaction that writes, the next session goes on" {
+    for has_log in [true, false] {
+        for how in ["ROLLBACK", "a commit that fails", "close", "a commit without changes"] {
+            provide { std.sys.MemFs, std.tasks.PoolTasks } {
+                let database = make_visits(has_log)?
+                defer database.close()
+                let first = database.open_session(1)?
+                defer first.close()
+                first.begin_to_write()?
+                if how != "a commit without changes" { visit(mut first)? }
+                scope {
+                    let second = fork { visit_in_thread(database.share(), 2, false, LONG_TIMEOUT) }
+                    wait_for_line(database, 1)
+                    if how == "close" { assert try { reopen(mut first, database, 3)?; true } catch { std.sys.IoError { .. } => false } }
+                    if how == "ROLLBACK" { first.rollback() }
+                    if how == "a commit without changes" { assert commit_error(mut first) == "" }
+                    if how == "a commit that fails" { provide { NoWrites } { assert commit_error(mut first) != "" } }
+                    assert std.tasks.Task.join_ok(move second).error == ""
+                }
+                assert visits(database)? == ["2"]
+            }
+        }
+    }
+}
+
+/// Counts the calls for locks of one thread.
+priv layer CountLocks(count: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with(count) { count => count.fetch_add(1, .SeqCst) }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+/// The same as `visit_in_thread` without a time limit, and it counts the calls for locks.
+priv fn counted_visit(move database: Database, session: u64, move count: std.sync.Shared<std.sync.Atomic<u64>>) -> VisitAnswer needs { std.sys.Fs } {
+    defer std.sync.Shared.release(move count)
+    provide { CountLocks(count) } { visit_in_thread(move database, session, false, LONG_TIMEOUT) }
+}
+
+priv fn locks_of(count: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { std.sync.Shared.with(count) { count => count.load(.SeqCst) } }
+
+test "only the first in line asks for the lock of another program" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let database = make_visits(true)?
+        defer database.close()
+        let stranger = Pager.open(SCHOOL)?
+        defer stranger.close()
+        stranger.begin_to_write()?
+        let second = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release(move second)
+        let third = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release(move third)
+        scope {
+            // It has the turn, but not the lock.
+            let one = fork { counted_visit(database.share(), 2, second.share()) }
+            while locks_of(second) < 20 { sleep(1000000) }
+            let two = fork { counted_visit(database.share(), 3, third.share()) }
+            wait_for_line(database, 1)
+            let (before, quiet) = (locks_of(second), locks_of(third))
+            while locks_of(second) < before + 20 { sleep(1000000) }
+            assert locks_of(third) == quiet
+            assert commit_error(mut stranger) == ""
+            assert std.tasks.Task.join_ok(move one).error == ""
+            assert std.tasks.Task.join_ok(move two).error == ""
+        }
+        assert visits(database)? == ["2", "3"]
+    }
+}
+
+/// Many transactions that all add 1 to one row. An addition on an old state would lose another one.
+priv fn add_often(move database: Database, session: u64, times: u64) -> str needs { std.sys.Fs } {
+    defer database.close()
+    try {
+        let p = database.open_session(session)?
+        defer p.close()
+        for _ in 0..times {
+            p.begin_to_write()?
+            let _ = run(mut p, "UPDATE visits SET session = session + 1")?
+            p.commit()?
+        }
+        ""
+    } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+}
+
+test "a session that waited sees the newest state" {
+    for has_log in [true, false] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            let database = make_visits(has_log)?
+            defer database.close()
+            assert visit_in_thread(database.share(), 0, false, 0).error == ""
+            let errors: Vec<str> = []
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                for session in 1..7u64 { tasks.push_linear(fork { add_often(database.share(), session, 40) }) }
+                Vec.drain_with(move tasks) { move task => errors.push(task.join_ok()) }
+            }
+            assert errors.all { error => error == "" }
+            assert visits(database)? == ["240"]
+        }
+    }
+}
+
+test "a transaction that read something is refused at once" {
+    for has_log in [true, false] {
+        provide { std.sys.MemFs } {
+            let database = make_visits(has_log)?
+            defer database.close()
+            let one = database.open_session(1)?
+            defer one.close()
+            let two = database.open_session(2)?
+            defer two.close()
+            one.begin_to_write()?
+            two.begin()?
+            assert run(mut two, "SELECT count(*) FROM visits")? == ["0"]
+            let since = std.perf.now_ns()
+            assert try { visit(mut two)?; false } catch { Refused { .. } => true, _ => ? }
+            assert std.perf.now_ns() - since < LONG_TIMEOUT * 1000000 / 2
+            // It did not take the turn, and it can still read.
+            assert run(mut two, "SELECT count(*) FROM visits")? == ["0"]
+            two.rollback()
+            visit(mut one)?
+            one.commit()?
+            two.begin_to_write()?
+        }
+    }
+}
+
+priv fn truncate_log(move database: Database, session: u64) -> bool needs { std.sys.Fs } {
+    defer database.close()
+    try {
+        let p = database.open_session(session)?
+        defer p.close()
+        p.checkpoint(.Truncate)?.busy
+    } catch { Refused { .. } | std.sys.IoError { .. } => false }
+}
+
+test "a checkpoint that waits for readers does not stop the commit of such a reader" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let database = make_visits(true)?
+        defer database.close()
+        let reader = database.open_session(1)?
+        defer reader.close()
+        reader.begin_concurrent()?
+        visit(mut reader)?
+        // Now the snapshot of the reader is old.
+        assert visit_in_thread(database.share(), 2, true, 0).error == ""
+        scope {
+            let checkpoint = fork { truncate_log(database.share(), 3) }
+            // It has the turn, and waits for the reader.
+            while !(std.sync.Shared.with_mutex(database.common.turns) { mut turns => turns.now == .One(3) }) { sleep(1000000) }
+            let since = std.perf.now_ns()
+            assert commit_error(mut reader) == ""
+            assert std.perf.now_ns() - since < LONG_TIMEOUT * 1000000 / 2
+            assert std.tasks.Task.join_ok(move checkpoint)
+        }
+        assert visits(database)? == ["2", "1"]
+    }
+}
+
+// --- The line alone, without threads ---
+
+/// Who has the turn, and who waits, as in "group+2: 3 4".
+priv fn Turns.shown(turns: Turns) -> str {
+    let now = match turns.now { .Nobody => "nobody", .One(session) => "$session", .Group => "group+${turns.coming}" }
+    "$now:${std.text.join([" ${waiter.session}" for waiter in turns.line.view_linear()], "")}"
+}
+
+priv fn Turns.ask(mut turns: Turns, session: u64, want: Want) { if !turns.take_if_free(session, want) { std.sync.Shared.release(turns.line_up(session, want)) } }
+
+test "commits share a turn only if nobody else stands in line before them" {
+    let turns = Turns.new()
+    defer turns.close()
+    turns.ask(1, .Write)
+    for (session, want) in [(2u64, Want.Group), (3, .Group), (4, .Write), (5, .Group), (6, .Group)] { turns.ask(session, want) }
+    assert turns.shown() == "1: 2 3 4 5 6"
+    turns.leave(1)
+    // Until 2 has the lock, nobody else asks for it.
+    assert turns.shown() == "2: 3 4 5 6"
+    turns.open_group()
+    assert turns.shown() == "group+2: 4 5 6"
+    // 4 gives up, and 5 and 6 can go on at once.
+    turns.leave(4)
+    assert turns.shown() == "group+4:"
+    turns.ask(7, .Group)
+    turns.ask(8, .Write)
+    turns.ask(9, .Group)
+    assert turns.shown() == "group+5: 8 9"
+    // Who leaves twice, or never stood in line, changes nothing.
+    turns.leave(4)
+    turns.leave(10)
+    assert turns.shown() == "group+5: 8 9"
+    turns.end()
+    turns.leave(8)
+    assert turns.shown() == "9:"
+    turns.leave(9)
+    assert turns.shown() == "nobody:"
+}
+
+test "after two busy seconds, the lock stays free for a moment" {
+    let turns = Turns.new()
+    defer turns.close()
+    turns.ask(1, .Group)
+    turns.open_group()
+    turns.busy_since = std.perf.now_ns() - BUSY_NS
+    // No new commit comes into the group, although nobody stands in line.
+    turns.ask(2, .Group)
+    turns.ask(3, .Write)
+    assert turns.shown() == "group+1: 2 3"
+    turns.end()
+    assert turns.break_left(2) > 0
+    turns.free_since -= BREAK_NS
+    assert turns.break_left(2) == 0
+    turns.leave(2)
+    // The next break comes after two more seconds.
+    assert turns.break_left(3) == 0
+}

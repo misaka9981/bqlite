@@ -22,6 +22,8 @@ namespace bqlite
 //   3. Before that sync, the index does not have the commit. So no reader, no other program, and no checkpoint uses it. Only
 //      later commits build on it. They are behind it in the log, so they never survive without it.
 //   4. The group holds the write lock from its first append until all of it is published. So nobody writes over these frames.
+//
+// The group stands in line with the other writers: see turns.blood.
 
 /// The commits of this process that are in the log, but not published yet. Only the session whose turn it is uses this.
 struct Group {
@@ -41,10 +43,6 @@ struct Group {
     synced: std.sync.Shared<std.sync.WaitFlag>,
     /// The answers that the sessions did not take yet.
     answers: Map<u64, CommitAnswer>,
-    /// Since when the group takes the lock again and again, when it released it for the last time, and whether it takes a break.
-    busy_since: u64,
-    free_since: u64,
-    on_break: bool,
 }
 
 enum CommitAnswer {
@@ -54,7 +52,7 @@ enum CommitAnswer {
     Failed { reason: str, gone: bool },
 }
 
-fn Group.new() -> Group { Group { index: .None, locked: false, published: NO_FRAMES, newest: NO_FRAMES, waiting: [], syncing: false, synced: std.sync.Shared.new(std.sync.WaitFlag.new()), answers: Map.new(), busy_since: 0, free_since: 0, on_break: false } }
+fn Group.new() -> Group { Group { index: .None, locked: false, published: NO_FRAMES, newest: NO_FRAMES, waiting: [], syncing: false, synced: std.sync.Shared.new(std.sync.WaitFlag.new()), answers: Map.new() } }
 
 fn Group.close(move group: Group) needs { std.sys.Fs } {
     let Group { index, synced, .. } = move group
@@ -67,87 +65,75 @@ fn Group.close_index(mut group: Group) needs { std.sys.Fs } {
     if !group.locked { close_files(.None, std.mem.replace(mut group.index, .None)) }
 }
 
-/// The commit of a concurrent transaction. If somebody else writes now, it is refused, and the transaction stays open.
+/// The commit of a concurrent transaction. If somebody else writes for too long, it is refused, and the transaction stays open.
 fn Pager.commit_in_group(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
-    loop {
-        let wait = p.append_in_turn()?
-        if wait == 0 { break }
-        // Sleeping with the clock service would mean that every caller of `commit` needs a clock.
-        let _ = std.sync.WaitFlag.new().wait_timeout(wait)
-    }
+    p.append_in_turn()?
     p.wait_for_answer()?
 }
 
 // --- Append ---
 
-/// Checks this transaction and appends it. Returns 0 then. Otherwise it is time for a break, and this returns after how many
-/// nanoseconds to try again.
-fn Pager.append_in_turn(mut p: Pager) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
+/// Waits for its turn, checks this transaction, and appends it.
+fn Pager.append_in_turn(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
+    let patience = p.patience()
+    if !p.wait_for_turn(.Group, patience) { fail Refused { reason: SOMEBODY_WRITES } }
+    errdefer p.leave_turn()
+    while !p.append_if_free()? { if !patience.pause() { fail Refused { reason: SOMEBODY_WRITES } } }
+}
+
+/// Returns false if another program writes now.
+fn Pager.append_if_free(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
     let common = p.common.share()
     defer common.release()
     std.sync.Shared.with_mutex(common.group) { mut group =>
-        let wait = group.break_left()
-        if wait == 0 {
-            if !group.take_lock(p.wal.index_path)? { fail Refused { reason: SOMEBODY_WRITES } }
-            defer group.release_lock()
-            p.wal.writes = true
-            // An error here is only about this transaction, because nothing of it is in the log.
-            p.catch_up(if group.waiting.is_empty() { .None } else { .Some(group.newest) })?
-            if group.waiting.is_empty() { group.published = p.wal.now }
-            try {
-                p.make_room()?
-                let before = p.wal.now
-                // The log can have started again.
-                if group.waiting.is_empty() { group.published = before }
-                p.wal.grow(p.changed.len())?
-                p.wal.append(p.changed, p.header.page_count)?
-                p.remember_commit(before)
-                group.newest = p.wal.now
-                group.waiting.push(p.session)
-            } catch {
-                std.sys.IoError { kind, .. } => { let gone = p.fail_group(mut group, "$kind"); fail p.not_saved("$kind", gone) }
-                Refused { reason } => { let gone = p.fail_group(mut group, reason); fail p.not_saved(reason, gone) }
-            }
-            p.wal.writes = false
+        // Without the lock, there is no group yet, and this session has the turn alone.
+        if !group.locked {
+            if !group.take_lock(p.wal.index_path)? { return false }
+            std.sync.Shared.with_mutex(common.turns) { mut turns => turns.open_group() }
         }
-        wait
+        defer {
+            std.sync.Shared.with_mutex(common.turns) { mut turns => turns.coming -= 1 }
+            group.end_if_empty(common)
+        }
+        p.wal.writes = true
+        // An error here is only about this transaction, because nothing of it is in the log.
+        p.catch_up(if group.waiting.is_empty() { .None } else { .Some(group.newest) })?
+        if group.waiting.is_empty() { group.published = p.wal.now }
+        try {
+            p.make_room()?
+            let before = p.wal.now
+            // The log can have started again.
+            if group.waiting.is_empty() { group.published = before }
+            p.wal.grow(p.changed.len())?
+            p.wal.append(p.changed, p.header.page_count)?
+            p.remember_commit(before)
+            group.newest = p.wal.now
+            group.waiting.push(p.session)
+        } catch {
+            std.sys.IoError { kind, .. } => { let gone = p.fail_group(mut group, "$kind"); fail p.not_saved("$kind", gone) }
+            Refused { reason } => { let gone = p.fail_group(mut group, reason); fail p.not_saved(reason, gone) }
+        }
+        p.wal.writes = false
+        true
     }
 }
 
-/// Returns false if another program or a transaction without CONCURRENT writes now.
+/// Returns false if another program writes now.
 fn Group.take_lock(mut group: Group, index_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     if group.index is .None { close_files(.None, std.mem.replace(mut group.index, .Some(WalIndex.open(index_path)?))) }
-    if group.index is .Some(index) {
-        // A session that begins to read can hold this lock for a moment too: see `Wal.newest_snapshot`.
-        for _ in 0..TRIES { if !group.locked { group.locked = index.lock(WRITE_LOCK, 1)? } }
-    }
+    if group.index is .Some(index) { group.locked = index.lock(WRITE_LOCK, 1)? }
     group.locked
 }
 
-/// Only if nothing waits: another program may write only behind frames that are published.
-fn Group.release_lock(mut group: Group) needs { std.sys.Fs } {
+/// Releases the lock and ends the turn, but only if no commit is on its way: others may write only behind frames that are published.
+fn Group.end_if_empty(mut group: Group, common: Common) needs { std.sys.Fs } {
     if !group.waiting.is_empty() || !group.locked { return }
-    if group.index is .Some(index) { index.unlock(WRITE_LOCK, 1) }
-    group.locked = false
-    group.free_since = std.perf.now_ns()
-}
-
-/// With many writers, a new commit is always there before the last one is published, so the group would never release the lock.
-/// Other programs can only ask for it again and again, and a sleeping sqlite3 does so every 100 ms. So after 2 seconds, nothing
-/// is appended until the lock was free for 200 ms.
-const BUSY_NS: u64 = 2000000000
-const BREAK_NS: u64 = 200000000
-
-/// How long to wait before the next look at the break. 0 if there is none.
-fn Group.break_left(mut group: Group) -> u64 {
-    let now = std.perf.now_ns()
-    let free = if group.locked { 0 } else { now - group.free_since }
-    if free >= BREAK_NS {
-        group.on_break = false
-        group.busy_since = now
+    std.sync.Shared.with_mutex(common.turns) { mut turns =>
+        if turns.coming > 0 { return }
+        if group.index is .Some(index) { index.unlock(WRITE_LOCK, 1) }
+        group.locked = false
+        turns.end()
     }
-    if now - group.busy_since >= BUSY_NS { group.on_break = true }
-    if group.on_break { BREAK_NS - free } else { 0 }
 }
 
 // --- Sync and publish ---
@@ -203,7 +189,7 @@ fn Pager.end_sync(mut p: Pager, sync: GroupSync, error: Option<str>) needs { std
         }
         // If nothing waits any more, the group does not have the write lock, and somebody else can have written to the log since.
         if failure is .Some(reason) && !group.waiting.is_empty() { let _ = p.fail_group(mut group, reason) }
-        group.release_lock()
+        group.end_if_empty(common)
         group.syncing = false
         std.sync.Shared.with(group.synced) { flag => flag.notify_all() }
         std.sync.Shared.release(std.mem.replace(mut group.synced, std.sync.Shared.new(std.sync.WaitFlag.new())))

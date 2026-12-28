@@ -19,6 +19,9 @@ from programs import check, run_together
 
 KILLS = 40
 KILLS_OF_ONE_FILE = 10
+WRITERS = 8
+# One transaction of each kind of writer.
+KINDS = {"concurrent": "BEGIN CONCURRENT;\n{};\nCOMMIT;", "immediate": "BEGIN IMMEDIATE;\n{};\nCOMMIT;", "alone": "{};"}
 MADE = re.compile(r"\* \d+: no transaction\. The last one saw commit \d+ and made commit (\d+)\. Its sync saved \d+\n")
 
 
@@ -151,11 +154,13 @@ def check_kills(folder, number, kills):
 # --- Another program ---
 
 
-def check_other_program(folder):
-    """sqlite3 waits at most 5 seconds for the lock while 8 sessions make commits all the time. Returns its longest wait."""
-    writers, commits = 8, 350
-    db = new_file(folder, "other.db", *(f"CREATE TABLE t{number}(x)" for number in range(writers + 1)))
-    texts = ["".join(f"BEGIN CONCURRENT;\nINSERT INTO t{number} VALUES ({i});\nCOMMIT;\n" for i in range(commits)) for number in range(1, writers + 1)]
+def check_other_program(folder, name, has_log, kinds, transactions):
+    """sqlite3 waits at most 5 seconds for the lock while the sessions write all the time, and everybody waits for everybody. The
+    sessions of bqlite have the kinds in turn. Returns what happened."""
+    db = new_file(folder, f"other-{name}.db", *(f"CREATE TABLE t{number}(x)" for number in range(WRITERS + 1)))
+    if not has_log:
+        programs.run_bqlite(db, "PRAGMA journal_mode = DELETE;")
+    texts = ["".join(KINDS[kinds[number % len(kinds)]].format(f"INSERT INTO t{number} VALUES ({i})") + "\n" for i in range(transactions)) for number in range(1, WRITERS + 1)]
     process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, write_files(db, texts))], stdout=subprocess.PIPE, text=True)
     time.sleep(0.2)
     other = sqlite3.connect(db, isolation_level=None, timeout=5)
@@ -166,18 +171,21 @@ def check_other_program(folder):
             other.execute("INSERT INTO t0 VALUES (1)")
         except sqlite3.OperationalError as e:
             process.kill()
-            check(False, f"sqlite3 did not get the lock in {time.monotonic() - started:.1f} seconds", e)
+            check(False, f"sqlite3 did not get the lock in {time.monotonic() - started:.1f} seconds next to {name}", e)
         longest, turns = max(longest, time.monotonic() - started), turns + 1
         time.sleep(0.3)
     answers = process.communicate()[0]
-    # A commit while sqlite3 has the lock is refused, and then the next BEGIN finds an open transaction.
-    known = ("somebody else changed the file after", "somebody else is changing the file", "a transaction is open already")
-    wrong = [line for line in answers.splitlines() if "error" in line and not any(reason in line for reason in known)]
-    check(not wrong and answers.count(known[0]) <= turns * writers, f"commits failed, but not because of the {turns} commits of sqlite3", *wrong[:3])
+    # Only a transaction that began before a commit of sqlite3 can fail.
+    known = "somebody else changed the file after"
+    wrong = [line for line in answers.splitlines() if "error" in line and known not in line]
+    failed = answers.count(known)
+    check(not wrong and failed <= turns * WRITERS * ("concurrent" in kinds), f"commits failed next to {name}, but not because of the {turns} commits of sqlite3", *wrong[:3])
+    rows = other.execute("SELECT " + " + ".join(f"(SELECT count(*) FROM t{number})" for number in range(1, WRITERS + 1))).fetchone()[0]
+    check(rows == WRITERS * transactions - failed, "commits of bqlite are missing", rows, failed)
     check(other.execute("SELECT count(*) FROM t0").fetchone() == (turns,) and other.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "the commits of sqlite3 are not there")
     other.close()
     check(turns > 1, "sqlite3 tried only once")
-    return f"sqlite3 made {turns} commits next to {writers} busy sessions and waited at most {longest:.1f} seconds"
+    return f"next to {WRITERS} busy sessions with {name}, sqlite3 made {turns} commits and waited at most {longest:.1f} seconds"
 
 
 def main():
@@ -186,13 +194,19 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bqlite-parallel-") as name:
         folder = pathlib.Path(name)
         programs.build(folder)
-        jobs = [(check_other_program, folder), (check_output, folder), *((check_closing, folder, number) for number in range(2))]
-        waits, *rest = run_together([*jobs, *((check_kills, folder, number, KILLS_OF_ONE_FILE) for number in range(kills // KILLS_OF_ONE_FILE))])
-    unanswered = sum(rest[len(jobs) - 1 :])
+        others = [
+            (check_other_program, folder, "BEGIN CONCURRENT", True, ["concurrent"], 350),
+            (check_other_program, folder, "all kinds of transactions", True, ["concurrent", "alone", "immediate"], 120),
+            (check_other_program, folder, "a journal", False, ["alone", "immediate"], 25),
+        ]
+        jobs = [*others, (check_output, folder), *((check_closing, folder, number) for number in range(2))]
+        done = run_together([*jobs, *((check_kills, folder, number, KILLS_OF_ONE_FILE) for number in range(kills // KILLS_OF_ONE_FILE))])
+    unanswered = sum(done[len(jobs) :])
     check(unanswered, "no kill came between a commit and its answer")
     print(f"compare_parallel: {programs.checks} checks, {time.monotonic() - started:.0f} seconds")
     print(f"  {kills} times killed: all answered commits are left, and {unanswered} that had no answer yet")
-    print(f"  {waits}")
+    for line in done[: len(others)]:
+        print(f"  {line}")
 
 
 if __name__ == "__main__":

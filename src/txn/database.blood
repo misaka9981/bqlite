@@ -17,29 +17,35 @@ pub struct Database {
     common: Common,
     /// How many entries of indexes may wait in a session. Only tests change this: see `Waiting`.
     most_waiting: u64,
+    /// How long each new session waits for the locks of others: see `Pager.busy_timeout`.
+    pub busy_timeout: u64,
 }
 
-/// What the sessions of a file share. Only this process knows it, and all threads use it. Who needs both takes `group` first. So no
-/// two threads wait for each other.
+/// What the sessions of a file share. Only this process knows it, and all threads use it. Who needs more than one takes `group`
+/// first, and never holds `recent` and `turns` together. So no two threads wait for each other. Nobody sleeps while holding one.
 struct Common {
     recent: std.sync.Shared<Mutex<Recent>>,
     /// The commits that are on their way. A commit has its turn while it holds this.
     group: std.sync.Shared<Mutex<Group>>,
+    /// Which session may ask for the write lock.
+    turns: std.sync.Shared<Mutex<Turns>>,
 }
 
 fn Common.new() -> Common {
     Common {
         recent: std.sync.Shared.new_mutex(Recent { sessions: 0, commits: [], snapshots: Map.new(), rowids: Map.new() }),
         group: std.sync.Shared.new_mutex(Group.new()),
+        turns: std.sync.Shared.new_mutex(Turns.new()),
     }
 }
 
-fn Common.share(common: Common) -> Common { Common { recent: common.recent.share(), group: common.group.share() } }
+fn Common.share(common: Common) -> Common { Common { recent: common.recent.share(), group: common.group.share(), turns: common.turns.share() } }
 
 fn Common.release(move common: Common) needs { std.sys.Fs } {
-    let Common { recent, group } = move common
+    let Common { recent, group, turns } = move common
     std.sync.Shared.release_mutex(move recent)
     std.sync.Shared.release_mutex_with(move group) { move group => group.close() }
+    std.sync.Shared.release_mutex_with(move turns) { move turns => turns.close() }
 }
 
 /// What sessions tell each other about their transactions.
@@ -58,15 +64,16 @@ struct Recent {
 struct Commit { session: u64, before: Snapshot, after: Snapshot, rows: Vec<RowChange> }
 
 /// The file at this path, without a session.
-pub fn Database.new(path: str) -> Database { Database { path: path.clone(), common: Common.new(), most_waiting: std.u64.MAX } }
+pub fn Database.new(path: str) -> Database { Database { path: path.clone(), common: Common.new(), most_waiting: std.u64.MAX, busy_timeout: 0 } }
 
 /// The same file with the same sessions, for another thread.
-pub fn Database.share(d: Database) -> Database { Database { path: d.path.clone(), common: d.common.share(), most_waiting: d.most_waiting } }
+pub fn Database.share(d: Database) -> Database { Database { path: d.path.clone(), common: d.common.share(), most_waiting: d.most_waiting, busy_timeout: d.busy_timeout } }
 
 /// Opens the file once more. Each session needs its own number.
 pub fn Database.open_session(d: Database, number: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
     let pager = open_for_session(d.path, number, d.common)?
     pager.waiting.most_entries = d.most_waiting
+    pager.busy_timeout = d.busy_timeout
     pager
 }
 

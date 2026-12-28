@@ -35,9 +35,10 @@ fn run_create(dir: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 }
 
 /// Waits for a program that only opens, closes, or repairs the log of the file, which takes a moment. After about 100 ms
-/// it gives up. A program that really reads or writes the file is not waited for: that is refused at once.
-fn wait_a_moment(mut waits: u64) needs { std.sys.Clock } fails { Refused } {
-    if waits == 100 { fail Refused { reason: FILE_IN_USE } }
+/// it gives up, or after the time of `PRAGMA busy_timeout` if that is longer. The pager itself waits for programs that really
+/// read or write the file.
+fn wait_a_moment(mut waits: u64, busy_timeout: u64) needs { std.sys.Clock } fails { Refused } {
+    if waits >= std.num.max(100, busy_timeout) { fail Refused { reason: FILE_IN_USE } }
     waits += 1
     std.sys.Clock.sleep(std.time.millis(1))
 }
@@ -46,7 +47,7 @@ fn read_header_when_free(path: str) -> Header needs { std.sys.Clock, std.sys.Fs 
     let waits: u64 = 0
     loop {
         try { return read_header(path)? } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
+            std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits, 0)?,
             _ => ?
         }
     }
@@ -187,11 +188,16 @@ fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
 /// What one of the files of `parallel` printed, and whether something in it failed.
 struct FileAnswer { text: std.bytes.Bytes, failed: bool }
 
+/// Each session of `parallel` has a thread, so it can wait for the others. In `shell`, all sessions share one thread. There, nobody
+/// could end the transaction that a session waits for, so the time is 0 as in sqlite3.
+const PARALLEL_BUSY_TIMEOUT: u64 = 5000
+
 /// Runs each file with SQL at the same time, in a session and a thread of its own. Then it prints what each one answered, in
 /// the order of the files, with the errors where they came. Returns the exit status: 1 if something failed.
 fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let database = open_database(path)
     defer database.close()
+    database.busy_timeout = PARALLEL_BUSY_TIMEOUT
     let answers: Vec<FileAnswer> = []
     let joins = TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS"))
     scope {
@@ -359,7 +365,7 @@ fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, s
             let waits: u64 = 0
             loop {
                 try { return shell.run_dot_command(std.text.trim(line).clone())? } catch {
-                    std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
+                    std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits, shell.session.pager.busy_timeout)?,
                     _ => ?
                 }
             }
@@ -440,7 +446,7 @@ fn Shell.run_when_free(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
     let waits: u64 = 0
     loop {
         try { return shell.run_statement(typed)? } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
+            std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits, shell.session.pager.busy_timeout)?,
             _ => ?
         }
     }
@@ -471,6 +477,10 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
             // If a rule is still broken, the transaction stays open.
             return try { shell.session.pager.commit()? } catch { Refused { reason } => shell.report(reason), _ => ? }
         }
+        .Some(.BusyTimeout(milliseconds)) => {
+            if milliseconds is .Some(n) { shell.session.pager.busy_timeout = n }
+            return shell.print("${shell.session.pager.busy_timeout}\n")?
+        }
         .Some(.JournalMode(mode)) => return shell.run_journal_mode(mode)?,
         .Some(.Checkpoint(mode)) => {
             if shell.session.pager.in_transaction() { return shell.report("a checkpoint cannot run inside a transaction. End it with COMMIT or ROLLBACK first.") }
@@ -482,7 +492,8 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
     }
     // Without BEGIN, the statement is a transaction of its own.
     if !shell.session.pager.in_transaction() {
-        // Taking the lock before anything is read means that another program cannot make a commit in between.
+        // Taking the lock before anything is read means that another program cannot make a commit in between. If this must wait for
+        // the lock, nothing is known yet that could get old.
         try { shell.start(!typed.only_reads())? } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
     errdefer { if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() } }
@@ -509,9 +520,11 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
 
 /// Starts the transaction of the pager. If this fails, a BEGIN that came before still counts.
 fn Shell.start(mut shell: Shell, to_write: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if shell.session.begun == .Some(.Concurrent) { shell.session.pager.begin_concurrent()? } else { shell.session.pager.begin()? }
-    errdefer shell.session.pager.rollback()
-    if to_write { shell.session.pager.start_writing()? }
+    if shell.session.begun == .Some(.Concurrent) {
+        shell.session.pager.begin_concurrent()?
+        errdefer shell.session.pager.rollback()
+        if to_write { shell.session.pager.start_writing()? }
+    } else if to_write { shell.session.pager.begin_to_write()? } else { shell.session.pager.begin()? }
     shell.session.begun = .None
 }
 

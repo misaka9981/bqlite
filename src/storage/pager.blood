@@ -76,6 +76,8 @@ pub linear struct Pager {
     /// The number of this session, and what it shares with the other sessions of the file.
     session: u64,
     common: Common,
+    /// For how many milliseconds this session waits for a lock that somebody else holds. With 0, it is refused at once.
+    pub busy_timeout: u64,
     /// What the last transaction did, for `.sessions` in the shell. With a log, `saw` is the last commit in its snapshot.
     /// `made` is its own commit, and `together` is how many commits its sync saved.
     pub saw: Option<u32>,
@@ -138,6 +140,7 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pag
         changes_before: 0,
         session,
         common: common.share(),
+        busy_timeout: 0,
         saw: .None,
         made: .None,
         together: 0,
@@ -158,13 +161,51 @@ pub fn Pager.close(move p: Pager) needs { std.sys.Fs } {
 
 /// Starts a transaction. It sees the file as it is now until it ends. With a journal, others cannot change the file
 /// during that time. With a log they can, and this transaction does not see it.
+/// With a journal, this waits while somebody else commits. So that it gets in between two commits, it stands in line with the writers.
 /// Fails with `WouldBlock` if another program only opens, closes, or repairs the log now. Trying again a moment later helps.
 pub fn Pager.begin(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
-    p.start_reading()?
+    if p.begin_if_free()? { return }
+    let patience = p.patience()
+    if p.wait_for_turn(.Read, patience) {
+        defer p.leave_turn()
+        loop {
+            if p.begin_if_free()? { return }
+            if !patience.pause() { break }
+        }
+    }
+    fail Refused { reason: FILE_IN_USE }
+}
+
+/// Returns false if somebody commits with a journal now.
+fn Pager.begin_if_free(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
+    if !p.start_reading()? { return false }
     errdefer p.rollback()
     p.read_state()?
     p.note_snapshot()
+    true
 }
+
+/// Starts a transaction that will write, and keeps all other writers away. If one is there already, this waits for its end.
+/// The transaction has no lock and knows nothing of the file until then, so it stops nobody, and nothing that it knows gets old.
+pub fn Pager.begin_to_write(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
+    let patience = p.patience()
+    if p.wait_for_turn(.Write, patience) {
+        errdefer p.leave_turn()
+        loop {
+            if p.begin_if_free()? {
+                if p.lock_to_write()? { return p.begin_operation() }
+                p.end_transaction()
+            }
+            if !patience.pause() { break }
+        }
+        p.leave_turn()
+    }
+    // The first transaction finds out whether there is a log, and the message depends on that.
+    if !p.wal.is_open() && p.begin_if_free()? { p.rollback() }
+    fail p.somebody_writes()
+}
+
+fn Pager.somebody_writes(p: Pager) -> Refused { Refused { reason: if p.wal.is_open() { SOMEBODY_WRITES } else { FILE_IN_USE } } }
 
 fn Pager.note_snapshot(mut p: Pager) {
     p.saw = if p.wal.is_open() { .Some(p.wal.now.commits) } else { .None }
@@ -248,17 +289,30 @@ fn Pager.has_page(p: Pager, number: u32) -> bool {
 }
 
 /// Starts an operation that writes pages. If it fails later, `undo` takes back what it did.
-/// Only one program at a time may write, until its transaction ends.
+/// Only one program at a time may write, until its transaction ends. If one does already, this is refused at once, because this
+/// transaction has a lock or a snapshot. With a journal, the other one waits until this one stops to read, so waiting for it
+/// would never end. With a log, its commit makes the snapshot old. `begin_to_write` can wait.
+pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if p.lock != .Reserved {
+        if !p.concurrent && !p.take_turn_if_free() { fail p.somebody_writes() }
+        errdefer p.leave_turn()
+        if !p.lock_to_write()? { fail p.somebody_writes() }
+    }
+    p.begin_operation()
+}
+
+/// Returns false if somebody else writes. Needs the turn of this session.
 /// With a log, others can write after this transaction began to read. What it read is then old, so it may not write any more.
 /// A concurrent transaction needs no lock here, because it only changes its own copies of the pages. See `Pager.catch_up`.
-pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Pager.lock_to_write(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !p.can_write { fail Refused { reason: "you may only read this file. Check its permissions." } }
-    if p.lock != .Reserved {
-        if p.concurrent {
-            // Its commit takes the lock.
-        } else if !p.wal.is_open() {
-            lock_reserved(p.file)?
-        } else if !p.wal.start_writing()? {
+    if p.concurrent {
+        // Its commit takes the lock.
+    } else if !p.wal.is_open() {
+        if !lock_reserved(p.file)? { return false }
+    } else {
+        if !p.wal.start_writing()? { return false }
+        if p.wal.is_old()? {
             if p.has_read {
                 p.wal.stop_writing()
                 fail Refused { reason: "another program or session changed the file after this transaction began to read it. Run ROLLBACK, and start the transaction again." }
@@ -269,10 +323,15 @@ pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.Io
             p.read_state()?
             p.note_snapshot()
         }
-        p.lock = .Reserved
-        // Only the other sessions of this file can ask for the changes.
-        p.keeps_changes = p.concurrent || p.wal.is_open() && std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.sessions > 1 }
     }
+    p.lock = .Reserved
+    // Only the other sessions of this file can ask for the changes.
+    p.keeps_changes = p.concurrent || p.wal.is_open() && std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.sessions > 1 }
+    true
+}
+
+/// From here on, `undo` goes back to this state.
+fn Pager.begin_operation(mut p: Pager) {
     p.changes_before = p.changes.len()
     p.header_before = p.header
     p.before = Map.new()
@@ -338,6 +397,12 @@ fn Pager.forget_changes(mut p: Pager) {
 
 /// Forgets the changes and ends the transaction. The file was never touched.
 pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
+    p.end_transaction()
+    p.leave_turn()
+}
+
+/// The same, but it is still the turn of this session.
+fn Pager.end_transaction(mut p: Pager) needs { std.sys.Fs } {
     p.forget_changes()
     p.unmet = Map.new()
     // OR ROLLBACK ends the transaction inside a statement. An `undo` after it must not bring anything back.
@@ -349,8 +414,10 @@ pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
 }
 
 /// Makes all changes of the transaction durable, or none of them.
-/// With a journal, this is refused while another program reads the file, and the transaction stays open. The same if a rule is
-/// still broken, or if somebody else holds the write lock. A concurrent transaction whose reads are old ends here with nothing.
+/// With a journal, this waits until nobody reads the file, and new readers wait for this commit. If the time is over, it is
+/// refused, and the transaction stays open. As in sqlite3, new readers still wait then, until this session tries again or gives
+/// up. The transaction also stays open if a rule is still broken, or if somebody else keeps the write lock. A concurrent
+/// transaction whose reads are old ends here with nothing.
 pub fn Pager.commit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     for rule in p.unmet.keys() { fail Refused { reason: rule.clone() } }
     // Everything must be in the pages before the first byte goes to the journal or to the log.
@@ -367,7 +434,8 @@ fn not_even_begun(reason: str) -> Refused { Refused { reason: "the change was no
 // --- Committing with a journal ---
 
 fn Pager.commit_with_journal(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.waiting.batches.is_empty() {
-    lock_exclusive(p.file)?
+    let patience = p.patience()
+    while !lock_exclusive(p.file)? { if !patience.pause() { fail Refused { reason: FILE_IN_USE } } }
     defer p.rollback()
     try {
         p.count_change()?
@@ -446,12 +514,12 @@ fn Pager.write_new_pages(p: Pager) needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 /// Takes a shared lock. If a program stopped in the middle of a commit, this undoes its change first.
-/// If the file uses a log, this opens it.
-fn Pager.start_reading(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// If the file uses a log, this opens it. Returns false if somebody commits with a journal now.
+fn Pager.start_reading(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if p.wal.is_open() {
         p.wal.start_reading()?
         p.lock = .Shared
-        return
+        return true
     }
     // Another session can delete the log now, and then it has the file alone for a moment. So this waits for its turn.
     let common = p.common.share()
@@ -459,21 +527,26 @@ fn Pager.start_reading(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sync.Shared.with_mutex(common.group) { mut _group => p.lock_and_repair()? }
 }
 
-fn Pager.lock_and_repair(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    try { lock_shared(p.file)? } catch {
+fn Pager.lock_and_repair(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !lock_shared(p.file)? {
         // The last program that closes a log takes the file for a moment.
-        Refused { .. } => if std.sys.Fs.exists(p.wal.path)? { fail std.sys.io(.WouldBlock, p.wal.path) } else { fail Refused { reason: FILE_IN_USE } },
-        _ => ?
+        if std.sys.Fs.exists(p.wal.path)? { fail std.sys.io(.WouldBlock, p.wal.path) }
+        return false
     }
     p.lock = .Shared
     errdefer p.rollback()
     if p.has_hot_journal()? {
         if !p.can_write { fail Refused { reason: "a change was interrupted, and you may not write the file to undo it. Check its permissions." } }
-        lock_exclusive(p.file)?
+        if !lock_exclusive(p.file)? {
+            // Somebody else wants to repair it too.
+            p.end_transaction()
+            return false
+        }
         p.restore_old_pages()?
         exclusive_to_shared(p.file)?
     }
     p.open_log_if_used()?
+    true
 }
 
 /// Whether a program left a journal behind. A journal is not hot if its program still runs, or if
@@ -583,12 +656,14 @@ pub fn Pager.has_log(p: Pager) -> bool requires p.lock != .None { p.wal.is_open(
 
 /// PRAGMA journal_mode: from now on, commits go to a log, or through a journal. Nobody else may have the file open.
 /// The header says which, and this change of the header always goes through a journal.
+/// As in sqlite3, this waits only for the readers of a file with a journal. Everybody else in the way is a refusal at once.
 pub fn Pager.use_log(mut p: Pager, yes: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
     p.begin()?
     errdefer p.rollback()
     if p.wal.is_open() == yes { return p.rollback() }
     if !yes {
         p.rollback()
+        if !p.take_turn_if_free() { fail Refused { reason: FILE_IN_USE } }
         p.remove_log()?
         // The lock on the file is still there, now as the lock of a transaction.
         p.lock = .Shared

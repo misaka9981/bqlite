@@ -21,16 +21,17 @@ pub enum Lock { None, Shared, Reserved }
 /// read bytes that another program has locked.
 pub fn lock_page(page_size: u32) -> u32 { PENDING.to_u32() / page_size + 1 }
 
-pub fn lock_shared(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Returns false if a program writes now, or waits to write.
+pub fn lock_shared(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     // A program that waits to write holds the pending byte, and this stops new readers.
-    take(file, .RangeShared { start: PENDING, len: 1 })?
+    if !try_lock(file, .RangeShared { start: PENDING, len: 1 })? { return false }
     defer release(file, PENDING, 1)
-    take(file, .RangeShared { start: SHARED, len: SHARED_SIZE })?
+    try_lock(file, .RangeShared { start: SHARED, len: SHARED_SIZE })?
 }
 
-/// Needs a shared lock first.
-pub fn lock_reserved(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    take(file, .RangeExclusive { start: RESERVED, len: 1 })?
+/// Needs a shared lock first. Returns false if another program will write.
+pub fn lock_reserved(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try_lock(file, .RangeExclusive { start: RESERVED, len: 1 })?
 }
 
 /// Whether another program holds the reserved lock.
@@ -38,16 +39,15 @@ pub fn is_reserved(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys
     !try_lock(file, .RangeTestExclusive { start: RESERVED, len: 1 })?
 }
 
-/// Needs a shared lock first. If this is refused, the caller still has the locks it had.
-pub fn lock_exclusive(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    take(file, .RangeExclusive { start: PENDING, len: 1 })?
-    errdefer release(file, PENDING, 1)
-    take(file, .RangeExclusive { start: SHARED, len: SHARED_SIZE })?
+/// Needs a shared lock first. Returns false if somebody still reads. Then the pending lock stays, so that no new reader comes
+/// while the old ones leave. To give it back, use `exclusive_to_shared` or `unlock`.
+pub fn lock_exclusive(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try_lock(file, .RangeExclusive { start: PENDING, len: 1 })? && try_lock(file, .RangeExclusive { start: SHARED, len: SHARED_SIZE })?
 }
 
-/// Goes back from an exclusive lock to a shared one, with no moment without a lock.
-pub fn exclusive_to_shared(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    take(file, .RangeShared { start: SHARED, len: SHARED_SIZE })?
+/// Goes back from an exclusive or a pending lock to a shared one, with no moment without a lock.
+pub fn exclusive_to_shared(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try_lock(file, .RangeShared { start: SHARED, len: SHARED_SIZE })?
     release(file, PENDING, 1)
 }
 
@@ -55,10 +55,6 @@ pub fn exclusive_to_shared(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys
 pub fn unlock(file: std.os.Fd) needs { std.sys.Fs } { release(file, PENDING, 2 + SHARED_SIZE) }
 
 const FILE_IN_USE: str = "another program is using the file. Try again when it is done."
-
-fn take(file: std.os.Fd, lock: std.os.FlockMode) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if !try_lock(file, lock)? { fail Refused { reason: FILE_IN_USE } }
-}
 
 /// Returns false if another program has a lock that is in the way.
 fn try_lock(file: std.os.Fd, lock: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -72,3 +68,32 @@ fn try_lock(file: std.os.Fd, lock: std.os.FlockMode) -> bool needs { std.sys.Fs 
 fn release(file: std.os.Fd, start: u64, len: u64) needs { std.sys.Fs } {
     std.sys.Fs.lock(file, .RangeUnlock { start, len }) ?? ()
 }
+
+// --- Waiting ---
+
+/// How many milliseconds to sleep before each next try. The last one counts for all others. sqlite3 has the same list.
+const PAUSES: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100]
+
+/// How long somebody still asks for a lock that another program holds. The system wakes nobody when such a lock is free, so
+/// the only way is to ask again and again. Among the sessions of this program, there is a better way: see src/txn/turns.blood.
+///
+///   while !lock(...)? { if !patience.pause() { return false } }
+@derive(Copy)
+struct Patience { until: u64, pauses: u64 }
+
+fn Patience.new(milliseconds: u64) -> Patience { Patience { until: std.perf.now_ns() + milliseconds * 1000000, pauses: 0 } }
+
+/// The nanoseconds until the time is over.
+fn Patience.left(p: Patience) -> u64 { p.until - std.num.min(std.perf.now_ns(), p.until) }
+
+/// Sleeps before the next try. Returns false at once if the time is over.
+fn Patience.pause(mut p: Patience) -> bool {
+    let left = p.left()
+    if left == 0 { return false }
+    sleep(std.num.min(left, PAUSES[std.num.min(p.pauses, 11)] * 1000000))
+    p.pauses += 1
+    true
+}
+
+/// With the clock service, everybody who reads or commits would need a clock.
+fn sleep(nanoseconds: u64) { let _ = std.sync.WaitFlag.new().wait_timeout(nanoseconds) }

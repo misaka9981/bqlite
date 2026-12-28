@@ -524,7 +524,7 @@ class ParallelHistory(History):
     def play(self):
         self.make_file()
         self.first = self.last
-        # In half of the histories, only concurrent transactions write. Then nobody may be refused because of a lock.
+        # In half of the histories, only concurrent transactions write.
         self.only_concurrent = self.rng.random() < 0.5
         with_other = not self.only_concurrent and self.rng.random() < 0.5
         with_lists = self.rng.random() < 0.1
@@ -559,15 +559,13 @@ class ParallelHistory(History):
         for _ in range(self.rng.randint(3, 8)):
             kind = "BEGIN CONCURRENT" if self.only_concurrent else self.rng.choice(["BEGIN CONCURRENT"] * 7 + ["BEGIN", "BEGIN IMMEDIATE", "alone"])
             if self.rng.random() < 0.04:
-                # TRUNCATE keeps writers away while it runs.
                 plan.append(f"PRAGMA wal_checkpoint({'PASSIVE' if self.only_concurrent else self.rng.choice(['PASSIVE', 'TRUNCATE'])});")
             if kind == "alone":
                 plan.append(self.random_step(False))
                 continue
             plan.append(f"{kind};")
             for _ in range(self.rng.randint(1, 5)):
-                # If BEGIN IMMEDIATE is refused, the statements behind it run alone.
-                plan.append(self.generator.change_list() if with_lists and self.rng.random() < 0.08 else self.random_step(kind != "BEGIN IMMEDIATE"))
+                plan.append(self.generator.change_list() if with_lists and self.rng.random() < 0.08 else self.random_step(True))
                 if "OR ROLLBACK" in plan[-1].sql:
                     break  # After it, the transaction can be over.
             # The next one matters only if the one before was refused.
@@ -628,14 +626,15 @@ class ParallelHistory(History):
             step.take("\n".join(answer))
             refused = any(reason in step.error for reason in NOT_NOW)
             if refused:
-                if self.only_concurrent:
-                    self.fail(f"session {session} was refused, but nobody holds a lock", step.sql, step.error)
-                self.seen["refused because of a lock or an old snapshot"] += 1
+                # Everybody waits for the lock. Only a transaction that read something and wants to write now is refused.
+                if control or not transaction or transaction.kind != "BEGIN" or not transaction.steps:
+                    self.fail(f"session {session} was refused, but it could wait", step.sql, step.error)
+                self.seen["refused because it read something before"] += 1
 
             if control.startswith("BEGIN"):
-                if step.error and not refused:
+                if step.error:
                     self.fail(f"{control} fails in session {session}", step.error)
-                transaction = None if refused else Transaction(session, control[:-1])
+                transaction = Transaction(session, control[:-1])
             elif control.startswith("PRAGMA"):
                 if step.error:
                     self.fail(f"{control} fails in session {session}", step.error)
@@ -643,24 +642,21 @@ class ParallelHistory(History):
                 if "no transaction is open" not in step.error:
                     self.fail(f"{control} works in session {session} without a transaction", step.error)
             elif control:
-                if self.end_in_file(transaction, step, refused):
+                if self.end_in_file(transaction, step):
                     transaction = None
             elif not transaction:
-                if not refused:
-                    transaction = Transaction(session, "alone")
-                    transaction.steps.append(step)
-                    self.finish_in_file(transaction, "committed")
-                    transaction = None
+                transaction = Transaction(session, "alone")
+                transaction.steps.append(step)
+                self.finish_in_file(transaction, "committed")
+                transaction = None
             elif not refused:
                 transaction.steps.append(step)
                 if "The whole transaction was rolled back" in step.error:
                     self.finish_in_file(transaction, "ended by OR ROLLBACK")
                     transaction = None
 
-    def end_in_file(self, transaction, step, refused):
+    def end_in_file(self, transaction, step):
         """Returns whether the transaction is over."""
-        if refused:
-            return False
         if step.error.startswith("FOREIGN KEY"):
             self.seen["commits refused because of a deferred key"] += 1
             transaction.steps.append(step)
@@ -747,6 +743,7 @@ def main():
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
     both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits")
+    check(seen["threads, refused because it read something before"], "no transaction of a thread was refused", seen)
     for what in ("read an old state", *both, *(f"threads, {what}" for what in both)):
         check(seen[what], f"this never happened: {what}", seen)
     print(f"compare_transactions: {counts[History]} random histories in turns and {counts[ParallelHistory]} with threads are serializable, {time.monotonic() - started:.0f} seconds")
