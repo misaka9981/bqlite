@@ -76,9 +76,10 @@ test "CREATE TABLE keeps the text that sqlite3 stores" {
         // After an option, sqlite3 stores everything up to the semicolon.
         ("CREATE TABLE t(a INT) STRICT /* c */ ;", "CREATE TABLE t(a INT) STRICT /* c */ "),
         ("CREATE  unique INDEX i ON t ( a ) ;", "CREATE UNIQUE INDEX i ON t ( a ) "),
+        ("create /* 1 */ view if not exists v(a) as\n select 1 -- end\n;", "CREATE VIEW v(a) as\n select 1 -- end"),
     ]
     for (sql, expected) in cases {
-        let stored = match parse(sql)? { .Some(.CreateTable(t)) => t.sql.clone(), .Some(.CreateIndex(i)) => i.sql.clone(), _ => "" }
+        let stored = match parse(sql)? { .Some(.CreateTable(t)) => t.sql.clone(), .Some(.CreateIndex(i)) => i.sql.clone(), .Some(.CreateView(v)) => v.sql.clone(), _ => "" }
         std.test.assert_eq(sql, stored, expected)
     }
 }
@@ -93,6 +94,16 @@ test "constraints of a table" {
             "CREATE TABLE t(a REFERENCES u(x) ON DELETE CASCADE, CONSTRAINT positive CHECK (a > 0), FOREIGN KEY (a) REFERENCES v DEFERRABLE INITIALLY DEFERRED)",
             "CREATE TABLE t(a REFERENCES u(x) ON DELETE CASCADE ON UPDATE NO ACTION, CONSTRAINT \"positive\" CHECK ((a > 0)), FOREIGN KEY (a) REFERENCES v ON DELETE NO ACTION ON UPDATE NO ACTION DEFERRABLE INITIALLY DEFERRED)",
         ),
+    ])
+}
+
+test "names before a query, and views" {
+    check_all([
+        ("with recursive a(b, c) as (select 1, 2), d as not materialized (values (3)) select * from a, d", "WITH a(b, c) AS (SELECT 1, 2), d AS NOT MATERIALIZED (VALUES (3)) SELECT * FROM a JOIN d"),
+        ("WITH a AS (SELECT 1) UPDATE t SET b = (WITH c AS MATERIALIZED (SELECT 2) SELECT * FROM c)", "WITH a AS (SELECT 1) UPDATE t SET b = (WITH c AS MATERIALIZED (SELECT 2) SELECT * FROM c)"),
+        ("create view if not exists v(a, b) as select 1, 2", "CREATE VIEW IF NOT EXISTS v(a, b) AS SELECT 1, 2"),
+        ("DROP VIEW IF EXISTS v", "DROP VIEW IF EXISTS v"), ("DROP TABLE view", "DROP TABLE view"),
+        ("WITH a AS (SELECT 1)", "line 1, column 21: expected SELECT, VALUES, INSERT, UPDATE, or DELETE, but found the end of the text"),
     ])
 }
 
@@ -115,7 +126,8 @@ test "an error says what was found, what was expected, and where" {
         ("SELECT 12ab", "line 1, column 8: 12ab has no meaning in SQL"),
         ("SELECT 1; SELECT 2", "line 1, column 11: expected only one statement, but found SELECT"),
         ("SELECT a, sum(b) OVER () FROM t", "line 1, column 18: bqlite does not support window functions"),
-        ("CREATE VIEW v AS SELECT 1", "line 1, column 8: bqlite does not support views and triggers"),
+        ("CREATE TRIGGER r DELETE ON t BEGIN SELECT 1", "line 1, column 8: bqlite does not support triggers"),
+        ("CREATE TEMP VIEW v AS SELECT 1", "line 1, column 8: bqlite does not support temporary tables and views"),
     ])
 }
 

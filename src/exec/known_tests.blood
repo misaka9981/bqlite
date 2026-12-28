@@ -173,11 +173,12 @@ test "these statements share a plan if only their literals differ, and no others
         assert person.commit([
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT)", "CREATE INDEX t_a ON t(a)", "CREATE TABLE part(x, y)", "CREATE INDEX part_y ON part(y) WHERE x = 5", "CREATE TABLE log(x, at NOT NULL DEFAULT CURRENT_TIMESTAMP)",
             "CREATE TYPE size AS ENUM ('small')", "CREATE TABLE shirts(s size, n)", "INSERT INTO t VALUES (1, 1, '1')", "CREATE TABLE other(z REFERENCES t(id))",
+            "CREATE VIEW seen AS SELECT id, b || '' AS b FROM t WHERE a <> 0", "CREATE VIEW both AS SELECT t.id, x FROM t LEFT JOIN part", "CREATE VIEW asks AS SELECT id, (SELECT max(y) FROM part) AS m FROM t",
         ])? == ""
         let shared = [
             "SELECT b FROM t WHERE id = 5", "SELECT * FROM t WHERE a = 'x' AND b = X'00' AND id = 1.5", "SELECT t.*, b AS c FROM t WHERE t.a = -5", "SELECT b FROM t", "SELECT b FROM t WHERE a = NULL AND id = 3",
             "SELECT id FROM t WHERE b = 'the row' || 7 * (a - 2)", "UPDATE t SET b = 'x', a = a + 1 WHERE id = 5", "UPDATE OR IGNORE t SET id = 5 WHERE a = b", "UPDATE t SET a = 0", "DELETE FROM t WHERE id = 5",
-            "DELETE FROM t INDEXED BY t_a WHERE a = 5", "UPDATE shirts SET n = 5 WHERE n = 6", "SELECT s FROM shirts WHERE n = 5", "UPDATE other SET z = NULL WHERE z = 4", "UPDATE t SET a = 5 WHERE id = 6 RETURNING *", "DELETE FROM t WHERE id = 7 RETURNING b AS name, id", "SELECT at FROM log WHERE x = 5",
+            "DELETE FROM t INDEXED BY t_a WHERE a = 5", "UPDATE shirts SET n = 5 WHERE n = 6", "SELECT s FROM shirts WHERE n = 5", "UPDATE other SET z = NULL WHERE z = 4", "UPDATE t SET a = 5 WHERE id = 6 RETURNING *", "DELETE FROM t WHERE id = 7 RETURNING b AS name, id", "SELECT at FROM log WHERE x = 5", "SELECT b FROM seen WHERE id = 5",
         ]
         for sql in shared {
             assert person.commit([sql.clone()])? == ""
@@ -195,6 +196,8 @@ test "these statements share a plan if only their literals differ, and no others
             "SELECT b FROM 't' WHERE id = 5", "UPDATE t SET 'b' = 5 WHERE id = 6", "SELECT b AS 'x' FROM t WHERE id = 5", "SELECT 5", "INSERT INTO t VALUES (NULL, 5, 5)", "EXPLAIN SELECT b FROM t WHERE id = 5", "UPDATE t SET b = CURRENT_TIMESTAMP WHERE id = 5", "UPDATE t SET b = upper('x') WHERE id = 5", "UPDATE t SET a = 5 WHERE id = 5 RETURNING a + 5", "DELETE FROM t WHERE id = 5 RETURNING (SELECT 5)", "SELECT b FROM t WHERE a = -0.0", "SELECT b FROM t WHERE a = -9223372036854775808",
             // An index with a WHERE, a rule with the time, and a label.
             "SELECT y FROM part WHERE x = 5", "DELETE FROM part WHERE y = 5", "UPDATE log SET x = 5 WHERE x = 6", "UPDATE shirts SET s = 'small' WHERE n = 5", "SELECT n FROM shirts WHERE s = 'small'",
+            // Nobody looks at all tables of a view.
+            "SELECT x FROM both WHERE id = 5", "SELECT m FROM asks WHERE id = 5", "WITH w AS (SELECT * FROM t) SELECT * FROM w WHERE id = 5",
         ]
         for sql in alone {
             for _ in 0..2 { assert person.commit([sql.clone()])? == "" }

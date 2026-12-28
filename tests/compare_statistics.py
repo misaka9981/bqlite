@@ -66,6 +66,9 @@ class Tables:
             ])
         if self.indexes:
             yield f"DROP INDEX {self.rng.choice([*self.indexes])}"
+        # A view has no numbers, but ANALYZE takes it.
+        yield "CREATE VIEW seen AS SELECT a FROM t"
+        yield "ANALYZE seen"
         yield "DROP TABLE t"
         yield "ANALYZE"
 

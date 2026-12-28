@@ -1,0 +1,165 @@
+namespace bqlite
+
+// Names for queries: the tables of WITH, and views.
+//
+// Such a name in FROM stands for its query, as if somebody had written `(SELECT ...) AS name` there. So the planner reads the query
+// at each place where the name stands, and `Planner.query_as` can join its tables directly. Two things are different:
+//
+// - If the statement reads a table of WITH more than once, or says MATERIALIZED, the query runs once and its rows stay in memory.
+//   So nothing is computed twice. But a condition from outside cannot reach an index inside then, because each place has another
+//   one. SQLite decides in the same way. A view is planned again at each place, also as in SQLite.
+// - A query of WITH that reads its own name is recursive. See recursion.blood.
+
+/// A table of a WITH that is open now.
+struct NamedQuery {
+    table: CommonTable,
+    /// How many names its query can use: all those of the same WITH, and those further outside.
+    sees: u64,
+    state: NameState,
+}
+
+enum NameState {
+    /// Each place that reads it plans the query again.
+    Open,
+    /// The query is being planned right now, so it cannot read itself.
+    Busy,
+    /// Its recursive part is being planned in the scope number `level`. There the name means the one row that the recursion works on.
+    OneRow { columns: Vec<ScopeColumn>, level: u64, was_read: bool },
+    /// The query with this number has its rows. The columns are those for rows that start at position 0.
+    Kept { number: u64, columns: Vec<ScopeColumn> },
+}
+
+/// How many queries can be open at once, one inside the other. The parser has a limit for one statement, but a view can read a view that
+/// reads a view. Each level needs up to 60 KB of the stack, and a thread has 8 MB. So enough is left for long expressions.
+const MOST_INSIDE: u64 = 64
+
+/// Opens the scope of a query.
+fn Planner.open_scope(mut p: Planner) fails { Refused } {
+    if p.scopes.len() >= MOST_INSIDE { fail Refused { reason: "more than $MOST_INSIDE queries and views are nested inside each other" } }
+    p.scopes.push(Scope.new(p.end()))
+}
+
+/// Makes the tables of a WITH known, and returns how many names there were before. Truncate `names` to this number at the end.
+/// All tables of one WITH see each other. What nobody reads is never looked at, as in SQLite.
+fn Planner.open_names(mut p: Planner, tables: Vec<CommonTable>) -> u64 {
+    let before = p.names.len()
+    for table in tables { p.names.push(NamedQuery { table: table.clone(), sees: before + tables.len(), state: .Open }) }
+    before
+}
+
+fn Planner.find_name(p: Planner, name: str) -> Option<u64> {
+    let i = p.names.len()
+    while i > 0 {
+        i -= 1
+        if std.text.eq_ignore_ascii_case(p.names[i].table.name.text, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes back all queries from number `count` on, to plan them again. Rows that one of them keeps are gone too.
+fn Planner.forget_queries(mut p: Planner, count: u64) {
+    p.queries.truncate(count)
+    for named in mut p.names { if named.state is .Kept { number, .. } && number >= count { named.state = .Open } }
+}
+
+// --- A name in FROM ---
+
+/// Adds the table number `i` of the open names to the scope.
+fn Planner.common_table(mut p: Planner, i: u64, move name: str, can_miss: bool) -> JoinStep fails { Refused } {
+    let own_name = p.names[i].table.name.text.clone()
+    match p.names[i].state {
+        .Open => {}
+        .Busy => fail Refused { reason: "circular reference: $own_name" },
+        .OneRow { columns, level, was_read } => {
+            if p.scopes.len() != level { fail Refused { reason: "multiple recursive references: $own_name" } }
+            if was_read { fail Refused { reason: "multiple references to recursive table: $own_name" } }
+            let row = columns.clone()
+            p.names[i].state = .OneRow { columns: row.clone(), level, was_read: true }
+            return p.outer_row(move name, move row, can_miss)
+        }
+        .Kept { number, columns } => return p.kept_rows(move name, number, columns.clone()),
+    }
+    // The query sees neither the names that were opened after it nor, for now, itself.
+    let later = p.names.view_of()[p.names[i].sees..].to_vec()
+    p.names.truncate(p.names[i].sees)
+    p.names[i].state = .Busy
+    let step = p.read_name(i, move name, can_miss)?
+    if p.names[i].state is .Busy { p.names[i].state = .Open }
+    p.names.append_move(move later)
+    step
+}
+
+fn Planner.read_name(mut p: Planner, i: u64, move name: str, can_miss: bool) -> JoinStep fails { Refused } {
+    let CommonTable { name: own_name, columns: given, hint, select, uses } = p.names[i].table.clone()
+    let words = "table ${own_name.text} has {found} values for {given} columns"
+    let start = select.start_of_recursion(own_name)
+    let keeps = p.keeps_rows && (hint == .Keep || hint == .None && uses > 1)
+    if !keeps && start.is_none() { return p.query_as(select, move name, given, words, can_miss)? }
+    let top = p.scopes.len() - 1
+    p.scopes[top].hidden = true
+    let query = if start is .Some(count) { p.recursion(i, count, [])? } else { p.query(select)? }
+    p.scopes[top].hidden = false
+    // If it uses a value of an outer row, its rows are others for each of these rows.
+    if !keeps || !query.outer.is_empty() { return p.rows_as(move query, move name, given, words)? }
+    let columns = columns_of(query.names, query.parts, 0)
+    rename(mut columns, given, words)?
+    p.queries.push(Subquery { plan: .Some(query.plan), question: .Rows, correlated: false, first: p.end(), text: own_name.text.clone(), answer: .None })
+    p.names[i].state = .Kept { number: p.queries.len() - 1, columns: columns.clone() }
+    p.kept_rows(move name, p.queries.len() - 1, move columns)
+}
+
+/// Adds the rows that query `number` keeps.
+fn Planner.kept_rows(mut p: Planner, move name: str, number: u64, move columns: Vec<ScopeColumn>) -> JoinStep {
+    let top = p.scopes.len() - 1
+    let (first, end) = (p.end(), p.end() + columns.len())
+    for i in 0..columns.len() { columns[i].value = .At(first + i) }
+    let rows = Operator.kept(first, number, p.queries[number])
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [] })
+    p.scopes[top].end = end
+    JoinStep { kind: .Inner, source: .Rows(rows), first, end, outer: [], inside: [], above: [] }
+}
+
+/// Adds a row of a query around this one. Its values are there already, so the step has no values of its own. But if an outer join
+/// can put NULLs in its place, the values need positions here.
+fn Planner.outer_row(mut p: Planner, move name: str, move columns: Vec<ScopeColumn>, can_miss: bool) -> JoinStep {
+    let top = p.scopes.len() - 1
+    let first = p.end()
+    let outer: Vec<u64> = []
+    let row: Vec<Formula> = []
+    if can_miss {
+        for i in 0..columns.len() {
+            p.use_column(top, columns[i])
+            row.push(columns[i].formula())
+            if columns[i].value is .Computed { outer: used, .. } { outer.append_copy(used) }
+            columns[i].value = .At(first + i)
+        }
+    }
+    let end = first + row.len()
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [] })
+    p.scopes[top].end = end
+    JoinStep { kind: .Inner, source: .Rows(Operator.values(first, [row])), first, end, outer, inside: [], above: [] }
+}
+
+/// Gives the columns the names after the name of a view or of a table of WITH. Without any, they keep the names of the query.
+/// `words` is the error for a wrong number of names.
+fn rename(mut columns: Vec<ScopeColumn>, given: Vec<Name>, words: str) fails { Refused } {
+    if given.is_empty() { return }
+    if given.len() != columns.len() { fail Refused { reason: words.replace("{found}", "${columns.len()}").replace("{given}", "${given.len()}") } }
+    for i in 0..given.len() { columns[i].name = given[i].text.clone() }
+}
+
+// --- Views ---
+
+/// Adds a view to the scope. Its query knows only the tables and views of the file, and nothing of the statement around it.
+fn Planner.view_as(mut p: Planner, view: CreateView, move name: str, can_miss: bool) -> JoinStep fails { Refused } {
+    if p.views.contains(view.name.text) { fail Refused { reason: "view ${view.name.text} is circularly defined" } }
+    p.views.push(view.name.text.clone())
+    let names = std.mem.take(mut p.names)
+    let hidden = [scope.hidden for scope in p.scopes]
+    for scope in mut p.scopes { scope.hidden = true }
+    let step = p.query_as(view.select, move name, view.columns, "expected {given} columns for '${view.name.text}' but got {found}", can_miss)?
+    for i in 0..hidden.len() { p.scopes[i].hidden = hidden[i] }
+    p.names = names
+    p.views.truncate(p.views.len() - 1)
+    step
+}

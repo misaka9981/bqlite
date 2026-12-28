@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 13, and 14a.
+Done: blocks 1 to 13, 14a, and 14b.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -196,7 +196,7 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **Operator precedence** follows SQLite's table. The proof: bqlite prints each query with every parenthesis written out, and sqlite3 gives the same rows for both texts.
 - **Errors** say what was found, what was expected, and where.
 - **Depth is limited,** as in SQLite, so that a deep expression is refused and does not overflow the stack.
-- **Known differences from SQLite:** `WITH`, window functions, row values, and others are refused by name. `RETURNING` and upsert came in block 14a. `tests/compare_parser.py` lists what it accepts as a difference. At most 250 parentheses can be open at once.
+- **Known differences from SQLite:** window functions, row values, and others are refused by name. `RETURNING`, upsert, `WITH`, and views came in block 14. `tests/compare_parser.py` lists what it accepts as a difference. At most 250 parentheses can be open at once.
 
 ### 5b: queries on one table
 
@@ -239,7 +239,7 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **A condition runs as early as it can:** at the first table where all its values are there. After an outer join it must wait, because it would only remove the partner of a row and not the row.
 - **The right side of a join** stayed in memory if nothing on it depended on the left row. Without that, `select4.test` took 116 seconds instead of 26. The hash join of block 10 replaced this.
 - **Measured:** 152,553 of the 154,705 public queries are right and none is wrong. 1,576 need views, triggers, or a later block. 576 joined more than 16 tables and did not run, because in the written order they would need about 10^22 rows. Since block 10 chooses the order, they run in milliseconds.
-- **Not covered:** views, window functions, `WITH`, `FILTER`, an aggregate over the rows of an outer query. A sort and a group keep all rows in memory. Without `ORDER BY`, the rows of a `UNION` come in another order than in sqlite3.
+- **Not covered:** window functions, `FILTER`, an aggregate over the rows of an outer query. A sort and a group keep all rows in memory. Without `ORDER BY`, the rows of a `UNION` come in another order than in sqlite3.
 
 ## Block 6: types and constraints
 
@@ -737,3 +737,32 @@ new row ('hi', 1)   NOT NULL, types, CHECK   is a key taken?   no    insert ....
 - **The word after OR is only for the INSERT.** An update that breaks a rule stops the whole statement, also with `OR IGNORE`, as in sqlite3.
 - **Known differences from sqlite3:** without `BEGIN`, a statement that breaks a deferred key shows only the error. sqlite3 shows the rows first, although they are not saved. UPDATE and DELETE return their rows in the order of the rowid. A count of the changing table that stands in a `FROM` inside `RETURNING` is made again for each row, and only once in sqlite3. If a column is not named in the INSERT, `excluded` has its default unconverted, and sqlite3 converts it from the second row on.
 - **Not covered:** an alias for the table of an INSERT, `NULLS FIRST` in a target, `SET (a, b) = ...`. An INSERT with such clauses is planned each time.
+
+### 14b: WITH and views
+
+```text
+CREATE VIEW adults AS SELECT id, name FROM people WHERE age >= 18
+SELECT name FROM adults WHERE id = 5      is planned as      SELECT name FROM people WHERE age >= 18 AND id = 5
+
+WITH RECURSIVE below(id) AS (SELECT 1 UNION ALL SELECT staff.id FROM staff JOIN below ON boss = below.id) SELECT id FROM below
+
+first part --> queue --> take one row out --> the row is part of the answer
+                 ^                     |
+                 +-- recursive part <--+      the plan starts again for each row, and `below` is only this one row
+```
+
+| File | Owns |
+|---|---|
+| `src/exec/names.blood` | What a name in `FROM` means: a table of `WITH`, a view, or a real table |
+| `src/exec/recursion.blood` | The queue behind a recursive `WITH` |
+| `src/exec/from.blood`, "The tables" | Flattening: joining the tables of an inner query directly |
+| `src/catalog/table.blood` | Views in the list of tables, with the text that `sqlite3` would store |
+
+- **A view, a name of `WITH`, and a query in `FROM` are the same thing:** a query with a name. So all three are flattened by the same code. The columns of the inner query become formulas over its tables, and a condition from outside can use an index inside.
+- **What is not flattened:** a query with `DISTINCT`, `GROUP BY`, an aggregate function, `LIMIT`, or `UNION`. It is computed alone, and conditions from outside look at its rows. `sqlite3` moves some conditions into these too.
+- **An outer join needs care.** If a computed column comes from a row that is missing, it must be NULL, also for `coalesce(x, 5)`. So such a column checks the rowid of its table first.
+- **A name of `WITH` that is read twice runs once** and keeps its rows in memory. `NOT MATERIALIZED` changes this. A view is planned again at each place. Both are as in sqlite3.
+- **Only the queue is in memory.** Counting to a million takes no more than counting to ten. `UNION` also remembers every row that was there, and this ends the walk through a circle. `ORDER BY` in the recursive query says which row leaves the queue next, and does not sort the answer.
+- **A query in `FROM` that uses nothing of the outer row runs once,** even if the query around it runs again for each row. It keeps its rows until the file changes.
+- **Known differences from sqlite3:** at most 64 queries and views can be inside each other. sqlite3 3.54 gives wrong rows when the recursive table is on the right side of a `LEFT JOIN`.
+- **Not covered:** `CREATE TEMP VIEW`, triggers on views.

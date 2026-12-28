@@ -1,0 +1,284 @@
+namespace bqlite
+
+/// People with an index on their city, and two views.
+priv fn make_views(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    make_people_and_pets(mut db)?
+    for sql in ["CREATE INDEX by_city ON people(city)", "CREATE VIEW known AS SELECT id, city, name || '!' AS loud FROM people WHERE city IS NOT NULL", "CREATE VIEW counts(who, many) AS SELECT owner, count(*) FROM pets GROUP BY owner"] { let _ = run(mut db, sql)? }
+}
+
+/// Runs statements, and compares their rows or the reason why they fail.
+priv fn check_statements(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (sql, wanted) in cases {
+        let found = try { std.text.join(run(mut db, sql)?, " ") } catch { Refused { reason } => reason, e => fail e }
+        if found != wanted { dbg("$sql gives $found, not $wanted") }
+        assert found == wanted
+    }
+}
+
+test "WITH gives names to queries, and each one can use the names before it" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_statements(mut db, [
+            ("WITH one AS (SELECT id, name FROM people WHERE id < 3), two(n) AS (SELECT name FROM one WHERE id > 1) SELECT * FROM two, one", "Bob|1|Ann Bob|2|Bob"),
+            // It can also use a name after it, if this is no circle.
+            ("WITH one AS (SELECT * FROM two), two AS (SELECT 5) SELECT * FROM one", "5"),
+            // A name hides a table, and also the same name further outside.
+            ("WITH pets AS (SELECT 'none') SELECT * FROM pets", "none"),
+            ("WITH a AS (SELECT 1 AS x) SELECT x, (WITH a AS (SELECT 2 AS x) SELECT x FROM a) FROM a", "1|2"),
+            ("SELECT name, (WITH own AS (SELECT * FROM pets WHERE owner = id) SELECT count(*) FROM own) FROM people", "Ann|2 Bob|0 Cy|0"),
+            ("SELECT * FROM (WITH a AS (SELECT 1) SELECT * FROM a UNION ALL SELECT * FROM a)", "1 1"),
+            // Nobody reads the wrong name, so nobody finds out.
+            ("WITH a AS (SELECT * FROM nowhere) SELECT 1", "1"),
+            ("WITH a AS (SELECT * FROM a) SELECT * FROM a", "circular reference: a"),
+            ("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM b", "circular reference: b"),
+            ("WITH a(x, y) AS (SELECT 1) SELECT * FROM a", "table a has 1 values for 2 columns"),
+            ("WITH a AS (SELECT 1), A AS (SELECT 2) SELECT 3", "duplicate WITH table name: A"),
+            ("WITH a AS (SELECT 1) DELETE FROM a", "there is no table a"),
+        ])?
+    }
+}
+
+test "a change can have names before it, and reads them as they are before the change" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_statements(mut db, [
+            ("WITH last(n) AS (SELECT max(id) FROM people) INSERT INTO people(id, name) SELECT n + 1, 'Dan' FROM last RETURNING id", "4"),
+            ("WITH a AS (SELECT id FROM people WHERE id > 2) UPDATE people SET name = (SELECT count(*) FROM a) WHERE id IN a RETURNING *", "3|NULL|2 4|NULL|2"),
+            ("WITH a AS MATERIALIZED (SELECT min(id) AS m FROM people) UPDATE people SET id = id + (SELECT m FROM a) * 10", ""),
+            ("WITH a AS (SELECT 12 AS n) DELETE FROM people WHERE id >= (SELECT n FROM a)", ""),
+            ("SELECT * FROM people", "11|Oslo|Ann"),
+        ])?
+    }
+}
+
+test "a query for one name runs once if two places read it" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        let query = "SELECT max(half) AS m FROM numbers"
+        for (sql, scans) in [
+            ("WITH a AS ($query) SELECT * FROM a", 1u64), ("WITH a AS ($query) SELECT * FROM a, a AS b", 1), ("WITH a AS ($query) SELECT (SELECT m FROM a), (SELECT m + 1 FROM a)", 1),
+            ("WITH a AS NOT MATERIALIZED ($query) SELECT * FROM a, a AS b", 2),
+        ] {
+            db.pages_used = 0
+            assert run(mut db, sql)?.len() == 1
+            // A scan of the table uses between 50 and 70 pages.
+            assert db.pages_used >= scans * 50 && db.pages_used <= scans * 70
+        }
+    }
+}
+
+test "a query in FROM that is the same for each outer row runs once" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        for sql in ["CREATE TABLE few(x)", "INSERT INTO few VALUES (1), (2), (3), (4)", "CREATE VIEW kinds AS SELECT id % 10 AS kind, count(*) AS many FROM numbers GROUP BY id % 10"] { let _ = run(mut db, sql)? }
+        for (sql, rows) in [
+            ("SELECT (SELECT many FROM kinds WHERE kind = x) FROM few", 4u64),
+            ("WITH a(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM a JOIN kinds ON kind = i) SELECT * FROM a", 11),
+        ] {
+            db.pages_used = 0
+            assert run(mut db, sql)?.len() == rows
+            assert db.pages_used >= 50 && db.pages_used <= 70
+        }
+        // If the file changes in between, the kept rows are not right any more.
+        assert run(mut db, "UPDATE few SET x = 0 WHERE x > 2 RETURNING (SELECT many FROM (SELECT x AS kind, count(*) AS many FROM few GROUP BY x) AS f WHERE kind = few.x)")? == ["1", "2"]
+    }
+}
+
+test "a condition outside reaches an index behind a view, a name, and a query in FROM" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_views(mut db)?
+        let _ = run(mut db, "CREATE VIEW twice AS SELECT known.id, pet, loud FROM known LEFT JOIN pets ON owner = known.id")?
+        for (query, scan) in [
+            ("known WHERE id = 2", "scan people: only rowid 2"), ("known WHERE city = 'Rome'", "with the index by_city"), ("twice WHERE id = 2", "scan people: only rowid 2"),
+            ("(SELECT * FROM people) WHERE id = 2", "scan people: only rowid 2"), ("(SELECT id + 0 AS i, id FROM (SELECT * FROM people)) AS a WHERE a.id = 2", "scan people AS people: only rowid 2"),
+            ("pets JOIN known ON known.id = pets.owner WHERE pet = 'cat'", "scan people: all rows, only where (known.id = pets.owner)"),
+            // Here the rows of the query depend on all rows of the table.
+            ("(SELECT * FROM people LIMIT 5) WHERE id = 2", "scan people: all rows"), ("counts WHERE who = 1", "scan pets: all rows"), ("(SELECT DISTINCT city FROM people) WHERE city = 'Rome'", "all"),
+        ] {
+            let lines = std.text.join(steps(mut db, "SELECT * FROM $query")?, "\n")
+            let wanted = scan.replace(" AS people", "")
+            if !lines.contains(wanted) { dbg("$query is planned as $lines") }
+            assert lines.contains(wanted)
+        }
+        let lines = std.text.join(steps(mut db, "WITH k AS (SELECT * FROM people) SELECT * FROM k WHERE id = 2")?, "\n")
+        assert lines.contains("only rowid 2")
+        // It also takes the order of an index.
+        assert !std.text.join(steps(mut db, "SELECT id FROM (SELECT * FROM people) ORDER BY id DESC")?, "\n").contains("sort")
+    }
+}
+
+test "a computed column of a missing row is NULL" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_queries(mut db, [
+            ("name, k FROM people LEFT JOIN (SELECT owner, coalesce(pet, 'x') || '?' AS k FROM pets) AS p ON p.owner = id", "Ann|cat? Ann|dog? Bob|NULL Cy|NULL"),
+            ("name, one FROM people LEFT JOIN (SELECT 1 AS one) ON id = 1", "Ann|1 Bob|NULL Cy|NULL"),
+            ("name, one FROM (SELECT *, 1 AS one FROM people) RIGHT JOIN pets ON owner = id", "Ann|1 Ann|1 NULL|NULL NULL|NULL"),
+            ("count(*) FROM people LEFT JOIN (SELECT owner, 1 AS one FROM pets) ON owner = id WHERE one IS NULL", "2"),
+        ])?
+    }
+}
+
+test "a view is a query with a name that stays in the file" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_views(mut db)?
+        check_statements(mut db, [
+            ("SELECT * FROM known", "1|Oslo|Ann! 2|Rome|Bob!"),
+            ("SELECT loud, many FROM counts JOIN known ON who = id", "Ann!|2"),
+            ("SELECT * FROM (SELECT many FROM counts WHERE who = 9)", "1"),
+            ("create view if not exists \"my view\"(a, b) as -- why\n select * from counts ; -- end", ""),
+            ("CREATE VIEW IF NOT EXISTS known AS SELECT 5", ""),
+            ("SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema WHERE name = 'my view'", "view|my view|my view|0|CREATE VIEW \"my view\"(a, b) as -- why  select * from counts"),
+            ("SELECT count(b) FROM \"MY VIEW\"", "3"),
+            ("INSERT INTO people VALUES (4, 'Bern', 'Dan')", ""),
+            ("SELECT loud FROM known WHERE id > 1", "Bob! Dan!"),
+            // The names of the statement mean nothing in the view.
+            ("WITH people AS (SELECT 1), pets AS (SELECT 2) SELECT count(*) FROM known", "3"),
+            ("DROP VIEW known", ""),
+            ("DROP VIEW IF EXISTS known", ""),
+        ])?
+    }
+}
+
+test "what is wrong with a view is said when somebody uses it" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_views(mut db)?
+        check_statements(mut db, [
+            ("CREATE VIEW v AS SELECT * FROM later", ""),
+            ("CREATE VIEW three(a, b, c) AS SELECT * FROM counts", ""),
+            ("CREATE VIEW x AS SELECT * FROM y", ""), ("CREATE VIEW y AS SELECT * FROM x", ""),
+            ("SELECT * FROM v", "there is no table later"),
+            ("CREATE TABLE later(z)", ""),
+            ("SELECT count(*) FROM v", "0"),
+            ("SELECT * FROM three", "expected 3 columns for 'three' but got 2"),
+            ("SELECT * FROM x", "view x is circularly defined"),
+            ("INSERT INTO known VALUES (1, 2, 3)", "cannot modify known because it is a view"),
+            ("UPDATE known SET id = 5", "cannot modify known because it is a view"),
+            ("DELETE FROM known", "cannot modify known because it is a view"),
+            ("CREATE INDEX i ON known(id)", "views may not be indexed"),
+            ("DROP TABLE known", "use DROP VIEW to delete view known"), ("DROP TABLE IF EXISTS known", "use DROP VIEW to delete view known"), ("DROP VIEW people", "use DROP TABLE to delete table people"),
+            // A view sees nothing of the query that reads it.
+            ("CREATE VIEW wrong AS SELECT zz FROM pets", ""),
+            ("SELECT (SELECT max(zz) FROM wrong) FROM (SELECT 5 AS zz)", "there is no column zz"),
+            ("DROP TABLE people", ""),
+            ("SELECT * FROM known", "there is no table people"),
+        ])?
+        for sql in ["CREATE VIEW counts AS SELECT 1", "CREATE VIEW pets AS SELECT 1", "CREATE TABLE counts(a)", "CREATE VIEW sqlite_v AS SELECT 1", "DROP VIEW gone"] { assert why_not(mut db, sql)? != "" }
+    }
+}
+
+test "views on views have a limit" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE VIEW v0 AS SELECT 1 AS a")?
+        for i in 1..300 { let _ = run(mut db, "CREATE VIEW v$i AS SELECT * FROM v${i - 1}")? }
+        assert run(mut db, "SELECT * FROM v60")? == ["1"]
+        assert why_not(mut db, "SELECT * FROM v299")?.contains("nested inside each other")
+        let names = std.text.join(["w$i AS (SELECT * FROM w${i + 1})" for i in 0..300], ", ")
+        assert why_not(mut db, "WITH $names SELECT * FROM w0")?.contains("nested inside each other")
+    }
+}
+
+test "EXPLAIN shows the query behind a name" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_views(mut db)?
+        assert steps(mut db, "SELECT loud FROM known WHERE id = 2")? == ["project loud", "`-- filter (NOT (city IS NULL)) AND (id = 2)", "    `-- scan people: only rowid 2"]
+        assert steps(mut db, "WITH c AS (SELECT * FROM counts) SELECT count(*) FROM c, c AS d")? == [
+            "project count(*)", "`-- all rows are one group: compute count(*)", "    `-- join: keep the second input in memory, and compare each row of the first one with all of its rows",
+            "        |-- the kept rows of c", "        `-- the kept rows of c",
+            "c runs once, and its rows are kept:", "`-- project who, many", "    `-- project owner, count(*)", "        `-- group by owner: compute count(*). Keep all groups in memory, and sort by owner at the end", "            `-- scan pets: all rows",
+        ]
+    }
+}
+
+test "a name that uses the outer row has other rows for each one" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_statements(mut db, [
+            ("SELECT id, (WITH a AS MATERIALIZED (SELECT id * 10 AS x) SELECT max(x) FROM a) FROM people", "1|10 2|20 3|30"),
+            ("SELECT id, (WITH a AS (SELECT people.id AS x) SELECT a.x + b.x FROM a, a AS b) FROM people", "1|2 2|4 3|6"),
+            ("SELECT id, (WITH r(x) AS (SELECT 5 UNION ALL SELECT x + 1 FROM r WHERE x < 5 + people.id) SELECT count(*) FROM r) FROM people", "1|2 2|3 3|4"),
+        ])?
+    }
+}
+
+test "after a change, RETURNING computes a name of WITH again" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a)")?
+        assert run(mut db, "INSERT INTO t VALUES (1), (2) RETURNING a, (WITH c AS MATERIALIZED (SELECT count(*) AS n FROM t) SELECT n FROM c)")? == ["1|1", "2|2"]
+    }
+}
+
+test "a query with only constants can still have no row, and its columns are not constants for IN" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_statements(mut db, [
+            ("SELECT people.id FROM people LEFT JOIN pets ON owner = people.id JOIN (SELECT 1 AS one WHERE 0)", ""),
+            ("SELECT DISTINCT people.id, one FROM people LEFT JOIN pets ON owner = people.id JOIN (SELECT 1 AS one WHERE 1)", "1|1 2|1 3|1"),
+            // As in SQLite, the collation of a single constant counts for IN, but not that of a column.
+            ("SELECT 'x' IN (k), 'x' = k FROM (SELECT 'X' COLLATE NOCASE AS k)", "0|1"),
+            ("SELECT 'x' IN ('X' COLLATE NOCASE)", "1"),
+        ])?
+    }
+}
+
+test "a query that is planned twice because of an enum plans its names again" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TYPE size AS ENUM ('small', 'big')", "CREATE TABLE s(z size)", "INSERT INTO s VALUES ('big')"] { let _ = run(mut db, sql)? }
+        check_statements(mut db, [("WITH c AS MATERIALIZED (SELECT 1 AS n) SELECT * FROM (SELECT 'small' AS z FROM c UNION ALL SELECT z FROM s), c", "small|1 big|1")])?
+    }
+}
+
+test "a query passes on the order of the query in its FROM" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_people_and_pets(mut db)?
+        check_statements(mut db, [
+            ("SELECT name FROM (SELECT * FROM people ORDER BY name DESC)", "Cy Bob Ann"),
+            ("SELECT name FROM (SELECT * FROM people ORDER BY city)", "Cy Ann Bob"),
+            ("SELECT name FROM (SELECT * FROM people ORDER BY city NULLS LAST)", "Ann Bob Cy"),
+            ("SELECT name FROM (SELECT * FROM people ORDER BY city DESC NULLS FIRST) WHERE id <> 1", "Cy Bob"),
+            ("WITH a AS (SELECT * FROM people ORDER BY name DESC LIMIT 2) SELECT id FROM (SELECT * FROM a ORDER BY name)", "2 3"),
+        ])?
+    }
+}
+
+test "the numbers of ANALYZE also count for the tables behind a view" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE zebra(a, b)", "CREATE INDEX by_a ON zebra(a)", "CREATE INDEX by_b ON zebra(b)", "CREATE VIEW inner AS SELECT * FROM zebra", "CREATE VIEW seen AS SELECT * FROM inner", "ANALYZE"] { let _ = run(mut db, sql)? }
+        for (a, b, best) in [("1000 900", "1000 2", "by_b"), ("1000 2", "1000 900", "by_a")] {
+            for sql in ["DELETE FROM sqlite_stat1", "INSERT INTO sqlite_stat1 VALUES ('zebra', 'by_a', '$a'), ('zebra', 'by_b', '$b')"] { let _ = run(mut db, sql)? }
+            assert std.text.join(steps(mut db, "SELECT * FROM seen WHERE a = 1 AND b = 1")?, " ").contains(best)
+        }
+    }
+}

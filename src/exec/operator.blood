@@ -11,6 +11,8 @@ pub struct Operator {
     first: u64,
     kind: Kind,
     inputs: Vec<Operator>,
+    /// Whether this is a query in FROM that uses no value of an outer row, so that each run gives the same rows.
+    is_same: bool,
     state: State,
     /// What it really did, for EXPLAIN ANALYZE: how often it started from its first row, and all rows that it gave.
     running: bool,
@@ -45,6 +47,12 @@ enum Kind {
     /// Reads all rows, orders them, and keeps the first `width` values. The rest was only for the order.
     Sort { keys: Vec<SortKey>, width: u64 },
     Limit { count: Formula, offset: Option<Formula> },
+    /// Takes rows from a queue, and lets each one bring more. See recursion.blood.
+    Recursion(Recursion),
+    /// The rows that the query with this number keeps.
+    Kept(u64),
+    /// Gives the rows of its input, and keeps them. After a restart it gives them again. See `Operator.keep_same_rows`.
+    Keep,
 }
 
 /// What changes while a query runs. Each kind uses only a part of it.
@@ -75,22 +83,47 @@ struct State {
     ended: bool,
     /// The values of LIMIT and OFFSET.
     bounds: Option<(u64, u64)>,
+    /// The rows of a recursion that nobody saw yet.
+    queue: Queue,
+    /// How often the file was changed before the first row was kept.
+    changes: u64,
 }
 
 fn State.new() -> State {
     State {
         count: 0, input: [], partner: [], in_table: .None, in_index: .None, seen: Set.new(), kept: Blocks.new<Value>(0), order: [], groups: .None, current: .None,
-        matched: false, table: .None, partners: [], ended: false, bounds: .None,
+        matched: false, table: .None, partners: [], ended: false, bounds: .None, queue: Queue.new(), changes: 0,
     }
 }
 
-fn operator(move label: str, first: u64, move kind: Kind, move inputs: Vec<Operator>, estimate: Estimate) -> Operator { Operator { label, estimate, first, kind, inputs, state: State.new(), running: false, starts: 0, rows: 0 } }
+/// Makes the state as good as a new one. A recursion starts its steps again for each row, so this keeps the memory of the rows. It must
+/// change every field. The next start of a hash join finds out whether its table is still right.
+fn State.restart(mut state: State) {
+    state.count = 0
+    state.input.clear()
+    state.partner.clear()
+    state.in_table = .None
+    state.in_index = .None
+    if !state.seen.is_empty() { state.seen = Set.new() }
+    if !state.kept.blocks.is_empty() { state.kept = Blocks.new<Value>(0) }
+    state.order.clear()
+    state.groups = .None
+    state.current = .None
+    state.matched = false
+    state.partners.clear()
+    state.ended = false
+    state.bounds = .None
+    if !state.queue.is_empty() { state.queue = Queue.new() }
+    state.changes = 0
+}
+
+fn operator(move label: str, first: u64, move kind: Kind, move inputs: Vec<Operator>, estimate: Estimate) -> Operator { Operator { label, estimate, first, kind, inputs, is_same: false, state: State.new(), running: false, starts: 0, rows: 0 } }
 
 /// Goes back to before the first row. A row of an outer query can be another one now.
 fn Operator.restart(mut op: Operator) {
     op.running = false
-    // The next start of a hash join finds out whether its table is still right.
-    op.state = State { table: std.mem.take(mut op.state.table), ..State.new() }
+    if op.kind is .Keep { op.state.count = 0; return }
+    op.state.restart()
     for input in mut op.inputs { input.restart() }
 }
 
@@ -180,6 +213,32 @@ fn Operator.next_row(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mu
             let values = op.state.kept.row_mut(next)
             // The other values were only for the order.
             for i in 0..width { row.push(std.mem.replace(mut values[i], .Unread)) }
+            true
+        }
+        .Recursion(recursion) => recursion.next(op.first, mut op.inputs, mut op.state, mut row, mut pager, mut queries, outer)?,
+        .Kept(number) => {
+            fill(number, outer, mut pager, mut queries)?
+            let .Some(.Rows(rows)) = queries[number].answer else { return false }
+            if op.state.count == rows.len() { return false }
+            row.clear()
+            for v in rows.row(op.state.count) { row.push(v.clone()) }
+            op.state.count += 1
+            true
+        }
+        .Keep => {
+            if op.state.count == 0 && op.state.changes != pager.pages_changed {
+                op.state.kept = Blocks.new<Value>(0)
+                op.state.ended = false
+                op.inputs[0].restart()
+                op.state.changes = pager.pages_changed
+            }
+            if op.state.count == op.state.kept.len() {
+                if op.state.ended || !op.inputs[0].next(mut row, mut pager, mut queries, outer)? { op.state.ended = true; return false }
+                op.state.kept.add_row(mut row)
+            }
+            row.clear()
+            for v in op.state.kept.row(op.state.count) { row.push(v.clone()) }
+            op.state.count += 1
             true
         }
         .Limit { count, offset } => {

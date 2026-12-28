@@ -125,9 +125,10 @@ priv fn random_answers(seed: u64, limit: u64) -> Vec<str> needs { std.sys.Fs } f
     answers
 }
 
-test "after each random statement, each index has the entries of its rows, however many may wait" {
+/// Runs the statements of these seeds with other limits than 1 too, and compares all answers.
+priv fn check_random(from: u64, to: u64) fails { std.sys.IoError, Refused } {
     let failed: Vec<u64> = [0, 0, 0]
-    for seed in 0..60u64 {
+    for seed in from..to {
         // With 1, each entry goes into its page at once.
         let wanted = provide { std.sys.MemFs } { random_answers(seed, 1)? }
         for limit in [2u64, 7, 40, std.u64.MAX] {
@@ -140,8 +141,13 @@ test "after each random statement, each index has the entries of its rows, howev
         for answer in wanted { for i in 0..3 { if answer.contains(["UNIQUE constraint", "CHECK constraint", "FOREIGN KEY"][i]) { failed[i] += 1 } } }
     }
     dbg("statements that failed with UNIQUE, CHECK, and FOREIGN KEY: $failed")
-    assert failed.all { n => n > 20 }
+    assert failed.all { n => n > 10 }
 }
+
+// Three tests, so that they run at the same time.
+test "after each random statement, each index has the entries of its rows, however many may wait" { check_random(0, 20)? }
+test "after each random statement, each index has the entries of its rows: more seeds" { check_random(20, 40)? }
+test "after each random statement, each index has the entries of its rows: the last seeds" { check_random(40, 60)? }
 
 // --- What waits, and what does not ---
 

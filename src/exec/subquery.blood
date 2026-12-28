@@ -25,26 +25,20 @@ pub enum Question {
     Exists,
     /// Whether a given value is in one of the rows.
     In(Rule),
+    /// All rows. A name of WITH that the statement reads more than once asks this. See names.blood.
+    Rows,
 }
 
 enum Answer {
     One(Value),
     /// The values that are not NULL by their keys, and whether there was a NULL.
     Many { values: Map<Vec<u8>, Value>, has_null: bool },
+    Rows(Blocks<Value>),
 }
 
 /// Answers query `number` for the outer row `here`. `wanted` is the value before IN.
 fn answer_of(number: u64, wanted: Option<Value>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if queries[number].correlated || queries[number].answer.is_none() {
-        let outer = here.all(queries[number].first)
-        if std.mem.take(mut queries[number].plan) is .Some(plan) {
-            plan.restart()
-            let question = queries[number].question
-            let answer = run_query(mut plan, question, outer, mut pager, mut queries)?
-            queries[number].answer = .Some(answer)
-            queries[number].plan = .Some(move plan)
-        }
-    }
+    if queries[number].correlated || queries[number].answer.is_none() { run_for(number, here, mut pager, mut queries)? }
     match queries[number].answer {
         .Some(.One(v)) => v.clone(),
         .Some(.Many { values, has_null }) => {
@@ -56,7 +50,24 @@ fn answer_of(number: u64, wanted: Option<Value>, here: Here, mut pager: Pager, m
             // Next to a NULL, a value that was not found is unknown and not false.
             if values.contains(key_for(rule, v)) { .Integer(1) } else if has_null { .Null } else { .Integer(0) }
         }
-        .None => .Null,
+        _ => .Null,
+    }
+}
+
+/// Makes sure that query `number` has its rows. They are the same for all outer rows.
+fn fill(number: u64, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if queries[number].answer.is_none() { run_for(number, Here { outer, row: [] }, mut pager, mut queries)? }
+}
+
+/// Runs query `number` for the outer row `here`, and keeps the answer.
+fn run_for(number: u64, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let outer = here.all(queries[number].first)
+    if std.mem.take(mut queries[number].plan) is .Some(plan) {
+        plan.restart()
+        let question = queries[number].question
+        let answer = run_query(mut plan, question, outer, mut pager, mut queries)?
+        queries[number].answer = .Some(answer)
+        queries[number].plan = .Some(move plan)
     }
 }
 
@@ -82,6 +93,11 @@ fn run_query(mut plan: Operator, question: Question, outer: [Value], mut pager: 
                 if row[0] is .Null { has_null = true } else { values.insert(key_for(rule, row[0]), row[0].clone()) }
             }
             .Many { values, has_null }
+        }
+        .Rows => {
+            let rows = Blocks.new<Value>(0)
+            while plan.next(mut row, mut pager, mut queries, outer)? { rows.add_row(mut row) }
+            .Rows(rows)
         }
     }
 }

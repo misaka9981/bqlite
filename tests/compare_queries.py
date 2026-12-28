@@ -61,6 +61,8 @@ class Writer:
         self.unique = set()
         # The names of real tables.
         self.real = {*TABLES}
+        # How often a query uses names without their table.
+        self.ambiguous = 0.07
 
     def pick(self, *choices):
         return self.rng.choice(choices)
@@ -214,7 +216,7 @@ class Writer:
                 continue
             how = self.rng.random()
             shared = [c for c in added[0][1] if c not in twice and sum(c in columns for _, columns in before) == 1]
-            if how < 0.12 and not twice:
+            if how < 0.12 and not twice and (self.ambiguous or not any(sum(c in columns for _, columns in before) > 1 for c in added[0][1])):
                 text += f" NATURAL {kind} {right}"
             elif how < 0.3 and shared:
                 text += f" {kind} {right} USING ({', '.join(self.rng.sample(shared, self.rng.randint(1, len(shared))))})"
@@ -224,7 +226,7 @@ class Writer:
                 text += f" {kind} {right} ON {self.pick(one, one, f'{one} AND {self.condition([scope, *outer], depth)}', self.condition([scope, *outer], depth))}"
         columns = [f"{name}.{c}" for name, columns in seen for c in columns]
         # Without the table, a name can be ambiguous, or stand for two columns after USING. Then both must agree on that.
-        if self.chance(0.07):
+        if self.chance(self.ambiguous):
             columns += [c for _, columns in seen for c in columns]
         return text, Scope(columns, real and joins == 0)
 
@@ -332,11 +334,12 @@ class Writer:
 def is_known(sql, reason, wanted):
     """Whether only sqlite3 refuses a query, for a reason that does not matter."""
     # If a RIGHT JOIN comes after USING, sqlite3 replaces `*` by names that it then calls ambiguous. bqlite knows which columns are meant.
-    return reason is None and wanted is not None and "ambiguous" in wanted and sql.startswith("SELECT *") and re.search("USING|NATURAL", sql) and re.search("RIGHT|FULL", sql)
+    return reason is None and wanted is not None and "ambiguous" in wanted and re.match(r"(WITH .*\) )?SELECT \*", sql) and re.search("USING|NATURAL", sql) and re.search("RIGHT|FULL", sql)
 
 
-def compare(folder, seed):
-    writer = Writer(seed)
+def compare(folder, seed, writer=None, look=None):
+    """`look` gets the statements and the errors of both programs, by the number of their statement."""
+    writer = (writer or Writer)(seed)
     statements = list(writer.statements())
     # sqlite3 3.54 uses an index for `2 NOT IN (SELECT a FROM t NOT INDEXED)` anyway. If its order is DESC, sqlite3 does not
     # notice a NULL in it, and gives 1 instead of NULL.
@@ -347,7 +350,7 @@ def compare(folder, seed):
         ours = folder / f"{seed}-{use_indexes}.db"
         programs.create(ours)
         given = [(sql.replace(NOT_INDEXED, ""), ordered) for sql, ordered in statements] if use_indexes else statements
-        counts += compare_answers(ours, seed, given, answers, use_indexes)
+        counts += compare_answers(ours, seed, given, answers, use_indexes, look=look)
         for joins in ("hashes" if seed % 2 else "loops", str(seed)) if use_indexes == writer.indexed else ():
             again = folder / f"{seed}-{joins}.db"
             programs.create(again)
@@ -355,16 +358,18 @@ def compare(folder, seed):
             compare_answers(again, seed, given[:-1], answers, use_indexes, joins)
             counts[f"databases with {joins if joins == 'hashes' or joins == 'loops' else 'random joins'}"] += 1
         if use_indexes:
-            counts += plans(ours, [sql for sql, _ in given if sql.startswith("SELECT") and not sql.startswith("SELECT rowid")])
+            counts += plans(ours, [sql for sql, _ in given if sql.startswith(("SELECT", "WITH")) and not sql.startswith("SELECT rowid")])
     return counts
 
 
-def compare_answers(ours, seed, statements, answers, use_indexes, joins=""):
+def compare_answers(ours, seed, statements, answers, use_indexes, joins="", look=None):
     texts = [sql for sql, _ in statements]
     if use_indexes:
         texts = programs.with_statistics(seed, texts)
     one, our_errors = run([programs.bqlite, "shell", str(ours)], texts, joins=joins)
     other, their_errors = answers
+    if look:
+        look([sql for sql, _ in statements], our_errors, their_errors)
     counts = collections.Counter(statements=len(statements))
     for number, (sql, ordered) in enumerate(statements):
         reason, wanted = our_errors.get(number), their_errors.get(number)

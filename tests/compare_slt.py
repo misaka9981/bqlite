@@ -24,8 +24,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
 from programs import check
 
-# When bqlite learns more SQL, this number grows. It must never get smaller.
-RIGHT = 153_253
+# These are all queries of the files.
+RIGHT = 154_705
 
 # In how many parts to run the files that take long.
 SLOW = {"select4.test": 8, "select5.test": 3}
@@ -36,7 +36,7 @@ NULL = "(null)"
 ERROR = re.compile(r"error near line \d+: ")
 UNSUPPORTED = re.compile(r"bqlite (?:does not support|cannot keep) (.*?)(?: yet|, because|\.|$)")
 CHANGED_TABLE = re.compile(r"\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(\w+)", re.IGNORECASE)
-CREATED_TABLE = re.compile(r"\s*CREATE\s+(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)", re.IGNORECASE)
+CREATED_TABLE = re.compile(r"\s*CREATE\s+(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)", re.IGNORECASE)
 WORDS = re.compile(r"\w+")
 
 

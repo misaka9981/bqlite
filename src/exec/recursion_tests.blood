@@ -1,0 +1,96 @@
+namespace bqlite
+
+/// A boss and the people below, as a tree:   1 -> 2 -> 4, 5    1 -> 3 -> 6
+priv fn make_bosses(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for sql in ["CREATE TABLE staff(id INTEGER PRIMARY KEY, boss INTEGER)", "CREATE INDEX by_boss ON staff(boss)", "INSERT INTO staff VALUES (1, NULL), (2, 1), (3, 1), (4, 2), (5, 2), (6, 3)"] { let _ = run(mut db, sql)? }
+}
+
+test "a recursive query walks through a tree" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_bosses(mut db)?
+        let below = "WITH below(id, depth) AS (SELECT 1, 0 UNION ALL SELECT staff.id, depth + 1 FROM below JOIN staff ON boss = below.id"
+        check_statements(mut db, [
+            ("$below) SELECT * FROM below", "1|0 2|1 3|1 4|2 5|2 6|2"),
+            // ORDER BY says which row is next. The largest depth first goes down each branch before the next one.
+            ("$below ORDER BY 2 DESC) SELECT * FROM below", "1|0 2|1 4|2 5|2 3|1 6|2"),
+            ("$below ORDER BY 1 DESC) SELECT * FROM below", "1|0 3|1 6|2 2|1 5|2 4|2"),
+            ("$below LIMIT 3 OFFSET 1) SELECT * FROM below", "2|1 3|1 4|2"),
+            ("$below) SELECT count(*) FROM below AS a JOIN below AS b ON a.depth = b.depth", "14"),
+            ("$below) DELETE FROM staff WHERE id IN (SELECT id FROM below WHERE depth = 2)", ""),
+            ("SELECT count(*) FROM staff", "3"),
+        ])?
+        // It does not scan the table for each row.
+        assert std.text.join(steps(mut db, "$below) SELECT * FROM below")?, "\n").contains("the index by_boss")
+    }
+}
+
+test "UNION ends a recursion that comes back to a row, and LIMIT ends one that never does" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE road(a, b)", "INSERT INTO road VALUES (1, 2), (2, 3), (3, 1), (3, 4)"] { let _ = run(mut db, sql)? }
+        check_statements(mut db, [
+            ("WITH r(x) AS (SELECT 1 UNION SELECT b FROM r JOIN road ON a = x) SELECT * FROM r", "1 2 3 4"),
+            ("WITH r(x) AS (SELECT 1 UNION ALL SELECT b FROM r JOIN road ON a = x) SELECT * FROM r LIMIT 9", "1 2 3 1 4 2 3 1 4"),
+            ("WITH r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT x FROM r WHERE x % 1000 = 0 LIMIT 2", "1000 2000"),
+            ("WITH r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r LIMIT 5) SELECT sum(x) FROM r", "15"),
+            ("SELECT EXISTS (WITH r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT * FROM r WHERE x = 50)", "1"),
+            // Several first parts and several recursive ones.
+            ("WITH r(x) AS (SELECT 1 UNION SELECT 10 UNION SELECT x + 1 FROM r WHERE x < 3 UNION SELECT x * 2 FROM r WHERE x < 5) SELECT group_concat(x) FROM (SELECT x FROM r ORDER BY x)", "1,2,3,4,6,8,10"),
+            // A row without a partner goes on too.
+            ("WITH r(x, d) AS (SELECT 1, 0 UNION ALL SELECT b, d + 1 FROM r LEFT JOIN road ON a = x AND b <> 1 WHERE d < 4) SELECT * FROM r", "1|0 2|1 3|2 4|3 NULL|4"),
+        ])?
+    }
+}
+
+test "a recursion must read its own name once, and directly" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for (parts, wanted) in [
+            ("SELECT 1 UNION ALL SELECT 1 FROM r, r AS s", "multiple references to recursive table: r"),
+            ("SELECT 1 UNION ALL SELECT x FROM r WHERE x IN (SELECT x FROM r)", "multiple recursive references: r"),
+            ("SELECT 1 UNION ALL SELECT max(x) FROM r", "recursive aggregate queries not supported"),
+            ("SELECT 1 UNION ALL SELECT x FROM (SELECT * FROM r)", "circular reference: r"),
+            ("SELECT 1 EXCEPT SELECT x FROM r", "circular reference: r"),
+            ("SELECT x FROM r UNION ALL SELECT 1", "circular reference: r"),
+            // All recursive parts need the same word before them.
+            ("SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 4 UNION SELECT x * 2 FROM r WHERE x < 4", "circular reference: r"),
+        ] { std.test.assert_eq(parts, why_not(mut db, "WITH r(x) AS ($parts) SELECT * FROM r")?, wanted) }
+        assert why_not(mut db, "WITH r(x) AS (SELECT 1 UNION ALL SELECT 1, 2 FROM r) SELECT * FROM r")?.contains("they need the same number")
+    }
+}
+
+test "the queue gives the smallest row, and of equal ones the oldest" {
+    let keys: Vec<SortKey> = [SortKey { position: 0, collation: .Binary, descending: false, nulls_first: true }]
+    let queue = Queue.new()
+    let left: Vec<(i64, i64)> = []
+    let random = 7i64
+    for i in 0..2000i64 {
+        random = (random * 1103515245 + 12345) % 2147483648
+        queue.add([.Integer(random / 65536 % 50), .Integer(i)], keys)
+        left.push((random / 65536 % 50, i))
+        // Some rows leave while others still come.
+        if i % 3 == 0 {
+            left.sort()
+            let .Some((key, number)) = left.try_remove(0) else { break }
+            assert queue.next(keys) == .Some([.Integer(key), .Integer(number)])
+        }
+    }
+    left.sort()
+    for (key, number) in left { assert queue.next(keys) == .Some([.Integer(key), .Integer(number)]) }
+    assert queue.next(keys) == .None && queue.is_empty()
+}
+
+test "EXPLAIN shows what a recursion repeats" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        assert steps(mut db, "WITH r(x) AS (SELECT 1 UNION SELECT x + 1 FROM r WHERE x < 5 ORDER BY 1 DESC) SELECT * FROM r")? == [
+            "project x", "`-- recursion: the first input gives the first rows, and the second input runs again for each row that came. Skip a row that was there before. Take the rows in the order of 1 DESC",
+            "    |-- project 1", "    |   `-- 1 row without a table", "    `-- project x + 1", "        `-- filter (x < 5)", "            `-- 1 row without a table",
+        ]
+    }
+}

@@ -47,8 +47,9 @@ fn Plan.tree_of_queries(mut plan: Plan, mut pager: Pager, real: bool) -> str nee
     let text = ""
     for i in 0..plan.queries.len() {
         if std.mem.take(mut plan.queries[i].plan) is .Some(inner) {
-            let when = if plan.queries[i].correlated { "runs again for each outer row" } else { "runs once" }
-            text.push("(${plan.queries[i].text}) $when:\n`-- ${inner.tree(mut pager, mut plan.queries, "    ", real)?}")
+            let query = plan.queries[i]
+            let what = if query.question is .Rows { "${query.text} runs once, and its rows are kept" } else if query.correlated { "(${query.text}) runs again for each outer row" } else { "(${query.text}) runs once" }
+            text.push("$what:\n`-- ${inner.tree(mut pager, mut plan.queries, "    ", real)?}")
             plan.queries[i].plan = .Some(move inner)
         }
     }
@@ -70,9 +71,15 @@ pub struct Planner {
     pub as_sqlite3: bool,
     /// Each label in the SQL text that became a number: its position and the number.
     pub numbers: Vec<(u64, i64)>,
+    /// The tables of WITH that can be read here, the innermost last. See names.blood.
+    names: Vec<NamedQuery>,
+    /// The views whose queries are being planned, one inside the other.
+    views: Vec<str>,
+    /// Whether a table of WITH may keep its rows for the whole statement. Not in RETURNING, which sees the changes so far.
+    keeps_rows: bool,
 }
 
-pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [] } }
+pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
 pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
@@ -96,35 +103,55 @@ pub fn Planner.query(mut p: Planner, select: Select) -> QueryPlan fails { Refuse
 
 /// Plans a query for a place that wants an enum in some columns. There a text in quotes is a label.
 pub fn Planner.query_for(mut p: Planner, select: Select, wanted: Vec<Option<EnumType>>) -> QueryPlan fails { Refused } {
+    let before = p.open_names(select.with)
     let queries = p.queries.len()
-    let part = p.part(select.first, select.order_by, select.rest.is_empty(), if select.limit is .Some(limit) { limit.constant() } else { .None }, wanted)?
-    let QueryPart { plan, columns, names, matches, outer } = move part
+    let Combined { plan, parts, names, matches, outer } = p.combined(select.first, select.rest, select.order_by, select.rest.is_empty(), if select.limit is .Some(limit) { limit.constant() } else { .None }, wanted)?
+    if types_together(parts, wanted, "the column in the parts of ${if select.rest.is_empty() { "a query" } else { "${select.rest[0].op}" }}")? is .Some(types) {
+        // One part has an enum and another one does not. It gets a second chance, because now its texts can be labels.
+        p.forget_queries(queries)
+        p.names.truncate(before)
+        return p.query_for(select, types)?
+    }
+    if !select.rest.is_empty() && !select.order_by.is_empty() { plan = plan.sort(keys_after(select.rest[0].op, select.order_by, matches, parts)?, names.len(), commas(select.order_by)) }
+    if select.limit is .Some(limit) { plan = p.limited(move plan, limit)? }
+    p.names.truncate(before)
+    QueryPlan { plan, outer, names, parts }
+}
+
+/// The parts of a query with UNION and the like between them. For the fields see `QueryPlan` and `QueryPart`.
+struct Combined { plan: Operator, parts: Vec<Vec<Bound>>, names: Vec<str>, matches: Vec<Option<u64>>, outer: Vec<u64> }
+
+/// Plans the parts of a query without its ORDER BY, unless there is only one part and it is `alone`.
+fn Planner.combined(mut p: Planner, first: SelectPart, rest: Vec<Compound>, order_by: Vec<OrderTerm>, alone: bool, limit: Option<f64>, wanted: Vec<Option<EnumType>>) -> Combined fails { Refused } {
+    let QueryPart { plan, columns, names, matches, outer } = p.part(first, order_by, alone, limit, wanted)?
     let parts: Vec<Vec<Bound>> = [columns]
-    for next in select.rest {
-        let QueryPart { plan: right, columns, matches: more, outer: also, .. } = p.part(next.part, select.order_by, false, .None, wanted)?
-        if columns.len() != names.len() { fail Refused { reason: "the queries to the left and to the right of ${next.op} have ${names.len()} and ${columns.len()} result columns, but they need the same number" } }
+    for next in rest {
+        let QueryPart { plan: right, columns, matches: more, outer: also, .. } = p.part(next.part, order_by, false, .None, wanted)?
+        if columns.len() != names.len() { fail other_width(next.op, names.len(), columns.len()) }
         parts.push(columns)
         for i in 0..matches.len() { if matches[i].is_none() { matches[i] = more[i] } }
         outer.append_copy(also)
         plan = plan.combine(next.op, move right, collations_of(parts))
     }
-    if types_together(parts, wanted, "the column in the parts of ${if select.rest.is_empty() { "a query" } else { "${select.rest[0].op}" }}")? is .Some(types) {
-        // One part has an enum and another one does not. It gets a second chance, because now its texts can be labels.
-        p.queries.truncate(queries)
-        return p.query_for(select, types)?
+    Combined { plan, parts, names, matches, outer }
+}
+
+fn other_width(op: CompoundOp, left: u64, right: u64) -> Refused { Refused { reason: "the queries to the left and to the right of $op have $left and $right result columns, but they need the same number" } }
+
+/// How an ORDER BY after `op` sorts the rows. `matches` has the result column of each term, if one of the parts has it.
+fn keys_after(op: CompoundOp, order_by: Vec<OrderTerm>, matches: Vec<Option<u64>>, parts: Vec<Vec<Bound>>) -> Vec<SortKey> fails { Refused } {
+    let collations = collations_of(parts)
+    let keys: Vec<SortKey> = []
+    for i in 0..matches.len() {
+        let term = order_by[i]
+        let .Some(position) = matches[i] else { fail Refused { reason: "ORDER BY ${term.value} does not match a result column. After $op, only result columns can be used" } }
+        keys.push(SortKey { position, collation: chosen_collation(term.value, parts[0][position])? ?? collations[position], descending: term.descending, nulls_first: term.nulls_first })
     }
-    if !select.rest.is_empty() && !select.order_by.is_empty() {
-        let collations = collations_of(parts)
-        let keys: Vec<SortKey> = []
-        for i in 0..matches.len() {
-            let term = select.order_by[i]
-            let .Some(position) = matches[i] else { fail Refused { reason: "ORDER BY ${term.value} does not match a result column. After ${select.rest[0].op}, only result columns can be used" } }
-            keys.push(SortKey { position, collation: chosen_collation(term.value, parts[0][position])? ?? collations[position], descending: term.descending, nulls_first: term.nulls_first })
-        }
-        plan = plan.sort(keys, names.len(), commas(select.order_by))
-    }
-    if select.limit is .Some(limit) { plan = plan.limit(limit.constant(), p.limit_formula(limit.count)?, if limit.offset is .Some(e) { .Some(p.limit_formula(e)?) } else { .None }, limit) }
-    QueryPlan { plan, outer, names, parts }
+    keys
+}
+
+fn Planner.limited(mut p: Planner, move plan: Operator, limit: Limit) -> Operator fails { Refused } {
+    plan.limit(limit.constant(), p.limit_formula(limit.count)?, if limit.offset is .Some(e) { .Some(p.limit_formula(e)?) } else { .None }, limit)
 }
 
 /// How many rows the query needs until LIMIT stops it. `None` if there is no end, or if this is not just a number.
@@ -155,19 +182,19 @@ fn collations_of(parts: Vec<Vec<Bound>>) -> Vec<Collation> {
     collations
 }
 
-/// The columns that a query around this one sees, if the rows of this one start at `first`.
-fn QueryPlan.columns(query: QueryPlan, first: u64) -> Vec<ScopeColumn> {
-    let collations = collations_of(query.parts)
+/// The columns that a query around another one sees, if the rows of that one start at `first`. `names` and `parts` are as in `QueryPlan`.
+fn columns_of(names: Vec<str>, parts: Vec<Vec<Bound>>, first: u64) -> Vec<ScopeColumn> {
+    let collations = collations_of(parts)
     let columns: Vec<ScopeColumn> = []
-    for i in 0..query.names.len() {
-        let name = query.names[i].clone()
+    for i in 0..names.len() {
+        let name = names[i].clone()
         // As in SQLite, the second column `a` is called `a:1`.
         let copy: u64 = 0
         while (columns.view_of().any { column => std.text.eq_ignore_ascii_case(column.name, name) }) {
             copy += 1
-            name = "${query.names[i]}:$copy"
+            name = "${names[i]}:$copy"
         }
-        columns.push(ScopeColumn { name, affinity: shared_affinity([columns[i].clone() for columns in query.parts]), collation: .Some(collations[i]), labels: query.parts[0][i].labels.clone(), at: first + i })
+        columns.push(ScopeColumn { name, affinity: shared_affinity([columns[i].clone() for columns in parts]), collation: .Some(collations[i]), labels: parts[0][i].labels.clone(), value: .At(first + i) })
     }
     columns
 }
@@ -189,6 +216,7 @@ fn shared_affinity(columns: Vec<Bound>) -> Option<Affinity> {
 /// Whether the value can be a number, and whether it can be a text.
 fn Bound.kinds(bound: Bound) -> (bool, bool) {
     if bound.affinity is .Some(affinity) { return (affinity != .Text, !affinity.is_number()) }
+    if bound.named { return (true, true) }
     match bound.formula {
         .Constant(.Null) | .Constant(.Blob(_)) => (false, false),
         .Constant(.Text(_)) => (false, true),
@@ -214,7 +242,7 @@ struct ResultItem { value: Expr, name: str, alias: Option<Name>, text: str }
 
 /// Plans one part. It orders the rows only if it is `alone`, without UNION or the like next to it. `limit` is only for estimates.
 fn Planner.part(mut p: Planner, part: SelectPart, order_by: Vec<OrderTerm>, alone: bool, limit: Option<f64>, wanted: Vec<Option<EnumType>>) -> QueryPart fails { Refused } {
-    p.scopes.push(Scope.new(p.end()))
+    p.open_scope()?
     let planned = match part {
         .Values(rows) => p.values(rows, wanted)?,
         .Query(query) => p.simple_query(query, order_by, alone, limit, wanted)?,
@@ -229,22 +257,55 @@ fn Planner.values(mut p: Planner, rows: Vec<Vec<Expr>>, wanted: Vec<Option<EnumT
     let queries = p.queries.len()
     let cells = [p.given_all(p.bind_all(row)?, wanted)? for row in rows]
     if types_together(cells, wanted, "a column of VALUES")? is .Some(types) {
-        p.queries.truncate(queries)
+        p.forget_queries(queries)
         return p.values(rows, types)?
     }
     let names = ["column${i + 1}" for i in 0..cells[0].len()]
     QueryPart { plan: Operator.values(p.end(), [formulas_of(row) for row in cells]), columns: std.mem.take(mut cells[0]), names, matches: [], outer: [] }
 }
 
-/// First every name gets its meaning. Only then is it known which columns the query uses and which order it wants, and
-/// this decides how the tables are read. The operators come last.
+/// A simple query in which every name has its meaning. Only now is it known which columns the query uses and which order it wants,
+/// and this decides how the tables are read. So the operators come last, from `Planner.operators`.
+struct BoundQuery {
+    steps: Vec<JoinStep>,
+    /// `None` if the query does not group its rows.
+    groups: Option<Groups>,
+    having: Vec<Condition>,
+    /// How many values `Scope.used` has from FROM and WHERE, and how many with those of the groups.
+    used_by_rows: u64,
+    used_by_calls: u64,
+    distinct: bool,
+    columns: Vec<Bound>,
+    names: Vec<str>,
+    /// The result columns, and then what ORDER BY needs beyond them.
+    formulas: Vec<Formula>,
+    collations: Vec<Collation>,
+    /// For each formula, how many values `Scope.used` and `Scope.outer` had before it.
+    marks: Vec<(u64, u64)>,
+    keys: Vec<SortKey>,
+    matches: Vec<Option<u64>>,
+    /// The result columns, GROUP BY, and ORDER BY, for EXPLAIN.
+    text: str,
+    group_by: Vec<Expr>,
+    order_text: str,
+}
+
 fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, alone: bool, limit: Option<f64>, wanted: Vec<Option<EnumType>>) -> QueryPart fails { Refused } {
+    let bound = p.bind_query(query, order_by, alone, wanted)?
+    let (columns, names, matches) = (bound.columns.clone(), bound.names.clone(), bound.matches.clone())
+    QueryPart { plan: p.operators(move bound, limit)?, columns, names, matches, outer: [] }
+}
+
+/// Gives every name of the query its meaning. The current scope is that of the query.
+fn Planner.bind_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, alone: bool, wanted: Vec<Option<EnumType>>) -> BoundQuery fails { Refused } {
     let top = p.scopes.len() - 1
     // Every expression can use the aliases, except those of the result columns.
     let aliases: Vec<Alias> = []
     for column in query.columns { if column is .One { value, alias: .Some(alias), .. } { aliases.push(Alias { name: alias.text.clone(), value: value.clone() }) } }
     p.scopes[top].aliases = aliases.clone()
-    let steps = p.steps_of(query.from, query.where)?
+    p.scopes[top].inner_order = query.inner_order(order_by, alone)
+    let steps = p.steps_of(query.from, query.where, false)?
+    let used_by_rows = p.scopes[top].used.len()
     let results = expand(query.columns, p.scopes[top].tables)?
 
     let calls: Vec<Expr> = []
@@ -264,7 +325,13 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
     }
 
     p.scopes[top].aliases = []
-    let columns = p.given_all([p.bind(result.value)? for result in results], wanted)?
+    let marks: Vec<(u64, u64)> = []
+    let columns: Vec<Bound> = []
+    for result in results {
+        marks.push((p.scopes[top].used.len(), p.scopes[top].outer.len()))
+        columns.push(p.bind(result.value)?)
+    }
+    columns = p.given_all(columns, wanted)?
     p.scopes[top].aliases = aliases
     let names = [result.name.clone() for result in results]
     let formulas = formulas_of(columns)
@@ -278,6 +345,7 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
         if alone {
             if position.is_none() {
                 // What ORDER BY needs beyond the result goes after the result columns, and the sort takes it away.
+                marks.push((p.scopes[top].used.len(), p.scopes[top].outer.len()))
                 let bound = p.bind(term.value)?
                 position = .Some(formulas.len())
                 formulas.push(bound.formula.clone())
@@ -291,11 +359,49 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
         }
         matches.push(position)
     }
+    let order_text = commas(order_by)
+    let taken = std.mem.take(mut p.scopes[top].taken)
+    for key in taken {
+        marks.push((p.scopes[top].used.len(), p.scopes[top].outer.len()))
+        p.use_values(top, key.uses, key.outer)
+        keys.push(SortKey { position: formulas.len(), collation: key.value.collation(), descending: key.descending, nulls_first: key.nulls_first })
+        formulas.push(key.value.formula.clone())
+        collations.push(key.value.collation())
+        order_text = key.text.clone()
+    }
+    let text = std.text.join([result.text.clone() for result in results], ", ")
+    BoundQuery { steps, groups, having, used_by_rows, used_by_calls, distinct: query.distinct, columns, names, formulas, collations, marks, keys, matches, text, group_by: query.group_by.clone(), order_text }
+}
 
+/// What this query does to the ORDER BY of a query in its FROM. `alone` is false in a UNION or the like.
+fn Query.inner_order(query: Query, order_by: Vec<OrderTerm>, alone: bool) -> InnerOrder {
+    if query.has_groups() {
+        // The order can change what `group_concat` gives, the last digit of a sum, and the row that a column without an aggregate function shows.
+        let no_matter = query.group_by.is_empty() && query.columns.view_of().all { column => column is .One { value: .Function { name, .. }, .. } && ["count", "min", "max"].any { word => std.text.eq_ignore_ascii_case(word, name.text) } }
+        return if no_matter { .Drop } else { .Keep }
+    }
+    let one_source = if query.from is .Some(from) { from.has_one_source() } else { false }
+    if !order_by.is_empty() || !one_source { .Drop } else if alone && !query.distinct { .Take } else { .Keep }
+}
+
+/// Whether it makes one row from several.
+fn Query.has_groups(query: Query) -> bool {
+    let calls: Vec<Expr> = []
+    for column in query.columns { if column is .One { value, .. } { value.push_aggregates(mut calls) } }
+    !query.group_by.is_empty() || !calls.is_empty()
+}
+
+fn From.has_one_source(from: From) -> bool { from.joins.is_empty() && (if from.first is .Joined(inner) { inner.has_one_source() } else { true }) }
+
+/// The operators for a query, while its scope is still open. `limit` is only for estimates.
+fn Planner.operators(mut p: Planner, move bound: BoundQuery, limit: Option<f64>) -> Operator fails { Refused } {
+    let BoundQuery { steps, groups, having, used_by_calls, distinct, columns, formulas, collations, keys, text, group_by, order_text, .. } = move bound
+    let top = p.scopes.len() - 1
+    let width = columns.len()
     let order = RowOrder { keys: keys_in_row(keys, formulas), first_only: false, limit }
     let sorted = keys.is_empty()
     // DISTINCT, or a sort that no index can save, needs more rows than LIMIT says.
-    if query.distinct || !sorted && order.keys.is_empty() { order.limit = .None }
+    if distinct || !sorted && order.keys.is_empty() { order.limit = .None }
     let plan: Operator = if move groups is .Some(groups) {
         // If ORDER BY has only columns of GROUP BY, the groups can come in this order.
         if groups.sort_as(order.keys) { sorted = true }
@@ -303,18 +409,17 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
         if p.scopes[top].used.len() == used_by_calls { groups.find_best(p.scopes[top].first) }
         // The steps after the groups use the keys and what was bound last: HAVING, the result columns, and ORDER BY.
         let after = p.scopes[top].used.view_of()[used_by_calls..].to_vec()
-        p.group(move steps, move groups, query.group_by, after)?.filter(having)
+        p.group(move steps, move groups, group_by, after)?.filter(having)
     } else {
         let (rows, in_order) = p.join_steps(move steps, order)?
         if in_order { sorted = true }
         rows
     }
     if sorted { formulas.truncate(width) }
-    plan = plan.project(formulas, std.text.join([result.text.clone() for result in results], ", "))
+    plan = plan.project(formulas, text)
     collations.truncate(width)
-    if query.distinct { plan = plan.distinct(collations) }
-    if !sorted { plan = plan.sort(keys, width, commas(order_by)) }
-    QueryPart { plan, columns, names, matches, outer: [] }
+    if distinct { plan = plan.distinct(collations) }
+    if sorted { plan } else { plan.sort(keys, width, order_text) }
 }
 
 /// The same keys with the positions of their columns in the whole row. None if a key is not just a column.
@@ -373,10 +478,10 @@ fn Planner.groups(mut p: Planner, group_by: Vec<Expr>, results: Vec<ResultItem>,
         let word = std.text.ascii_lower_str(name.text)
         let function = aggregate_named(word, arguments.len())?
         if distinct && arguments.len() != 1 { fail Refused { reason: "DISTINCT aggregates must have exactly one argument" } }
-        let (used, used_outer) = (p.scopes[top].used.len(), p.scopes[top].outer.len())
+        let (named, used_outer) = (p.scopes[top].named, p.scopes[top].outer.len())
         let inputs = p.bind_all(arguments)?
         // SQLite computes `(SELECT sum(outer_table.x) FROM inner_table)` over the rows of the outer query.
-        if p.scopes[top].outer.len() > used_outer && p.scopes[top].used.len() == used { fail not_yet("$text over the rows of an outer query") }
+        if p.scopes[top].outer.len() > used_outer && p.scopes[top].named == named { fail not_yet("$text over the rows of an outer query") }
         let keeps = function == .Min || function == .Max
         if !keeps && function != .Count { for input in inputs { no_enum(input, call)? } }
         let collation = if inputs.is_empty() { Collation.Binary } else { inputs[0].collation() }
@@ -460,7 +565,9 @@ fn Expr.push_aggregates(expr: Expr, mut calls: Vec<Expr>) {
 /// Plans the rows that UPDATE or DELETE changes. Their rowid is the last value. The scope of the table stays open.
 pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, indexing: Indexing, where: Option<Expr>) -> Operator fails { Refused } {
     p.scopes.push(Scope.new(0))
-    let steps = p.steps_of(.Some(From { first: .Table { name: table.clone(), alias: alias.clone(), indexing: indexing.clone() }, joins: [] }), where)?
+    // Only a real table can change, so WITH gives this name no other meaning.
+    let steps: Vec<JoinStep> = [p.table(table, alias, indexing)?]
+    p.place_where(mut steps, where)?
     p.scopes[0].used.push(p.end() - 1)
     p.join_steps(move steps, RowOrder.any())?.0
 }
@@ -526,7 +633,8 @@ fn number_of_column(term: Expr, clause: str, width: u64) -> Option<u64> fails { 
 fn Planner.same_column(mut p: Planner, term: Expr, columns: Vec<Bound>) -> Option<u64> {
     if term is .Collate { value, .. } { return p.same_column(value, columns) }
     let open = p.scopes.len()
-    let bound = try { p.bind(term)? } catch { Refused { .. } => { p.scopes.truncate(open); return .None } }
+    let (names, views) = (p.names.clone(), p.views.len())
+    let bound = try { p.bind(term)? } catch { Refused { .. } => { p.scopes.truncate(open); p.names = names; p.views.truncate(views); return .None } }
     for i in 0..columns.len() { if columns[i].formula == bound.formula { return .Some(i) } }
     .None
 }

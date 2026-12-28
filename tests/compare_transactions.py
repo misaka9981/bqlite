@@ -47,7 +47,8 @@ NOT_NOW = ("somebody else is changing the file", "changed the file after this tr
 FREE = 1000000
 CONFLICT = "Please try again"
 # What the changes must do sometimes. See `History.count`.
-KINDS = ("RETURNING shows a row", "RETURNING has a query", "a statement without BEGIN has RETURNING", "RETURNING shows nothing, because the statement fails", "DO NOTHING skips a row", "DO UPDATE changes a row")
+KINDS = ("RETURNING shows a row", "RETURNING has a query", "a statement without BEGIN has RETURNING", "RETURNING shows nothing, because the statement fails", "DO NOTHING skips a row", "DO UPDATE changes a row",
+         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped")
 
 
 class Step:
@@ -113,7 +114,7 @@ class Step:
         """What is different in SQLite, or an empty text."""
         sql = self.for_sqlite(self.free_rowid(db), db)
         lines, error = self.answer_of(db, sql)
-        same = lines == self.rows and bool(error) == bool(self.error) and self.error.startswith(error)
+        same = lines == self.rows and bool(error) == bool(self.error) and self.error.replace("there is no table ", "no such table: ").startswith(error)
         return "" if same else f"{sql}\n    bqlite:  {self.rows} {self.error}\n    sqlite3: {lines} {error}"
 
     def free_rowid(self, db):
@@ -134,7 +135,7 @@ class Step:
 def in_rowid_order(sql):
     """bqlite changes rows in the order of their rowids. SQLite can take the order of an index, and then OR IGNORE can skip another row,
     or a query in RETURNING counts something else."""
-    return re.sub(r"^(UPDATE (?:OR \w+ )?\w+|DELETE FROM \w+) (SET|WHERE)", r"\1 NOT INDEXED \2", sql)
+    return re.sub(r"^((?:WITH .*\) )?(?:UPDATE (?:OR \w+ )?\w+|DELETE FROM \w+)) (SET|WHERE)", r"\1 NOT INDEXED \2", sql)
 
 
 class Transaction:
@@ -233,6 +234,8 @@ class Generator:
         yield f"CREATE TABLE c(id INTEGER PRIMARY KEY, token INT UNIQUE, p INT{pick(['', ' NOT NULL'])} REFERENCES p{action()}{deferred}, b INT CHECK (b < {9 * self.width}))"
         yield f"CREATE TABLE k(token INT UNIQUE, x INT, y TEXT{pairs})"
         yield from self.indexes
+        yield f"CREATE VIEW above AS SELECT id, token, a, name FROM p WHERE a > {self.number() // 2}"
+        yield "CREATE VIEW many(b, n) AS SELECT b, count(*) FROM c GROUP BY b"
         for table in TABLES:
             for _ in range(self.rng.randint(0, 6 * self.width)):
                 yield self.insert(table, "OR IGNORE ", explicit=True).sql
@@ -284,7 +287,24 @@ class Generator:
             f"{text} = {text_value}", f"{text} >= {text_value}", f"{text} = {text_value} AND {number} < {low}", "1",
         ])  # fmt: skip
 
+    def with_or_view(self):
+        """A query that reads its tables through a name."""
+        table, low = self.rng.choice(TABLES), self.number()
+        number, where = {"p": "a", "c": "b", "k": "x"}[table], self.condition(table)
+        if self.rng.random() < 0.3:
+            # It shows each row that its rounds find, so a change that it does not notice makes the answer wrong.
+            return Step("WITH RECURSIVE w(i, a) AS (SELECT 0, NULL UNION ALL SELECT i + 1, p.a FROM w LEFT JOIN p ON p.id = w.i + 1 WHERE i < 8) SELECT * FROM w")
+        return Step(self.rng.choice([
+            f"SELECT * FROM above WHERE id = {self.rowid()}", f"SELECT * FROM above WHERE a BETWEEN {low} AND {low + 2}", "SELECT count(*), max(a) FROM above", f"SELECT * FROM many WHERE b = {low}", "SELECT * FROM changing",
+            f"SELECT c.id, above.a FROM c LEFT JOIN above ON above.id = c.p WHERE c.b > {low}",
+            f"WITH w AS (SELECT rowid AS r, {number} AS n FROM {table} WHERE {where}) SELECT * FROM w", f"WITH w(r, n) AS (SELECT rowid, {number} FROM {table} WHERE {where}) SELECT * FROM w WHERE r > (SELECT min(r) FROM w)",
+            f"WITH RECURSIVE w(x, d) AS (SELECT {low}, 0 UNION SELECT p.a, d + 1 FROM w JOIN c ON c.b = w.x JOIN p ON p.id = c.p WHERE d < 3) SELECT * FROM w",
+            f"WITH RECURSIVE w(x, d) AS (SELECT {number}, 0 FROM {table} WHERE {where} UNION SELECT k.x + 1, d + 1 FROM w JOIN k ON k.x = w.x WHERE d < 3) SELECT count(*), sum(x) FROM w",
+        ]))  # fmt: skip
+
     def select(self):
+        if self.rng.random() < 0.25:
+            return self.with_or_view()
         table = self.rng.choice(TABLES)
         number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
         where = self.condition(table)
@@ -306,19 +326,24 @@ class Generator:
         if kind < 0.45:
             return self.insert(table)
         where = self.condition(table) if self.rng.random() < 0.4 else f"rowid = {self.rowid()}"
-        if kind < 0.65:
+        if kind < 0.60:
             return Step(f"DELETE FROM {table} WHERE {where}{self.returning()}")
+        if kind < 0.65:
+            other = self.rng.choice(TABLES)
+            query = self.rng.choice([f"WITH w(x) AS (SELECT rowid FROM {other} WHERE {self.condition(other)})", f"WITH RECURSIVE w(x) AS (SELECT {self.rowid()} UNION SELECT c.p FROM w JOIN c ON c.id = w.x WHERE c.p > 0)"])
+            return Step(f"{query} {self.rng.choice([f'DELETE FROM {table}', f'UPDATE {table} SET token = -token'])} WHERE rowid IN (SELECT x FROM w)")
         words = self.rng.choice(["", "", "", "OR REPLACE ", "OR IGNORE "])
         number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
         value = self.rowid() if table == "c" else self.name()
         change = self.rng.choice([
             f"{number} = {number} + 1", f"{number} = {self.number()}", f"{text} = {value}", f"{text} = {value}, {number} = {self.number()}",
-            f"rowid = {self.rowid()}", "rowid = rowid + 1", f"{number} = (SELECT count(*) FROM c WHERE {self.condition('c')})", f"{number} = (SELECT max(rowid) FROM k) % {9 * self.width}",
+            f"rowid = {self.rowid()}", "rowid = rowid + 1", f"{number} = (SELECT count(*) FROM c WHERE {self.condition('c')})", f"{number} = (SELECT max(rowid) FROM k) % {9 * self.width}", f"{number} = (SELECT count(*) FROM above)",
         ])  # fmt: skip
         return Step(f"UPDATE {words}{table} SET {change} WHERE {where}{self.returning()}")
 
     def change_list(self):
-        return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more", "ANALYZE", "ANALYZE"]))
+        return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more", "ANALYZE", "ANALYZE",
+                                     f"CREATE VIEW IF NOT EXISTS changing AS SELECT id, a FROM p WHERE a > {self.number()}", "CREATE VIEW IF NOT EXISTS changing(r) AS SELECT rowid FROM k", "DROP VIEW IF EXISTS changing"]))
 
 
 class History:
@@ -355,7 +380,12 @@ class History:
         check(False, f"{what}. The history with seed {self.seed} is in {file}", *details)
 
     def count(self, transaction, step):
-        """Counts what a step with RETURNING or ON CONFLICT did."""
+        """Counts what a step with a WITH, a view, RETURNING, or ON CONFLICT did."""
+        self.seen["a view gives rows"] += bool(step.rows) and bool(re.search("FROM (above|many|changing)", step.sql))
+        self.seen["a WITH gives rows"] += bool(step.rows) and step.sql.startswith("WITH")
+        self.seen["a WITH reads its own name"] += "UNION SELECT" in step.sql and not step.error
+        self.seen["a WITH before a change"] += step.sql.startswith("WITH") and "FROM w)" in step.sql and " SELECT * FROM w" not in step.sql and not step.error
+        self.seen["a view is created or dropped"] += " VIEW " in step.sql and not step.error
         if " RETURNING " not in step.sql:
             return
         shown = [line.split("|")[1] for line in step.rows if line.startswith("new|")]

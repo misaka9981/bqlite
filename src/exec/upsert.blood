@@ -86,7 +86,7 @@ fn Planner.ready_update(mut p: Planner, schema: Schema, update: ConflictUpdate) 
     let excluded = Scope.new(0)
     excluded.add_table("excluded", schema)
     // SQLite compares the values of `excluded` without the type and the collation of their columns.
-    for name in ["rowid", "oid", "_rowid_"] { excluded.tables[0].columns.push(ScopeColumn { name: name.clone(), affinity: .None, collation: .None, labels: .None, at: schema.columns.len() }) }
+    for name in ["rowid", "oid", "_rowid_"] { excluded.tables[0].columns.push(ScopeColumn { name: name.clone(), affinity: .None, collation: .None, labels: .None, value: .At(schema.columns.len()) }) }
     for column in mut excluded.tables[0].columns { column.affinity = .None; column.collation = .None }
     // A name without a table means the inner scope.
     let there = Scope.new(excluded.end)

@@ -56,6 +56,12 @@ pub fn Catalog.read_statistics(mut catalog: Catalog, mut pager: Pager, statement
     defer { pager.concurrent = concurrent }
     // A name that stands there for another reason only costs a few pages.
     let text = std.text.ascii_lower_str("$statement")
+    // A view reads its own tables, and maybe other views.
+    let views = [listed.clone() for listed in catalog.list if listed.kind == "view"]
+    while (views.find_index { view => text.contains(std.text.ascii_lower_str(view.name)) }) is .Some(at) {
+        text.push(" ${std.text.ascii_lower_str(views[at].sql)}")
+        let _ = views.try_remove(at)
+    }
     try {
         let .Some(table) = catalog.statistics_table()? else { return }
         let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
@@ -130,6 +136,8 @@ enum Replaces { Everything, Table(str), Index(str) }
 pub fn Catalog.analysis(catalog: Catalog, name: Option<Name>) -> Analysis fails { Refused } {
     if name is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, "main") {
         if catalog.find_listed("index", wanted.text) is .Some(index) { return Analysis { tables: [catalog.open(index.table)?], replaces: .Index(index.name) } }
+        // A view has no rows of its own. SQLite counts nothing then, and says nothing.
+        if catalog.find_listed("view", wanted.text) is .Some(view) { return Analysis { tables: [], replaces: .Table(view.name) } }
         let table = catalog.open(wanted.text)?
         return Analysis { replaces: .Table(table.schema.name.clone()), tables: [table] }
     }

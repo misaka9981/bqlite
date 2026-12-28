@@ -42,6 +42,8 @@ fn Blocks.row_mut<T>(mut rows: Blocks<T>, i: u64) -> [T] {
 /// Moves the values of a row into the list. The first row says how many there are.
 fn Blocks.add_row(mut rows: Blocks<Value>, mut row: Vec<Value>) {
     if rows.blocks.is_empty() { rows.width = row.len() }
+    // The one row of a query without FROM has no values, but it is a row.
+    if row.is_empty() { rows.blocks.push([]) }
     for i in 0..row.len() { rows.push(std.mem.replace(mut row[i], .Unread)) }
 }
 

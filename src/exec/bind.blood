@@ -15,11 +15,13 @@ pub struct Bound {
     labels: Option<EnumType>,
     /// The position in the SQL text, if this is a text in quotes. It can still become a label.
     literal: Option<u64>,
+    /// Whether a column stands here. Its formula can be more than a position, because the query behind the name can compute it.
+    named: bool,
 }
 
 /// A formula without affinity and collation, like most formulas.
 fn plain(move formula: Formula, parts: [Bound]) -> Bound {
-    let bound = Bound { formula, affinity: .None, chosen: .None, declared: .None, labels: .None, literal: .None }
+    let bound = Bound { formula, affinity: .None, chosen: .None, declared: .None, labels: .None, literal: .None, named: false }
     // A COLLATE inside counts for the whole expression. The leftmost one wins.
     for part in parts { if bound.chosen.is_none() { bound.chosen = part.chosen } }
     bound
@@ -104,7 +106,7 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             let v = items[0].clone()
             items = items.view_of()[1..].to_vec()
             // As in SQLite, `x IN (5)` is `x = 5`, so the collation of the one constant counts. Else only the left side decides.
-            if items.len() == 1 && items[0].formula.is_constant() {
+            if items.len() == 1 && !items[0].named && items[0].formula.is_constant() {
                 items[0].affinity = .None
                 return plain(.Compare { op: .Equal, left: v.formula.clone(), right: items[0].formula.clone(), rule: rule_for(v, items[0]) }, [v, items[0].clone()])
             }

@@ -8,10 +8,14 @@ pub enum Statement {
     Insert(Insert),
     Update(Update),
     Delete(Delete),
+    /// An INSERT, UPDATE, or DELETE with `WITH` before it. A SELECT has its own in `Select.with`.
+    With { tables: Vec<CommonTable>, change: Statement },
     CreateTable(CreateTable),
     CreateIndex(CreateIndex),
+    CreateView(CreateView),
     DropTable { name: Name, if_exists: bool },
     DropIndex { name: Name, if_exists: bool },
+    DropView { name: Name, if_exists: bool },
     /// `CREATE TYPE name AS ENUM (...)`. The labels are in their order.
     CreateEnum { name: Name, labels: Vec<str> },
     CreateDomain(CreateDomain),
@@ -122,12 +126,29 @@ pub enum BinaryOp {
 
 /// A whole query: one part, or several with `UNION` and the like between them.
 pub struct Select {
+    pub with: Vec<CommonTable>,
     pub first: SelectPart,
     /// The rows so far are combined with each part in turn, from left to right.
     pub rest: Vec<Compound>,
     pub order_by: Vec<OrderTerm>,
     pub limit: Option<Limit>,
 }
+
+/// `name(columns) AS (query)` after WITH: a name for a query, for this statement only. In SQLite it is a common table expression.
+/// The word RECURSIVE is not in the tree, because it changes nothing: a query that reads its own name is recursive.
+pub struct CommonTable {
+    pub name: Name,
+    /// Empty if the columns keep the names that the query gives them.
+    pub columns: Vec<Name>,
+    pub hint: Hint,
+    pub select: Select,
+    /// How often the rest of the statement reads this name. Reads inside its own query do not count.
+    pub uses: u64,
+}
+
+/// `AS MATERIALIZED` asks to compute the rows once and to keep them, and `AS NOT MATERIALIZED` asks not to do that.
+@derive(Copy, Eq)
+pub enum Hint { None, Keep, DoNotKeep }
 
 pub struct Compound { pub op: CompoundOp, pub part: SelectPart }
 
@@ -343,6 +364,17 @@ pub struct CreateIndex {
     pub sql: str,
 }
 
+/// A query with a name that stays in the file.
+pub struct CreateView {
+    pub name: Name,
+    pub if_not_exists: bool,
+    /// Empty if the columns keep the names that the query gives them.
+    pub columns: Vec<Name>,
+    pub select: Select,
+    /// The text to store in the list of tables, byte for byte as sqlite3 stores it.
+    pub sql: str,
+}
+
 // --- A tree back into SQL text, with every parenthesis written out ---
 
 impl Show for Name {
@@ -408,7 +440,7 @@ pub fn BinaryOp.symbol(op: BinaryOp) -> str {
 
 impl Show for Select {
     fn show(x: Self, mut s: str) {
-        s.push("${x.first}")
+        s.push("${with(x.with)}${x.first}")
         for compound in x.rest {
             s.push(" ${compound.op} ${compound.part}")
         }
@@ -416,6 +448,18 @@ impl Show for Select {
         if x.limit is .Some(limit) { s.push(" LIMIT ${limit.count}${after(" OFFSET ", limit.offset)}") }
     }
 }
+
+fn with(tables: Vec<CommonTable>) -> str { if tables.is_empty() { "" } else { "WITH ${commas(tables)} " } }
+
+impl Show for CommonTable {
+    fn show(x: Self, mut s: str) {
+        let hint = match x.hint { .None => "", .Keep => "MATERIALIZED ", .DoNotKeep => "NOT MATERIALIZED " }
+        s.push("${x.name}${in_parentheses(x.columns)} AS $hint(${x.select})")
+    }
+}
+
+/// `(a, b)`, or nothing if there are no names.
+fn in_parentheses(names: Vec<Name>) -> str { if names.is_empty() { "" } else { "(${commas(names)})" } }
 
 impl Show for CompoundOp {
     fn show(x: Self, mut s: str) { s.push(match x { .Union => "UNION", .UnionAll => "UNION ALL", .Intersect => "INTERSECT", .Except => "EXCEPT" }) }
@@ -482,16 +526,18 @@ impl Show for Statement {
         s.push(match x {
             .Select(select) => "$select",
             .Insert(i) => {
-                let columns = if i.columns.is_empty() { "" } else { "(${commas(i.columns)})" }
                 let rows = if i.rows is .Some(select) { "$select" } else { "DEFAULT VALUES" }
-                "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}$columns $rows${std.text.join([" $clause" for clause in i.conflicts], "")}${returning(i.returning)}"
+                "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}${in_parentheses(i.columns)} $rows${std.text.join([" $clause" for clause in i.conflicts], "")}${returning(i.returning)}"
             }
             .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)}${u.indexing} SET ${commas(u.set)}${after(" WHERE ", u.where)}${returning(u.returning)}",
             .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${d.indexing}${after(" WHERE ", d.where)}${returning(d.returning)}",
+            .With { tables, change } => "${with(tables)}$change",
             .CreateTable(t) => "$t",
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
+            .CreateView(v) => "CREATE VIEW ${flag("IF NOT EXISTS ", v.if_not_exists)}${v.name}${in_parentheses(v.columns)} AS ${v.select}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
             .DropIndex { name, if_exists } => "DROP INDEX ${flag("IF EXISTS ", if_exists)}$name",
+            .DropView { name, if_exists } => "DROP VIEW ${flag("IF EXISTS ", if_exists)}$name",
             .CreateEnum { name, labels } => "CREATE TYPE $name AS ENUM (${std.text.join([quoted(label, "'") for label in labels], ", ")})",
             .CreateDomain(d) => "CREATE DOMAIN ${d.name} AS ${d.base}${after(" DEFAULT ", d.default)}${flag(" NOT NULL", d.not_null)}${std.text.join([" $check" for check in d.checks], "")}",
             .AddLabel { name, label, if_not_exists } => "ALTER TYPE $name ADD VALUE ${flag("IF NOT EXISTS ", if_not_exists)}${quoted(label, "'")}",

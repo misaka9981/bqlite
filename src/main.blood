@@ -100,6 +100,7 @@ fn describe_statements(sql: str) -> str {
             if statement is .Some(statement) { answer.push("$statement;\n") }
             if statement is .Some(.CreateTable(create)) { answer.push("-- stored as: ${create.sql}\n") }
             if statement is .Some(.CreateIndex(create)) { answer.push("-- stored as: ${create.sql}\n") }
+            if statement is .Some(.CreateView(create)) { answer.push("-- stored as: ${create.sql}\n") }
         } catch {
             Refused { reason } => answer.push("error: $reason\n"),
         }
@@ -109,7 +110,7 @@ fn describe_statements(sql: str) -> str {
 
 const HELP: str = r#"Type SQL, and end each statement with ; as in: SELECT * FROM people;
 A line that starts with a dot is a command of this shell:
-  .tables       show the names of the tables
+  .tables       show the names of the tables and views
   .schema       show the CREATE statements that made this database
   .nullvalue X  print X for NULL, which is empty otherwise
   .stats        show how many pages were used since the last .stats
@@ -422,7 +423,7 @@ fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys
         defer { if alone { shell.session.pager.rollback() } }
         for listed in read_catalog(mut shell.session.pager)?.list {
             if command == ".schema" && !listed.sql.is_empty() { answer.push("${listed.sql};\n") }
-            if command == ".tables" && listed.kind == "table" { answer.push("${listed.name}\n") }
+            if command == ".tables" && (listed.kind == "table" || listed.kind == "view") { answer.push("${listed.name}\n") }
         }
     } else {
         fail Refused { reason: "there is no command $command. To see all commands, run: .help" }
@@ -621,7 +622,7 @@ fn plan_parsed(mut pager: Pager, mut known: Known, statement: Statement, shape: 
 /// Whether the statement can choose how to read a table. INSERT with VALUES cannot, and it must stay fast.
 fn Statement.reads_tables(statement: Statement) -> bool {
     match statement {
-        .Select(_) | .ExplainAnalyze(_) | .Update(_) | .Delete(_) => true,
+        .Select(_) | .ExplainAnalyze(_) | .Update(_) | .Delete(_) | .With { .. } => true,
         .Insert(insert) => insert.rows is .Some(select) && select.first is .Query(_),
         .Explain(inner) => inner.reads_tables(),
         _ => false,

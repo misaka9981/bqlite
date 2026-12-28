@@ -25,6 +25,7 @@ fn Writer.new() -> Writer { Writer { tables: [], keys: [], unmet: Map.new(), ups
 /// Opens a table for changes. Refuses it if bqlite cannot keep one of its rules.
 /// A table to drop needs only the keys that other tables have to it.
 fn Planner.writer(mut p: Planner, name: str, to_drop: bool) -> Writer fails { Refused } {
+    if p.catalog.find_view(name)?.is_some() { fail Refused { reason: "cannot modify $name because it is a view" } }
     let table = p.catalog.open(name)?
     table.check_writable()?
     let w = Writer.new()

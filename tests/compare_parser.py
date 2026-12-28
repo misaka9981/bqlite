@@ -28,7 +28,7 @@ PUBLIC_QUERIES = 154_705
 # What bqlite refuses, although SQLite reads it. The message must name the part.
 UNSUPPORTED = "bqlite does not support "
 # Only these may be refused in the public files.
-UNSUPPORTED_IN_PUBLIC = {"views and triggers", "temporary tables and views", "REINDEX"}
+UNSUPPORTED_IN_PUBLIC = {"triggers", "temporary tables and views", "REINDEX"}
 
 # --- The two readers ---
 
@@ -46,7 +46,7 @@ def parse(bqlite, texts):
 
 
 def printed(answer):
-    """(the SQL that bqlite printed, the text it would store for a table or an index)"""
+    """(the SQL that bqlite printed, the text it would store for a table, an index, or a view)"""
     sql, _, stored = answer.partition("\n-- stored as: ")
     return sql.removesuffix("\n").removesuffix(";"), stored.removesuffix("\n")
 
@@ -201,6 +201,17 @@ SELECT a FROM t UNION ALL SELECT a FROM u EXCEPT SELECT 1 INTERSECT SELECT 2 UNI
 VALUES (1, 'a'), (2, 'b')
 SELECT (SELECT max(a) FROM u), EXISTS (SELECT 1 FROM u WHERE u.a = t.a), NOT EXISTS (SELECT 1 WHERE 0), (VALUES (3)) FROM t
 SELECT ((SELECT 1) + 1) * 2, (((1)))
+WITH x AS (SELECT 1) SELECT * FROM x
+WITH x(k, "l l") AS (VALUES (1, 2), (3, 4)), y AS MATERIALIZED (SELECT k + 1 AS m FROM x), 'z' AS NOT MATERIALIZED (SELECT * FROM y) SELECT * FROM z, x AS q ORDER BY 1, 2 LIMIT 3
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9 ORDER BY 1 DESC LIMIT 5 OFFSET 1) SELECT i, (WITH n AS (SELECT 7 AS j) SELECT j FROM n) FROM n
+SELECT * FROM (WITH x AS (SELECT a FROM t) SELECT * FROM x UNION SELECT 9 ORDER BY 1), (WITH y AS (SELECT 2) VALUES (3))
+SELECT a IN (WITH x AS (SELECT 1) SELECT * FROM x), EXISTS (WITH x AS (SELECT 1) SELECT * FROM x WHERE 0) FROM t
+EXPLAIN QUERY PLAN WITH x AS (SELECT 1) SELECT 1
+WITH x AS (SELECT 3 AS materialized) INSERT INTO t(a) SELECT * FROM x RETURNING a
+WITH x AS (SELECT 1) INSERT INTO t(a) WITH y AS (SELECT * FROM x) SELECT * FROM y
+WITH x AS (SELECT 1) REPLACE INTO w SELECT * FROM x
+WITH x AS (SELECT 1 AS i) UPDATE t SET d = (SELECT i FROM x) WHERE a IN x
+WITH x(i) AS (SELECT 9) DELETE FROM t WHERE a IN (SELECT i FROM x)
 EXPLAIN QUERY PLAN SELECT 1
 INSERT INTO t VALUES (10, 'x', 1, 2)
 INSERT INTO t(a, "b") SELECT a, e FROM u WHERE a > 1 ORDER BY a LIMIT 1
@@ -272,6 +283,13 @@ ANALYZE
 ANALYZE t
 ANALYZE "i1"
 create unique  index IF NOT EXISTS i2 on u ( e ) where e is not null  
+create  view  v1 as select a, b FROM t  -- the end
+CREATE VIEW /* one */ IF NOT EXISTS "v 2" /* two */ ( "x y" , z ) AS WITH q AS (SELECT * FROM v1) SELECT * FROM q /* three */
+CREATE VIEW IF NOT EXISTS v1 AS SELECT 'another'
+CREATE VIEW v3 AS VALUES (1), (2)
+SELECT * FROM "v 2", v3 WHERE z > '' ORDER BY 1, 2, 3
+DROP VIEW v3
+DROP VIEW IF EXISTS v3
 DROP INDEX i1
 DROP INDEX IF EXISTS i1
 DROP TABLE a1
@@ -381,11 +399,35 @@ SELECT * FROM t INDEXED i1
 SELECT * FROM t INDEXED BY
 ANALYZE 5
 ANALYZE t, u
+WITH SELECT 1
+WITH x SELECT 1
+WITH x AS SELECT 1
+WITH recursive AS (SELECT 5) SELECT * FROM recursive
+WITH x AS () SELECT 1
+WITH x() AS (SELECT 1) SELECT 1
+WITH x(a b) AS (SELECT 1) SELECT 1
+WITH x AS (SELECT 1),
+WITH x AS (SELECT 1)
+WITH x AS (SELECT 1), SELECT 1
+WITH x AS MATERIALIZED SELECT 1
+WITH x AS NOT (SELECT 1) SELECT 1
+WITH x AS (DELETE FROM t) SELECT 1
+WITH x AS (SELECT 1) CREATE TABLE z(a)
+WITH x AS (SELECT 1) WITH y AS (SELECT 1) SELECT 1
+SELECT 1 UNION WITH x AS (SELECT 1) SELECT 1
+CREATE VIEW z
+CREATE VIEW z AS
+CREATE VIEW z(a) SELECT 1
+CREATE VIEW z() AS SELECT 1
+CREATE VIEW z AS DELETE FROM t
+CREATE VIEW z AS (SELECT 1)
+CREATE UNIQUE VIEW z AS SELECT 1
+DROP VIEW
+DROP VIEW IF NOT EXISTS z
 """
 
 # bqlite refuses each of these and names the part. SQLite can read all of them.
 KNOWN_UNSUPPORTED = r"""
-WITH x AS (SELECT 1) SELECT * FROM x
 SELECT (1, 2) = (1, 2)
 SELECT ?
 SELECT :name
@@ -404,7 +446,7 @@ UPDATE t SET (a, b) = (1, 2)
 UPDATE t SET a = 1 FROM u
 CREATE TABLE z AS SELECT 1
 CREATE TEMP TABLE z(a)
-CREATE VIEW v AS SELECT 1
+CREATE TEMP VIEW v AS SELECT 1
 CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END
 CREATE VIRTUAL TABLE v USING fts5(a)
 CREATE INDEX i ON t(a + 1)
@@ -493,6 +535,11 @@ INSERT INTO k({0}) VALUES (1)
 UPDATE k SET {0} = 1
 DELETE FROM {0}
 DROP TABLE {0}
+WITH {0} AS (SELECT 1) SELECT 1
+WITH z({0}) AS (SELECT 1) SELECT 1
+CREATE VIEW {0} AS SELECT 1
+CREATE VIEW z({0}) AS SELECT 1
+DROP VIEW {0}
 SELECT CAST(1 AS {0})
 SELECT 1 COLLATE {0}""".split("\n")
 
@@ -512,6 +559,7 @@ OTHER_REFUSALS = [
     "unknown join type",
     "unknown table option",
     "all VALUES must have the same number of terms",
+    "duplicate WITH table name",
     "hex literal too big",
     # ESCAPE after GLOB.
     "wrong number of arguments to function",

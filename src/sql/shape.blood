@@ -67,12 +67,12 @@ fn Statement.for_all_literals(statement: Statement, literals: Vec<Value>) -> Opt
 
 fn Taker.statement(mut taker: Taker, statement: Statement) -> Option<Statement> {
     match statement {
-        .Select(Select { first: .Query(query), rest, order_by, limit: .None }) if rest.is_empty() && order_by.is_empty() => {
+        .Select(Select { with, first: .Query(query), rest, order_by, limit: .None }) if with.is_empty() && rest.is_empty() && order_by.is_empty() => {
             if query.distinct || !query.group_by.is_empty() || query.having.is_some() { return .None }
             let .Some(From { first: .Table { .. }, joins }) = query.from else { return .None }
             if !joins.is_empty() || !are_plain(query.columns) { return .None }
             let where = taker.condition(query.where)?
-            .Some(.Select(Select { first: .Query(Query { where, ..query.clone() }), rest: [], order_by: [], limit: .None }))
+            .Some(.Select(Select { with: [], first: .Query(Query { where, ..query.clone() }), rest: [], order_by: [], limit: .None }))
         }
         .Update(update) if are_plain(update.returning) => {
             let set: Vec<Assignment> = []

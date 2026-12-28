@@ -1,6 +1,15 @@
 namespace bqlite
 
 // FROM and WHERE: which tables to read in which order, and where each condition runs.
+//
+// A query in FROM, a view, and a name of WITH are all the same here: a query with a name. If it only picks rows and columns, its
+// tables join the outer query directly, as if somebody had written them there:
+//
+//   SELECT name FROM (SELECT * FROM people WHERE age > 17) WHERE id = 5
+//   SELECT name FROM people WHERE age > 17 AND id = 5
+//
+// Now the condition from outside can use an index of `people`. SQLite calls this flattening. A query with DISTINCT, GROUP BY, an
+// aggregate function, LIMIT, or UNION is not flattened. It is computed alone, and the conditions from outside look at its rows.
 
 /// One table of FROM, or something that stands in its place.
 struct JoinStep {
@@ -49,19 +58,27 @@ fn Condition.is_alone(condition: Condition, first: u64, end: u64) -> bool { cond
 
 /// Reads FROM and WHERE, and adds the tables to the current scope. Without FROM there is one empty row.
 /// How each table is read is decided later, by `Planner.join_steps`, when it is known which values the query uses.
-fn Planner.steps_of(mut p: Planner, from: Option<From>, where: Option<Expr>) -> Vec<JoinStep> fails { Refused } {
+/// `can_miss` says that an outer join around all of this can put NULLs in the place of its rows.
+fn Planner.steps_of(mut p: Planner, from: Option<From>, where: Option<Expr>, can_miss: bool) -> Vec<JoinStep> fails { Refused } {
     let steps: Vec<JoinStep> = []
-    let on: Vec<(u64, Expr)> = []
+    let on: Vec<On> = []
     if from is .Some(tables) {
-        p.add_sources(tables, mut steps, mut on)?
+        p.add_sources(tables, mut steps, mut on, can_miss)?
     } else {
         let end = p.end()
         steps.push(JoinStep { kind: .Inner, source: .Rows(Operator.values(end, [[]])), first: end, end, outer: [], inside: [], above: [] })
     }
-    for (step, expr) in on { for condition in move p.conditions(expr)? { place_on(mut steps, step, move condition)? } }
+    for On { step, is_outer, condition } in on { for part in move p.conditions(condition)? { place_on(mut steps, step, is_outer, move part)? } }
+    p.place_where(mut steps, where)?
+    steps
+}
+
+/// A condition after ON, and the step and the kind of its join. It is read when all tables are there.
+struct On { step: u64, is_outer: bool, condition: Expr }
+
+fn Planner.place_where(mut p: Planner, mut steps: Vec<JoinStep>, where: Option<Expr>) fails { Refused } {
     let last = steps.len() - 1
     if where is .Some(expr) { for condition in move p.conditions(expr)? { place_condition(mut steps, last, move condition) } }
-    steps
 }
 
 /// Splits `a AND b AND c`, because each part can run at another place.
@@ -80,8 +97,7 @@ fn Planner.conditions(mut p: Planner, expr: Expr) -> Vec<Condition> fails { Refu
 // --- Where a condition runs ---
 
 /// Places a condition after ON, which belongs to the join of this step.
-fn place_on(mut steps: Vec<JoinStep>, step: u64, move condition: Condition) fails { Refused } {
-    let is_outer = steps[step].kind != .Inner && steps[step].kind != .Cross
+fn place_on(mut steps: Vec<JoinStep>, step: u64, is_outer: bool, move condition: Condition) fails { Refused } {
     if condition.needs() > steps[step].end {
         for s in steps { if is_outer || s.kind == .Right || s.kind == .Full { fail Refused { reason: "ON clause references tables to its right: ${condition.text}" } } }
     }
@@ -106,23 +122,53 @@ fn place_condition(mut steps: Vec<JoinStep>, last: u64, move condition: Conditio
 
 // --- The plan ---
 
+/// How many steps can be joined at once, as in SQLite. A set of steps is one number, with one bit for each.
+const MOST_STEPS: u64 = 64
+
 /// Joins the steps in the best order that `JoinSearch` finds. Every name of the query must have its position before. Also
 /// returns whether the rows come in the wanted order.
 fn Planner.join_steps(p: Planner, move steps: Vec<JoinStep>, order: RowOrder) -> (Operator, bool) fails { Refused } {
     let used = p.scopes[p.scopes.len() - 1].used
     let ready: Vec<JoinStep> = []
-    for step in move steps { ready.push(p.without_parentheses(move step)?) }
+    for step in move without_empty_rows(move steps) { ready.push(p.without_parentheses(move step)?) }
     if ready.len() == 1 && ready[0].source is .Table(table) {
         let access = table.choose(ready[0].first, ready[0].inside, used, order)?
         let in_order = access.in_order
         return (table.scan(ready[0].first, move access, ready[0].inside), in_order)
     }
-    // As in SQLite. A set of tables is one number, with one bit for each.
-    if ready.len() > 64 { fail Refused { reason: "at most 64 tables can be joined, but this query joins ${ready.len()}" } }
+    if ready.len() > MOST_STEPS { fail Refused { reason: "at most $MOST_STEPS tables can be joined, but this query joins ${ready.len()}" } }
     let search = JoinSearch.new(move ready, used.clone(), order.clone(), p.catalog.joins)
     let plan = search.run()?
     (search.operators(plan.choices), !order.keys.is_empty() && plan.in_order)
 }
+
+/// `SELECT 1 AS one` in FROM is a step with one empty row, because the 1 stands in the formulas. A join with it changes nothing, so
+/// the step goes, and a neighbor takes its conditions.
+fn without_empty_rows(move steps: Vec<JoinStep>) -> Vec<JoinStep> {
+    let first = steps.find_index { step => !step.is_empty_row() } ?? steps.len() - 1
+    // An outer join needs something on its left.
+    if !steps[first].is_inner() { first = 0 }
+    let (kept, waiting): (Vec<JoinStep>, Vec<Condition>) = ([], [])
+    let i: u64 = 0
+    for step in move steps {
+        if i < first {
+            waiting.append_move(move step.inside)
+        } else if i > first && step.is_empty_row() {
+            let last = kept.len() - 1
+            if kept[last].is_inner() { kept[last].inside.append_move(move step.inside) } else { kept[last].above.append_move(move step.inside) }
+        } else {
+            step.inside.append_move(std.mem.take(mut waiting))
+            kept.push(step)
+        }
+        i += 1
+    }
+    kept
+}
+
+/// Whether this is an inner join with one row that has no values.
+fn JoinStep.is_empty_row(step: JoinStep) -> bool { step.is_inner() && step.first == step.end && step.source is .Rows(rows) && rows.kind is .Values(_) }
+
+fn JoinStep.is_inner(step: JoinStep) -> bool { step.kind == .Inner || step.kind == .Cross }
 
 /// A join in parentheses is planned alone, and is then like a query in FROM.
 fn Planner.without_parentheses(p: Planner, move step: JoinStep) -> JoinStep fails { Refused } {
@@ -214,71 +260,203 @@ fn JoinSearch.outer_of(search: JoinSearch, choice: JoinChoice) -> Vec<u64> {
 
 // --- The tables ---
 
-/// Adds a step for each table, and collects the conditions after ON. They can use names of all tables, so they are read later.
-fn Planner.add_sources(mut p: Planner, from: From, mut steps: Vec<JoinStep>, mut on: Vec<(u64, Expr)>) fails { Refused } {
-    if from.first is .Joined(inner) {
-        // Without anything on the left, the parentheses change nothing.
-        p.add_sources(inner, mut steps, mut on)?
-    } else {
-        steps.push(p.source(from.first)?)
-    }
-    let has_right = false
-    for join in from.joins { if join.kind == .Right || join.kind == .Full { has_right = true } }
-    for join in from.joins {
+/// Adds steps for each table, and collects the conditions after ON. They can use names of all tables, so they are read later.
+fn Planner.add_sources(mut p: Planner, from: From, mut steps: Vec<JoinStep>, mut on: Vec<On>, can_miss: bool) fails { Refused } {
+    let has_right = from.joins.view_of().any { join => join.kind.keeps_right() }
+    let first = p.source(from.first, can_miss || has_right)?
+    add_step(mut steps, move first)
+    for i in 0..from.joins.len() {
+        let join = from.joins[i]
         let top = p.scopes.len() - 1
         let left = p.scopes[top].tables.len()
-        let step = p.source(join.source)?
+        let before_right = from.joins.view_of()[i + 1..].any { later => later.kind.keeps_right() }
+        let step = p.source(join.source, can_miss || before_right || join.kind.keeps_left())?
         step.kind = join.kind
-        match join.condition {
-            .None => {}
-            .On(condition) => on.push((steps.len(), condition.clone())),
-            .Using(names) => for name in names { step.inside.push(p.share(left, name.text, join.kind, has_right)?) },
-            .Natural => for name in natural_names(p.scopes[top].tables, left) { step.inside.push(p.share(left, name, join.kind, has_right)?) },
-        }
-        steps.push(move step)
+        if join.kind.keeps_left() { p.can_miss(left, p.scopes[top].tables.len()) }
+        if join.kind.keeps_right() { p.can_miss(0, left) }
+        let names: Vec<str> = match join.condition { .Using(names) => [name.text.clone() for name in names], .Natural => natural_names(p.scopes[top].tables, left), _ => [] }
+        let equal = [p.share(left, name, join.kind, has_right)? for name in names]
+        add_step(mut steps, move step)
+        let last = steps.len() - 1
+        let is_outer = join.kind.keeps_left() || join.kind.keeps_right()
+        for condition in move equal { place_on(mut steps, last, is_outer, move condition)? }
+        if join.condition is .On(condition) { on.push(On { step: last, is_outer, condition: condition.clone() }) }
     }
 }
 
-/// Adds a table, a query, or a join in parentheses to the scope.
-fn Planner.source(mut p: Planner, source: Source) -> JoinStep fails { Refused } {
+/// Whether a row on the left stays without a partner, so that NULLs stand in for the right side. And the same for a row on the right.
+fn JoinKind.keeps_left(kind: JoinKind) -> bool { kind == .Left || kind == .Full }
+fn JoinKind.keeps_right(kind: JoinKind) -> bool { kind == .Right || kind == .Full }
+
+/// Adds a step. If it is a whole join, its steps are added instead where this means the same: `a JOIN (b JOIN c)` is `a JOIN b JOIN c`.
+/// Then the order of all tables is free, and conditions from outside reach each of them.
+fn add_step(mut steps: Vec<JoinStep>, move step: JoinStep) {
+    let direct = if step.source is .Joined(inner) {
+        let moves = match step.kind {
+            // Rows of the right side would stay without the left one.
+            .Inner | .Cross => steps.is_empty() || !(inner.view_of().any { one => one.kind.keeps_right() }),
+            // For one table, a condition on its rows is the same as a condition after ON.
+            .Left => inner.len() == 1 && inner[0].above.is_empty(),
+            .Right | .Full => false,
+        }
+        moves && steps.len() + inner.len() <= MOST_STEPS
+    } else { false }
+    if !direct { steps.push(step); return }
+    let kind = step.kind
+    let .Joined(inner) = move step.source else { return }
+    inner[0].kind = kind
+    steps.append_move(move inner)
+}
+
+/// From here on, NULLs can stand in for a row of these tables. A column that is only read gets this by itself. A column that is computed
+/// needs a check, because `coalesce(x, 5)` is not NULL without a row.
+fn Planner.can_miss(mut p: Planner, from: u64, to: u64) {
     let top = p.scopes.len() - 1
-    let first = p.end()
-    let outer: Vec<u64> = []
-    let rows: StepSource = match source {
+    for i in from..to {
+        let .Some(sure) = p.scopes[top].tables[i].sure else { continue }
+        let is_there = Formula.Unary { op: .Not, operand: .Compare { op: .Is, left: .Column(sure), right: .Constant(.Null), rule: Rule { affinity: .Blob, collation: .Binary } } }
+        for column in mut p.scopes[top].tables[i].columns { column.value = column.value.unless_missing(sure, is_there) }
+    }
+}
+
+fn ColumnValue.unless_missing(value: ColumnValue, sure: u64, is_there: Formula) -> ColumnValue {
+    let .Computed { formula, uses, outer } = value else { return value.clone() }
+    if formula is .Case { branches, .. } && branches[0].when == is_there { return value.clone() }
+    let checked = Formula.Case { base: .None, branches: [CaseBranch { when: is_there.clone(), rule: Rule { affinity: .Blob, collation: .Binary }, then: formula.clone() }], otherwise: .None }
+    let all = uses.clone()
+    all.push(sure)
+    .Computed { formula: checked, uses: all, outer: outer.clone() }
+}
+
+/// Adds a table, a query, or a join in parentheses to the scope. For `can_miss` see `steps_of`.
+fn Planner.source(mut p: Planner, source: Source, can_miss: bool) -> JoinStep fails { Refused } {
+    match source {
         .Table { name, alias, indexing } => {
-            let table = p.catalog.open(name.text)?
+            let found = p.find_name(name.text)
+            let view: Option<CreateView> = if found.is_none() { p.catalog.find_view(name.text)? } else { .None }
+            if found.is_none() && view.is_none() { return p.table(name, alias, indexing)? }
+            if indexing is .By(wanted) { fail Refused { reason: "${name.text} is a query and has no index ${wanted.text}" } }
             let shown = if alias is .Some(other) { other.text.clone() } else { name.text.clone() }
-            p.scopes[top].add_table(shown, table.schema)
-            let indexes = if indexing is .None { [] } else { p.usable_indexes(table, first) }
-            let forced: Option<str> = .None
-            if indexing is .By(wanted) {
-                if !(table.indexes.view_of().any { index => std.text.eq_ignore_ascii_case(index.name, wanted.text) }) { fail Refused { reason: "the table ${table.schema.name} has no index ${wanted.text}" } }
-                indexes = [usable.clone() for usable in indexes if std.text.eq_ignore_ascii_case(usable.0.name, wanted.text)]
-                forced = .Some(wanted.text.clone())
-            }
-            .Table(TableSource { name: if alias is .Some(other) { "${table.schema.name} AS ${other.text}" } else { table.schema.name.clone() }, table, indexes, forced })
+            if view is .Some(view) { p.view_as(view, move shown, can_miss)? } else { p.common_table(found ?? 0, move shown, can_miss)? }
         }
-        .Select { select, alias } => {
-            p.scopes[top].hidden = true
-            let query = p.query(select)?
-            p.scopes[top].hidden = false
-            // A name that nobody can write, so that two queries without a name stay apart.
-            let shown = if alias is .Some(other) { other.text.clone() } else { "(subquery ${p.scopes[top].tables.len()})" }
-            p.scopes[top].tables.push(ScopeTable { name: shown, columns: query.columns(first), rowid: .None, shared: [] })
-            p.scopes[top].end = first + query.names.len()
-            outer = query.outer.clone()
-            .Rows(query.plan)
-        }
+        // A name that nobody can write, so that two queries without a name stay apart.
+        .Select { select, alias } => p.query_as(select, if alias is .Some(other) { other.text.clone() } else { "(subquery ${p.scopes[p.scopes.len() - 1].tables.len()})" }, [], "", can_miss)?,
         .Joined(from) => {
+            let top = p.scopes.len() - 1
+            let first = p.end()
             // The conditions inside the parentheses see only the tables there.
             let outside = std.mem.take(mut p.scopes[top].tables)
-            let steps = p.steps_of(.Some(from.clone()), .None)?
+            let steps = p.steps_of(.Some(from.clone()), .None, can_miss)?
             let inside = std.mem.replace(mut p.scopes[top].tables, outside)
-            for table in inside { p.scopes[top].tables.push(table.clone()) }
-            .Joined(steps)
+            p.scopes[top].tables.append_move(move inside)
+            JoinStep { kind: .Inner, source: .Joined(steps), first, end: p.end(), outer: [], inside: [], above: [] }
         }
     }
-    JoinStep { kind: .Inner, source: rows, first, end: p.end(), outer, inside: [], above: [] }
+}
+
+fn Planner.table(mut p: Planner, name: Name, alias: Option<Name>, indexing: Indexing) -> JoinStep fails { Refused } {
+    let top = p.scopes.len() - 1
+    let first = p.end()
+    let table = p.catalog.open(name.text)?
+    p.scopes[top].add_table(if alias is .Some(other) { other.text.clone() } else { name.text.clone() }, table.schema)
+    let indexes = if indexing is .None { [] } else { p.usable_indexes(table, first) }
+    let forced: Option<str> = .None
+    if indexing is .By(wanted) {
+        if !(table.indexes.view_of().any { index => std.text.eq_ignore_ascii_case(index.name, wanted.text) }) { fail Refused { reason: "the table ${table.schema.name} has no index ${wanted.text}" } }
+        indexes = [usable.clone() for usable in indexes if std.text.eq_ignore_ascii_case(usable.0.name, wanted.text)]
+        forced = .Some(wanted.text.clone())
+    }
+    let source = TableSource { name: if alias is .Some(other) { "${table.schema.name} AS ${other.text}" } else { table.schema.name.clone() }, table, indexes, forced }
+    JoinStep { kind: .Inner, source: .Table(source), first, end: p.end(), outer: [], inside: [], above: [] }
+}
+
+/// Adds a query with a name to the scope. For `given` and `words` see `rename`.
+fn Planner.query_as(mut p: Planner, select: Select, move name: str, given: Vec<Name>, words: str, can_miss: bool) -> JoinStep fails { Refused } {
+    let top = p.scopes.len() - 1
+    // It does not see the tables next to it.
+    p.scopes[top].hidden = true
+    let step = if select.is_simple() is .Some(query) {
+        let before = p.open_names(select.with)
+        let step = p.simple_query_as(query, select.order_by, move name, given, words, can_miss)?
+        p.names.truncate(before)
+        step
+    } else {
+        let query = p.query(select)?
+        p.rows_as(move query, move name, given, words)?
+    }
+    p.scopes[top].hidden = false
+    step
+}
+
+/// Adds the rows of a query that is computed alone.
+fn Planner.rows_as(mut p: Planner, move query: QueryPlan, move name: str, given: Vec<Name>, words: str) -> JoinStep fails { Refused } {
+    let QueryPlan { plan, outer, names, parts } = query
+    plan.is_same = outer.is_empty()
+    let top = p.scopes.len() - 1
+    let (first, end) = (p.end(), p.end() + names.len())
+    let columns = columns_of(names, parts, first)
+    rename(mut columns, given, words)?
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [] })
+    p.scopes[top].end = end
+    JoinStep { kind: .Inner, source: .Rows(plan), first, end, outer, inside: [], above: [] }
+}
+
+/// The query, if it only picks rows and columns of its tables. Then an outer query can read these tables itself.
+fn Select.is_simple(select: Select) -> Option<view Query> {
+    let .Query(query) = select.first else { return .None }
+    if !select.rest.is_empty() || select.limit.is_some() || query.distinct || query.having.is_some() { return .None }
+    let calls: Vec<Expr> = []
+    for term in select.order_by { term.value.push_aggregates(mut calls) }
+    if calls.is_empty() && !query.has_groups() { .Some(query) } else { .None }
+}
+
+/// Adds a simple query to the scope. Its tables get their positions there, and its result columns become formulas over these.
+fn Planner.simple_query_as(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, move name: str, given: Vec<Name>, words: str, can_miss: bool) -> JoinStep fails { Refused } {
+    let top = p.scopes.len() - 1
+    let first = p.end()
+    p.open_scope()?
+    let bound = p.bind_query(query, order_by, true, [])?
+    let inner = p.scopes[top + 1]
+    // The first table always has a row, unless a RIGHT JOIN comes after it.
+    let sure: Option<u64> = if inner.tables.is_empty() || (bound.steps.view_of().any { step => step.kind.keeps_right() }) { .None } else { inner.tables[0].sure }
+    let computes = !(bound.columns.view_of().all { column => column.formula is .Column(at) && at >= first })
+    let must_sort = !bound.keys.is_empty() && p.scopes[top].inner_order == .Keep
+    if must_sort || computes && can_miss && sure.is_none() {
+        // The outer query cannot do this itself, so the rows are computed here.
+        let (outer, names) = (inner.outer.clone(), bound.names.clone())
+        let parts: Vec<Vec<Bound>> = [bound.columns.clone()]
+        let plan = p.operators(move bound, .None)?
+        p.scopes.truncate(top + 1)
+        return p.rows_as(QueryPlan { plan, outer, names, parts }, move name, given, words)?
+    }
+    let columns = columns_of(bound.names, [bound.columns.clone()], first)
+    rename(mut columns, given, words)?
+    for i in 0..columns.len() {
+        if bound.columns[i].formula is .Column(at) && at >= first { columns[i].value = .At(at); continue }
+        let (used, outer) = bound.uses(inner, i)
+        columns[i].value = .Computed { formula: bound.columns[i].formula.clone(), uses: used, outer }
+    }
+    let taken: Vec<TakenKey> = []
+    if p.scopes[top].inner_order == .Take {
+        for key in bound.keys {
+            let (used, outer) = bound.uses(inner, key.position)
+            taken.push(TakenKey { value: Bound { chosen: .Some(key.collation), ..plain(bound.formulas[key.position].clone(), []) }, uses: used, outer, descending: key.descending, nulls_first: key.nulls_first, text: bound.order_text.clone() })
+        }
+    }
+    let (used, end) = (inner.used.view_of()[..bound.used_by_rows].to_vec(), inner.end)
+    p.scopes.truncate(top + 1)
+    p.scopes[top].used.append_copy(used)
+    p.scopes[top].taken = taken
+    p.scopes[top].end = end
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure, shared: [] })
+    JoinStep { kind: .Inner, source: .Joined(move bound.steps), first, end, outer: [], inside: [], above: [] }
+}
+
+/// The positions of the values that the formula number `i` uses: those of this query, and those of outer queries.
+fn BoundQuery.uses(bound: BoundQuery, scope: Scope, i: u64) -> (Vec<u64>, Vec<u64>) {
+    let from = bound.marks[i]
+    let to = if i + 1 < bound.marks.len() { bound.marks[i + 1] } else { (scope.used.len(), scope.outer.len()) }
+    (scope.used.view_of()[from.0..to.0].to_vec(), scope.outer.view_of()[from.1..to.1].to_vec())
 }
 
 /// The indexes of a table, each with its WHERE split into conditions about a row whose values start at `first`.
@@ -337,8 +515,9 @@ fn Planner.share(mut p: Planner, left: u64, name: str, kind: JoinKind, has_right
             p.scopes[top].tables[i].shared.push(Shared { name: name.clone(), kind })
         }
     }
-    for column in before { p.scopes[top].used.push(column.at) }
-    for column in after { p.scopes[top].used.push(column.at) }
+    let (used, outer) = (p.scopes[top].used.len(), p.scopes[top].outer.len())
+    for column in before { p.use_column(top, column) }
+    for column in after { p.use_column(top, column) }
     for column in before.view_of() {
         if column.labels == after[0].labels { continue }
         if (if column.labels.is_some() { column.labels } else { after[0].labels }) is .Some(labels) { fail labels.mismatch("USING ($name)") }
@@ -348,7 +527,6 @@ fn Planner.share(mut p: Planner, left: u64, name: str, kind: JoinKind, has_right
     let (a, b) = (bound_columns(before), bound_columns(after))
     a.affinity = affinity
     a.declared = declared
-    let uses = [column.at for column in before]
-    for column in after { uses.push(column.at) }
-    Condition { formula: .Compare { op: .Equal, left: a.formula.clone(), right: b.formula.clone(), rule: rule_for(a, b) }, text: "$name is the same on both sides", uses, outer: [], part: .None }
+    let (uses, outer) = (p.scopes[top].used.view_of()[used..].to_vec(), p.scopes[top].outer.view_of()[outer..].to_vec())
+    Condition { formula: .Compare { op: .Equal, left: a.formula.clone(), right: b.formula.clone(), rule: rule_for(a, b) }, text: "$name is the same on both sides", uses, outer, part: .None }
 }

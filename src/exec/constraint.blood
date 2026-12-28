@@ -57,7 +57,7 @@ fn Planner.rules(mut p: Planner, schema: Schema, indexes: Vec<Index>) -> Rules f
 /// The rules of a domain. In its CHECK, the word VALUE is the only column of the row.
 fn Planner.domain_checks(mut p: Planner, domain: CreateDomain) -> Vec<ReadyCheck> fails { Refused } {
     let scope = Scope.new(0)
-    scope.tables.push(ScopeTable { name: "", columns: [ScopeColumn { name: "VALUE", affinity: .Some(affinity_of(domain.base)), collation: .None, labels: .None, at: 0 }], rowid: .None, shared: [] })
+    scope.tables.push(ScopeTable { name: "", columns: [ScopeColumn { name: "VALUE", affinity: .Some(affinity_of(domain.base)), collation: .None, labels: .None, value: .At(0) }], rowid: .None, sure: .None, shared: [] })
     scope.end = 1
     let scopes = std.mem.replace(mut p.scopes, [scope])
     let queries = p.queries.len()

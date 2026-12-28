@@ -86,6 +86,21 @@ pub fn Table.drop(table: Table, mut pager: Pager) needs { std.sys.Fs } fails { s
     count_schema_change(mut pager)?
 }
 
+/// Adds a view. As in SQLite, nobody looks whether its query makes sense before somebody reads the view.
+pub fn create_view(mut pager: Pager, view: CreateView) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let name = view.name.text
+    if name.is_empty() || view.sql.contains("\0") { fail Refused { reason: "a view needs a name, and it cannot have a zero byte, because sqlite3 would stop reading there" } }
+    if std.text.eq_ignore_ascii_case(name, TYPES) { fail Refused { reason: "bqlite keeps its types in a table with the name $TYPES. Choose another name." } }
+    add_to_list(mut pager, "view", name, name, 0, .Text(view.sql.clone()))?
+    count_schema_change(mut pager)?
+}
+
+/// Removes a view, and the triggers that sqlite3 made for it.
+pub fn drop_view(mut pager: Pager, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for listed in read_catalog(mut pager)?.list { if (listed.kind == "view" || listed.kind == "trigger") && std.text.eq_ignore_ascii_case(listed.table, name) { remove_from_list(mut pager, listed.rowid)? } }
+    count_schema_change(mut pager)?
+}
+
 /// Tells other programs that the list of tables changed.
 fn count_schema_change(mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError } requires pager.lock == .Reserved {
     let first = pager.read_page(1)?
@@ -150,14 +165,13 @@ pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { st
     catalog
 }
 
-/// Finds a table by its name. `None` if there is none.
+/// Finds a table by its name. `None` if there is none, or if a view has the name.
 pub fn Catalog.find(catalog: Catalog, name: str) -> Option<Table> fails { Refused } {
     if std.text.eq_ignore_ascii_case(name, "sqlite_master") || std.text.eq_ignore_ascii_case(name, "sqlite_schema") {
         return .Some(Table { schema: catalog.stored_schema(LIST_SQL)?, indexes: [], size: .None, tree: LIST, listed_at: 0 })
     }
     for listed in catalog.list {
         if !std.text.eq_ignore_ascii_case(listed.name, name) { continue }
-        if listed.kind == "view" { fail Refused { reason: "bqlite does not support views such as ${listed.name}" } }
         if listed.kind != "table" { continue }
         if listed.page < 1 || listed.page > catalog.page_count { fail Refused { reason: "the table ${listed.name} has no page in the file, so bqlite cannot read it" } }
         let schema = catalog.stored_schema(listed.sql)?
@@ -170,6 +184,14 @@ pub fn Catalog.find(catalog: Catalog, name: str) -> Option<Table> fails { Refuse
         return .Some(Table { schema, size: catalog.statistics.size_of(listed.name, indexes), indexes, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid })
     }
     .None
+}
+
+/// Finds a view by its name. Its query can be something that bqlite does not support, because sqlite3 can also make views.
+pub fn Catalog.find_view(catalog: Catalog, name: str) -> Option<CreateView> fails { Refused } {
+    let .Some(listed) = catalog.find_listed("view", name) else { return .None }
+    let statement = try { parse(listed.sql)? } catch { Refused { reason } => fail Refused { reason: "bqlite cannot read the view ${listed.name}: $reason" } }
+    if statement is .Some(.CreateView(view)) { return .Some(view.clone()) }
+    fail Refused { reason: "the file is damaged: the list of tables has a view without its CREATE VIEW" }
 }
 
 /// Finds a table that must exist.

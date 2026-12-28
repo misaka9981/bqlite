@@ -108,7 +108,7 @@ fn Planner.cast_to(mut p: Planner, move value: Bound, wanted: UserType, expr: Ex
     }
     let ready = p.given(value, labels)?
     if ready.is_of(labels) { return ready }
-    let is_number = ready.affinity is .Some(affinity) && affinity.is_number() || ready.formula is .Constant(.Integer(_) | .Real(_))
+    let is_number = ready.affinity is .Some(affinity) && affinity.is_number() || !ready.named && ready.formula is .Constant(.Integer(_) | .Real(_))
     if ready.labels.is_some() || is_number { fail labels.mismatch("$expr") }
     Bound { labels: .Some(labels.clone()), affinity: .Some(.Integer), ..plain(.Number { value: ready.formula.clone(), labels }, []) }
 }

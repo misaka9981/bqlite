@@ -21,6 +21,11 @@ pub struct Scope {
     pub outer: Vec<u64>,
     /// Every value of its own that was used so far.
     pub used: Vec<u64>,
+    /// How often a name meant one of its columns. A column can stand for a value of an outer query.
+    pub named: u64,
+    /// What to do with the ORDER BY of a query in FROM, and the ORDER BY that this query took over from there.
+    pub inner_order: InnerOrder,
+    pub taken: Vec<TakenKey>,
 }
 
 pub struct ScopeTable {
@@ -28,6 +33,9 @@ pub struct ScopeTable {
     pub columns: Vec<ScopeColumn>,
     /// The position of the rowid. Only real tables have one.
     pub rowid: Option<u64>,
+    /// The position of a value that is never NULL in a row of the table. So a NULL there means that an outer join found no row.
+    /// `None` if there is no such value.
+    pub sure: Option<u64>,
     /// The columns that USING or NATURAL joins with the tables before.
     pub shared: Vec<Shared>,
 }
@@ -38,14 +46,37 @@ pub struct ScopeColumn {
     pub collation: Option<Collation>,
     /// The enum, if the values are numbers of its labels.
     pub labels: Option<EnumType>,
-    pub at: u64,
+    pub value: ColumnValue,
 }
+
+/// Where the value of a column comes from.
+pub enum ColumnValue {
+    /// It stands at this position.
+    At(u64),
+    /// It is computed from the values at the positions `uses` and, if they are values of outer queries, `outer`. Only a query in FROM
+    /// whose tables are joined directly has such columns. See from.blood.
+    Computed { formula: Formula, uses: Vec<u64>, outer: Vec<u64> },
+}
+
+/// As in SQLite.
+@derive(Copy, Eq)
+pub enum InnerOrder {
+    /// The inner query sorts its rows.
+    Keep,
+    /// The outer query only passes the rows on, so it can sort instead, or read an index in this order.
+    Take,
+    /// The outer query has an order of its own or joins the rows, so the inner order would be lost.
+    Drop,
+}
+
+/// One term of an ORDER BY that an outer query took over.
+pub struct TakenKey { value: Bound, uses: Vec<u64>, outer: Vec<u64>, descending: bool, nulls_first: bool, text: str }
 
 pub struct Shared { pub name: str, pub kind: JoinKind }
 
 pub struct Alias { pub name: str, pub value: Expr }
 
-pub fn Scope.new(first: u64) -> Scope { Scope { tables: [], aliases: [], calls: [], first, end: first, hidden: false, outer: [], used: [] } }
+pub fn Scope.new(first: u64) -> Scope { Scope { tables: [], aliases: [], calls: [], first, end: first, hidden: false, outer: [], used: [], named: 0, inner_order: .Keep, taken: [] } }
 
 /// Adds a table after the others. The values of its rows are its columns and then the rowid.
 pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
@@ -56,9 +87,9 @@ pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
         let column = schema.columns[i]
         // The column INTEGER PRIMARY KEY is the rowid under another name.
         let at = if schema.rowid_column == .Some(i) { rowid } else { first + i }
-        columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), labels: schema.enum_of(i), at })
+        columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), labels: schema.enum_of(i), value: .At(at) })
     }
-    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), shared: [] })
+    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), sure: .Some(rowid), shared: [] })
     scope.end = rowid + 1
 }
 
@@ -96,7 +127,7 @@ pub fn find_columns(tables: [ScopeTable], prefix: Option<Name>, name: str) -> Ve
             if prefix is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, table.name) { continue }
             let .Some(at) = table.rowid else { continue }
             if !found.is_empty() { fail ambiguous(prefix, name) }
-            found.push(ScopeColumn { name: name.clone(), affinity: .Some(.Integer), collation: .None, labels: .None, at })
+            found.push(ScopeColumn { name: name.clone(), affinity: .Some(.Integer), collation: .None, labels: .None, value: .At(at) })
         }
     }
     found
@@ -107,9 +138,11 @@ pub fn ambiguous(prefix: Option<Name>, name: str) -> Refused {
     Refused { reason: "ambiguous column name: $full. More than one table has it" }
 }
 
+fn ScopeColumn.formula(column: ScopeColumn) -> Formula { match column.value { .At(at) => .Column(at), .Computed { formula, .. } => formula.clone() } }
+
 /// The meaning of a column that `find_columns` found.
 pub fn bound_columns(found: Vec<ScopeColumn>) -> Bound {
-    let bounds = [Bound { affinity: column.affinity, declared: column.collation, labels: column.labels.clone(), ..plain(.Column(column.at), []) } for column in found]
+    let bounds = [Bound { affinity: column.affinity, declared: column.collation, labels: column.labels.clone(), named: true, ..plain(column.formula(), []) } for column in found]
     // `Planner.share` joins only columns of the same enum.
     if bounds.len() == 1 { bounds[0].clone() } else { Bound { labels: bounds[0].labels.clone(), ..call_of(.Coalesce, bounds) } }
 }
@@ -132,10 +165,7 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
         if p.scopes[level].hidden { continue }
         let found = find_columns(p.scopes[level].tables, prefix, name.text)?
         if !found.is_empty() {
-            for column in found {
-                p.scopes[level].used.push(column.at)
-                for inner in level + 1..p.scopes.len() { p.scopes[inner].outer.push(column.at) }
-            }
+            for column in found { p.use_column(level, column) }
             let bound = bound_columns(found)
             if p.as_sqlite3 { bound.labels = .None }
             return bound
@@ -149,6 +179,22 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
     if name.quotes == .Double { return plain(.Constant(.Text(name.text.clone())), []) }
     if truth_word(name) is .Some(truth) { return plain(.Constant(.Integer(if truth { 1 } else { 0 })), []) }
     fail Refused { reason: "there is no column ${name.text}" }
+}
+
+/// Remembers that an expression in the innermost scope uses a column of the scope `level`.
+fn Planner.use_column(mut p: Planner, level: u64, column: ScopeColumn) {
+    p.scopes[level].named += 1
+    match column.value { .At(at) => p.use_values(level, [at], []), .Computed { uses, outer, .. } => p.use_values(level, uses, outer) }
+}
+
+/// The same for the values at some positions. `outer` has those that already belong to a query around that scope.
+fn Planner.use_values(mut p: Planner, level: u64, uses: Vec<u64>, outer: Vec<u64>) {
+    p.scopes[level].used.append_copy(uses)
+    p.scopes[level].outer.append_copy(outer)
+    for inner in level + 1..p.scopes.len() {
+        p.scopes[inner].outer.append_copy(uses)
+        p.scopes[inner].outer.append_copy(outer)
+    }
 }
 
 /// The expression behind an alias sees only the names of its own query, and no aliases.

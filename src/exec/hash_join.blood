@@ -43,7 +43,7 @@ struct JoinKey {
 /// The rows of the kept input. Those with the same key are a chain.
 struct HashTable {
     rows: Blocks<Value>,
-    /// For each row, the next one with the same key.
+    /// For each row, the next one with the same key. Its length is the number of rows, also if they have no values.
     next: Vec<u64>,
     chains: Map<Vec<u8>, Chain>,
     /// What the kept input saw: the values of the outer queries, and how often the file was changed before.
@@ -116,7 +116,7 @@ fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut s
     }
     let .Some(table) = state.table else { return false }
     // What is left are the kept rows without a partner. If they do not count, this point is not reached.
-    while state.count < table.rows.len() {
+    while state.count < table.next.len() {
         let i = state.count
         state.count += 1
         if state.partners[i] { continue }
@@ -140,7 +140,7 @@ fn HashJoin.prepare(join: HashJoin, mut input: Operator, mut state: State, mut p
         state.table = .None
         state.table = .Some(join.table_of(mut input, mut pager, mut queries, outer)?)
     }
-    state.partners = Vec.filled<bool>(if state.table is .Some(table) { table.rows.len() } else { 0 }, false)
+    state.partners = Vec.filled<bool>(if state.table is .Some(table) { table.next.len() } else { 0 }, false)
 }
 
 fn HashJoin.table_of(join: HashJoin, mut input: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> HashTable needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

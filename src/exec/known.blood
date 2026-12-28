@@ -203,14 +203,15 @@ fn Work.restarted(move work: Work) -> Work {
 fn Work.plan(work: Work) -> Option<view Plan> { match work { .Print(plan) => .Some(plan), .Change(change) => .Some(change.source), _ => .None } }
 
 /// Whether the plan is right for all literals. It is not if the literal can decide whether an index with a WHERE has the rows, or if
-/// a rule of the table has the time of the statement.
+/// a rule of the table has the time of the statement. A view can read more than one table. Then nobody looks at all of them here, and the
+/// plan is not kept.
 fn Work.is_for_all(work: Work) -> bool {
     let .Some(plan) = work.plan() else { return false }
     let .Some(table) = plan.top.table() else { return false }
-    !plan.used_clock && table.indexes.view_of().all { index => index.where.is_none() }
+    !plan.used_clock && plan.queries.is_empty() && table.indexes.view_of().all { index => index.where.is_none() }
 }
 
-/// The table that the plan of a simple statement reads.
+/// The only table that this reads. `None` if there are more, or none.
 fn Operator.table(op: Operator) -> Option<view Table> {
-    match op.kind { .Scan { table, .. } => .Some(table), _ => if op.inputs.is_empty() { .None } else { op.inputs[0].table() } }
+    match op.kind { .Scan { table, .. } => .Some(table), _ => if op.inputs.len() == 1 { op.inputs[0].table() } else { .None } }
 }

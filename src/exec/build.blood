@@ -110,10 +110,47 @@ fn Operator.limit(move input: Operator, most: Option<f64>, move count: Formula, 
     input.then("limit ${limit.count}${after(", offset ", limit.offset)}", .Limit { count, offset }, estimate)
 }
 
+/// The rows that a query keeps. The first read pays for the query, and nobody knows which one that is.
+fn Operator.kept(first: u64, number: u64, query: Subquery) -> Operator {
+    let rows = if query.plan is .Some(plan) { plan.estimate.rows } else { 1.0 }
+    operator("the kept rows of ${query.text}", first, .Kept(number), [], Estimate.new(rows, rows * ROW_COST))
+}
+
+/// This plan runs again for each outer row, or for each row of a recursion. A query in FROM that uses nothing of that row would find the
+/// same rows each time. So they are kept in the first run. Later runs take them from there.
+fn Operator.keep_same_rows(mut op: Operator) {
+    if op.kind is .Keep { return }
+    for i in 0..op.inputs.len() {
+        // A hash join keeps one input anyway.
+        if op.kind is .HashJoin(join) && join.outer.is_empty() && join.keeps_left == (i == 0) { continue }
+        if !op.inputs[i].is_same { op.inputs[i].keep_same_rows(); continue }
+        let input = std.mem.replace(mut op.inputs[i], Operator.values(0, []))
+        let estimate = input.estimate
+        op.inputs[i] = (move input).then("keep the rows for the next run", .Keep, estimate)
+    }
+}
+
+/// How many rounds a recursion has. Nobody knows, and PostgreSQL takes the same number.
+const ASSUMED_ROUNDS: f64 = 10.0
+
+fn Operator.recursion(move start: Operator, move parts: Vec<Operator>, move recursion: Recursion, order_by: Vec<OrderTerm>) -> Operator {
+    let (rows, cost) = (start.estimate.rows * ASSUMED_ROUNDS, start.estimate.cost)
+    for part in parts { cost = cost + rows * part.estimate.cost }
+    let runs = if parts.len() == 1 { "the second input runs" } else { "the other inputs run" }
+    let text = "recursion: the first input gives the first rows, and $runs again for each row that came"
+    if recursion.distinct.is_some() { text.push(". Skip a row that was there before") }
+    if !order_by.is_empty() { text.push(". Take the rows in the order of ${commas(order_by)}") }
+    let first = start.first
+    let inputs: Vec<Operator> = [start]
+    inputs.append_move(move parts)
+    operator(text, first, .Recursion(recursion), inputs, Estimate.new(rows, cost))
+}
+
 /// Adds a query inside an expression to the plan. The formula is its answer.
 fn Planner.subquery(mut p: Planner, move query: QueryPlan, move question: Question, move text: str) -> Formula {
     let QueryPlan { plan, outer, .. } = move query
     let correlated = !outer.is_empty()
+    if correlated { plan.keep_same_rows() }
     p.queries.push(Subquery { plan: .Some(plan), question, correlated, first: p.end(), text, answer: .None })
     .Subquery { number: p.queries.len() - 1, correlated }
 }

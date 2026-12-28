@@ -61,6 +61,8 @@ fn ChangePlan.run(mut change: ChangePlan, mut pager: Pager, rows: Vec<Vec<Value>
             }
         },
         .Create(create) => create_table(mut pager, create)?,
+        .CreateView(view) => create_view(mut pager, view)?,
+        .DropView(name) => drop_view(mut pager, name)?,
         .CreateIndex(sql) => change.writer.tables[0].create_last_index(mut pager, sql)?,
         .DropIndex(i) => {
             forget_statistics(mut pager, .Index(change.writer.tables[0].table.indexes[i].name.clone()))?
@@ -95,7 +97,7 @@ pub struct ChangePlan {
 /// What EXPLAIN shows: the rules for each row, and where the rows come from.
 pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let event: RowEvent = match change.kind {
-        .Nothing | .Create(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) | .AddType(_) | .DropType(_) => return "${change.label}\n",
+        .Nothing | .Create(_) | .CreateView(_) | .DropView(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) | .AddType(_) | .DropType(_) => return "${change.label}\n",
         .Insert(_) => .Insert,
         .Update(set) => .Update([assignment.0 for assignment in set]),
         .Delete | .Drop => .Delete,
@@ -117,6 +119,8 @@ enum ChangeKind {
     Update(Vec<(u64, Formula)>),
     Delete,
     Create(CreateTable),
+    CreateView(CreateView),
+    DropView(str),
     /// The last index of the table of the writer, and its SQL.
     CreateIndex(str),
     /// The number of an index of the table of the writer.
@@ -130,6 +134,14 @@ enum ChangeKind {
 
 pub fn plan_change(catalog: Catalog, statement: Statement, now: std.time.DateTime) -> ChangePlan fails { Refused } {
     let p = Planner.new(catalog, now)
+    if statement is .With { tables, change } {
+        let _ = p.open_names(tables)
+        return (move p).change(change)?
+    }
+    (move p).change(statement)?
+}
+
+fn Planner.change(move p: Planner, statement: Statement) -> ChangePlan fails { Refused } {
     match statement {
         .Insert(insert) => plan_insert(move p, insert)?,
         .Update(update) => {
@@ -152,10 +164,25 @@ pub fn plan_change(catalog: Catalog, statement: Statement, now: std.time.DateTim
             without_rows("create the table ${create.name.text}", .Create(stored))
         }
         .DropTable { name, if_exists } => {
+            if p.catalog.find_view(name.text)?.is_some() { fail Refused { reason: "use DROP VIEW to delete view ${name.text}" } }
             if p.catalog.find(name.text)?.is_none() && if_exists { return without_rows("nothing to drop", .Nothing) }
             let plan = without_rows("drop the table ${name.text}", .Drop)
             plan.writer = p.writer(name.text, true)?
             plan
+        }
+        .CreateView(view) => {
+            let name = view.name.text
+            if p.catalog.taken_by(name)? is .Some(kind) {
+                if view.if_not_exists && kind != "index" { return without_rows("nothing to create", .Nothing) }
+                fail Refused { reason: "the $kind $name exists already. Choose another name." }
+            }
+            without_rows("create the view $name", .CreateView(view.clone()))
+        }
+        .DropView { name, if_exists } => {
+            if p.catalog.find_view(name.text)?.is_some() { return without_rows("drop the view ${name.text}", .DropView(name.text.clone())) }
+            if p.catalog.find(name.text)?.is_some() { fail Refused { reason: "use DROP TABLE to delete table ${name.text}" } }
+            if !if_exists { fail Refused { reason: "there is no view ${name.text}" } }
+            without_rows("nothing to drop", .Nothing)
         }
         .CreateIndex(create) => {
             let (table, sql) = p.new_index(create)?
@@ -289,6 +316,9 @@ fn Planner.returning(mut p: Planner, schema: Schema, columns: Vec<ResultColumn>)
     let end = scope.end
     let scopes = std.mem.replace(mut p.scopes, [scope])
     let queries = std.mem.take(mut p.queries)
+    // What the names of WITH keep belongs to the plan of the rows, so they are planned again here.
+    p.keeps_rows = false
+    for named in mut p.names { named.state = .Open }
     let bounds = [p.bind(item.value)? for item in items]
     queries = std.mem.replace(mut p.queries, queries)
     // The answer about the table that changes is another one after each row.

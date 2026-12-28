@@ -11,6 +11,8 @@ struct Parser {
     open: u64,
     /// How many levels the expression or query that is being read has so far.
     height: u64,
+    /// The names after FROM, and those after IN without parentheses. WITH counts them. See `CommonTable.uses`.
+    read: Vec<str>,
 }
 
 // Functions that call themselves for each level fill the stack if a tree is too deep, so both of these are limited.
@@ -80,7 +82,7 @@ pub fn parse(sql: str) -> Option<Statement> fails { Refused } {
 /// `parse` for a statement whose tokens are known. `sql` is only the text of this statement.
 pub fn parse_tokens(sql: str, move tokens: Vec<Token>) -> Option<Statement> fails { Refused } {
     for token in tokens { if token.kind == .Wrong || token.kind == .Unclosed { fail token.wrong(sql) } }
-    let p = Parser { sql, tokens: move tokens, at: 0, open: 0, height: 0 }
+    let p = Parser { sql, tokens: move tokens, at: 0, open: 0, height: 0, read: [] }
     while p.take(";") {}
     if p.next().kind == .End { return .None }
     let statement = p.statement()?
@@ -288,8 +290,9 @@ fn Parser.members(mut p: Parser, move value: Expr) -> Expr fails { Refused } {
     if !p.sees("(") {
         let name = p.table_name()?
         if p.sees("(") { fail p.unsupported("functions that give a table") }
+        p.read.push(name.text.clone())
         let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None, indexing: .Any }, joins: [] }), where: .None, group_by: [], having: .None }
-        return .InSelect { value: move value, select: Select { first: .Query(all), rest: [], order_by: [], limit: .None } }
+        return .InSelect { value: move value, select: Select { with: [], first: .Query(all), rest: [], order_by: [], limit: .None } }
     }
     p.at += 1
     if p.sees_select() {
@@ -448,6 +451,8 @@ fn Parser.sees_select(p: Parser) -> bool { p.sees("SELECT") || p.sees("VALUES") 
 
 fn Parser.select(mut p: Parser) -> Select fails { Refused } {
     let outside = p.enter()?
+    let before = p.read.len()
+    let with = p.with()?
     let first = p.select_part()?
     let ends_with_values = first is .Values(_)
     let rest: Vec<Compound> = []
@@ -474,11 +479,41 @@ fn Parser.select(mut p: Parser) -> Select fails { Refused } {
     }
     let limit: Option<Limit> = if !ends_with_values && p.take("LIMIT") { .Some(p.limit()?) } else { .None }
     p.leave(outside)?
-    Select { first, rest, order_by, limit }
+    p.count_uses(mut with, before)
+    Select { with, first, rest, order_by, limit }
+}
+
+/// Reads WITH and its tables, or nothing.
+fn Parser.with(mut p: Parser) -> Vec<CommonTable> fails { Refused } {
+    let tables: Vec<CommonTable> = []
+    if !p.take("WITH") { return tables }
+    let _ = p.take("RECURSIVE")
+    loop {
+        let name = p.name()?
+        let columns = p.names()?
+        p.expect("AS")?
+        let hint: Hint = if p.take("MATERIALIZED") { .Keep } else if p.take("NOT") { p.expect("MATERIALIZED")?; .DoNotKeep } else { .None }
+        p.expect("(")?
+        if !p.sees_select() { fail p.expected("SELECT") }
+        let before = p.read.len()
+        let select = p.select()?
+        p.expect(")")?
+        // Only what others read counts.
+        let others = [read.clone() for read in p.read.view_of()[before..] if !std.text.eq_ignore_ascii_case(read, name.text)]
+        p.read.truncate(before)
+        p.read.append_move(move others)
+        if (tables.view_of().any { table => std.text.eq_ignore_ascii_case(table.name.text, name.text) }) { fail Refused { reason: "duplicate WITH table name: ${name.text}" } }
+        tables.push(CommonTable { name, columns, hint, select, uses: 0 })
+        if !p.take(",") { return tables }
+    }
+}
+
+/// Counts for each table of a WITH how often it is read. All names since number `before` belong to the statement with this WITH.
+fn Parser.count_uses(p: Parser, mut tables: Vec<CommonTable>, before: u64) {
+    for table in mut tables { for read in p.read.view_of()[before..] { if std.text.eq_ignore_ascii_case(read, table.name.text) { table.uses += 1 } } }
 }
 
 fn Parser.select_part(mut p: Parser) -> SelectPart fails { Refused } {
-    if p.sees("WITH") { fail p.unsupported("WITH") }
     if p.take("VALUES") {
         let rows: Vec<Vec<Expr>> = []
         loop {
@@ -619,6 +654,7 @@ fn Parser.source(mut p: Parser) -> Source fails { Refused } {
     }
     let name = p.table_name()?
     if p.sees("(") { fail p.unsupported("functions that give a table") }
+    p.read.push(name.text.clone())
     let alias = p.alias()?
     .Table { name, alias, indexing: p.indexing()? }
 }
@@ -637,6 +673,19 @@ fn Parser.indexing(mut p: Parser) -> Indexing fails { Refused } {
 // --- Statements ---
 
 fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
+    if p.sees("WITH") {
+        let tables = p.with()?
+        if p.sees("SELECT") || p.sees("VALUES") {
+            let select = p.select()?
+            p.count_uses(mut tables, 0)
+            return .Select(Select { with: tables, ..select })
+        }
+        let changes = ["INSERT", "REPLACE", "UPDATE", "DELETE"].any { word => p.sees(word) }
+        if !changes { fail p.expected("SELECT, VALUES, INSERT, UPDATE, or DELETE") }
+        let change = p.statement()?
+        p.count_uses(mut tables, 0)
+        return .With { tables, change }
+    }
     if p.sees_select() { return .Select(p.select()?) }
     if p.take("INSERT") {
         let on_conflict = p.or_action()?
@@ -673,10 +722,11 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
     }
     if p.take("EXPLAIN") {
         // `EXPLAIN ANALYZE people` is a plan too: that of the statement `ANALYZE people`.
-        if p.sees("ANALYZE") && (["SELECT", "VALUES", "INSERT", "UPDATE", "DELETE"].any { word => p.sees_second(word) }) {
+        if p.sees("ANALYZE") && (["SELECT", "VALUES", "WITH", "INSERT", "UPDATE", "DELETE"].any { word => p.sees_second(word) }) {
             p.at += 1
-            if !p.sees_select() { fail p.unsupported("EXPLAIN ANALYZE for a change, because it would run the change. EXPLAIN alone shows its plan") }
-            return .ExplainAnalyze(p.select()?)
+            let sees_change = !p.sees_select()
+            if !sees_change && p.statement()? is .Select(select) { return .ExplainAnalyze(select) }
+            fail p.unsupported("EXPLAIN ANALYZE for a change, because it would run the change. EXPLAIN alone shows its plan")
         }
         if p.take("QUERY") { p.expect("PLAN")? }
         if p.sees("EXPLAIN") { fail p.expected("the statement to explain") }
@@ -846,11 +896,14 @@ fn Parser.returning(mut p: Parser) -> Vec<ResultColumn> fails { Refused } {
 }
 
 fn Parser.drop(mut p: Parser) -> Statement fails { Refused } {
-    let (table, only_domain) = (p.take("TABLE"), p.take("DOMAIN"))
-    let user_type = only_domain || p.take("TYPE")
-    if !table && !user_type && !p.take("INDEX") {
-        if p.sees("VIEW") || p.sees("TRIGGER") { fail p.unsupported("views and triggers") }
-        fail p.expected("TABLE, INDEX, TYPE, or DOMAIN")
+    let table = p.take("TABLE")
+    // `DROP TABLE view` drops a table named `view`, so only one of the words can be read here.
+    let only_domain = !table && p.take("DOMAIN")
+    let user_type = only_domain || !table && p.take("TYPE")
+    let view = !table && !user_type && p.take("VIEW")
+    if !table && !user_type && !view && !p.take("INDEX") {
+        if p.sees("TRIGGER") { fail p.unsupported("triggers") }
+        fail p.expected("TABLE, INDEX, VIEW, TYPE, or DOMAIN")
     }
     let if_exists = p.take("IF")
     if if_exists { p.expect("EXISTS")? }
@@ -859,19 +912,20 @@ fn Parser.drop(mut p: Parser) -> Statement fails { Refused } {
         if p.sees("CASCADE") || p.sees("RESTRICT") { fail p.unsupported("CASCADE and RESTRICT here. A type that a column uses is never dropped") }
         return .DropType { name, if_exists, only_domain }
     }
-    if table { .DropTable { name, if_exists } } else { .DropIndex { name, if_exists } }
+    if table { .DropTable { name, if_exists } } else if view { .DropView { name, if_exists } } else { .DropIndex { name, if_exists } }
 }
 
 fn Parser.create(mut p: Parser) -> Statement fails { Refused } {
     if p.sees("TEMP") || p.sees("TEMPORARY") { fail p.unsupported("temporary tables and views") }
-    if p.sees("VIEW") || p.sees("TRIGGER") { fail p.unsupported("views and triggers") }
+    if p.sees("TRIGGER") { fail p.unsupported("triggers") }
     if p.sees("VIRTUAL") { fail p.unsupported("virtual tables") }
     if p.take("TABLE") { return .CreateTable(p.create_table()?) }
+    if p.take("VIEW") { return .CreateView(p.create_view()?) }
     if p.take("TYPE") { return p.create_enum()? }
     if p.take("DOMAIN") { return .CreateDomain(p.create_domain()?) }
     let unique = p.take("UNIQUE")
     if p.take("INDEX") { return .CreateIndex(p.create_index(unique)?) }
-    fail p.expected(if unique { "INDEX" } else { "TABLE, INDEX, TYPE, or DOMAIN" })
+    fail p.expected(if unique { "INDEX" } else { "TABLE, INDEX, VIEW, TYPE, or DOMAIN" })
 }
 
 fn Parser.create_enum(mut p: Parser) -> Statement fails { Refused } {
@@ -965,6 +1019,18 @@ fn Parser.create_table(mut p: Parser) -> CreateTable fails { Refused } {
         sql = "CREATE TABLE ${p.text_up_to_next(first)}"
     }
     CreateTable { name, if_not_exists, columns, constraints, without_rowid, strict, sql }
+}
+
+fn Parser.create_view(mut p: Parser) -> CreateView fails { Refused } {
+    let if_not_exists = p.if_not_exists()?
+    let first = p.at
+    let name = p.table_name()?
+    let columns = p.names()?
+    p.expect("AS")?
+    if !p.sees_select() { fail p.expected("SELECT") }
+    let select = p.select()?
+    let sql = "CREATE VIEW ${std.text.trim_end(p.text_up_to_next(first))}"
+    CreateView { name, if_not_exists, columns, select, sql }
 }
 
 /// The SQL text from this token up to the one that comes next. SQLite stores the spaces and comments in between.

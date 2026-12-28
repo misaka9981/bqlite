@@ -17,7 +17,7 @@ import programs
 from programs import bqlite_session, check, run_bqlite, run_together, sqlite, use_wal
 
 START = [
-    "CREATE TABLE t(a, b DEFAULT 'old', c)", "CREATE INDEX i1 ON t(a)", "CREATE UNIQUE INDEX i2 ON t(c, b)", "CREATE TABLE u(x UNIQUE, y)",
+    "CREATE TABLE t(a, b DEFAULT 'old', c)", "CREATE INDEX i1 ON t(a)", "CREATE UNIQUE INDEX i2 ON t(c, b)", "CREATE TABLE u(x UNIQUE, y)", "CREATE VIEW look AS SELECT a, b || '' AS b, c FROM t WHERE c <> 'c2'",
     "INSERT INTO t VALUES (1, 'b1', 'c1'), (2, 'b2', 'c2'), (3, 'b3', 'c3')", "INSERT INTO u VALUES (1, 1)",
 ]
 # Statements that the session runs before the change and after it. The first ones run without a plan, and the last one needs one.
@@ -28,10 +28,11 @@ INSERTS = ["INSERT INTO t VALUES (N, 'N', 'N')", "INSERT INTO t(c, a) VALUES ('d
            "INSERT INTO t VALUES (N, 'N', 'same', N)", "INSERT INTO u VALUES (N, N)", "INSERT INTO u VALUES (1, N)", "INSERT INTO t(c, b, a) SELECT 'N', x, y FROM u WHERE y > 1"]
 # Statements of the same shape share a plan. Each one runs with several literals, before the change and after it: `X` is another one each time.
 SHAPES = ["SELECT rowid, a, b, c FROM t WHERE a = X", "SELECT a, b FROM t WHERE rowid = X", "SELECT rowid FROM t WHERE a = X AND b = X", "SELECT * FROM u WHERE x = X", "SELECT count(*), min(a) FROM t WHERE b = X",
-          "UPDATE t SET a = X WHERE rowid = X", "UPDATE t SET b = X, a = b WHERE a = X", "UPDATE OR FAIL u SET x = X WHERE y = X", "UPDATE t SET c = c || X WHERE b = X AND a = X", "DELETE FROM t WHERE a = X", "DELETE FROM t WHERE rowid = X"]
+          "UPDATE t SET a = X WHERE rowid = X", "UPDATE t SET b = X, a = b WHERE a = X", "UPDATE OR FAIL u SET x = X WHERE y = X", "UPDATE t SET c = c || X WHERE b = X AND a = X", "DELETE FROM t WHERE a = X", "DELETE FROM t WHERE rowid = X",
+          "SELECT a, b FROM look WHERE a = X", "SELECT count(*), min(b) FROM look WHERE c = X"]
 # Most are a value that is there. The type of a literal can change what a comparison means, and whether it finds something.
 LITERALS = ["1", "2", "5", "3", "'b1'", "'b2'", "'5'", "'1'", "5.0", "2.5", "-5", "NULL", "'c1'", "71"]
-LOOKS = ["SELECT * FROM t ORDER BY rowid", "SELECT rowid, a FROM t WHERE a = 5", "SELECT * FROM u ORDER BY rowid", "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE 'sqlite_stat%' ORDER BY name"]
+LOOKS = ["SELECT * FROM t ORDER BY rowid", "SELECT rowid, a FROM t WHERE a = 5", "SELECT * FROM u ORDER BY rowid", "SELECT * FROM look ORDER BY a, b, c", "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE 'sqlite_stat%' ORDER BY name"]
 
 CHANGES = {
     "nothing": [],
@@ -50,6 +51,14 @@ CHANGES = {
     "no statistics": ["ANALYZE", "DELETE FROM sqlite_stat1"],
     "an index for one value": ["CREATE INDEX i3 ON t(b) WHERE a = 5", "DROP INDEX i1"],
     "an index for all but NULL": ["CREATE INDEX i3 ON t(b) WHERE a IS NOT NULL", "CREATE INDEX i4 ON t(a) WHERE a = 1", "DROP INDEX i1"],
+    "another view with the same name": ["DROP VIEW look", "CREATE VIEW look AS SELECT x AS a, y AS b, x AS c FROM u"],
+    "a view of two tables": ["DROP VIEW look", "CREATE VIEW look(a, b, c) AS SELECT t.a, u.y, t.c FROM u LEFT JOIN t ON t.a >= u.x"],
+    "a view with a query inside": ["DROP VIEW look", "CREATE VIEW look AS SELECT a, (SELECT max(y) FROM u WHERE x >= t.a) AS b, c FROM t"],
+    "a view that counts": ["DROP VIEW look", "CREATE VIEW look AS WITH RECURSIVE n(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM n WHERE a < 5) SELECT a, a AS b, a || '' AS c FROM n"],
+    "a table instead of the view": ["DROP VIEW look", "CREATE TABLE look(a, b, c)", "INSERT INTO look VALUES (5, 5, 5)"],
+    "a view instead of the table": ["DROP TABLE u", "CREATE VIEW u(x, y) AS SELECT a, b FROM t"],
+    "no view": ["DROP VIEW look"],
+    "a view that is not used": ["CREATE VIEW w AS SELECT * FROM look"],
     "fewer rows": ["DELETE FROM t WHERE rowid > 2"],
     # They split and merge the pages where the session put its last rows.
     "many rows": ["CREATE TABLE digits(d)", "INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
@@ -60,7 +69,7 @@ CHANGES = {
 OF_SQLITE = {
     "one more column": ["ALTER TABLE t ADD COLUMN d DEFAULT 7"],
     "a new name for a column": ["ALTER TABLE t RENAME COLUMN b TO d"],
-    "another table with this name": ["ALTER TABLE t RENAME TO w", "ALTER TABLE u RENAME TO t"],
+    "another table with this name": ["DROP VIEW look", "ALTER TABLE t RENAME TO w", "ALTER TABLE u RENAME TO t"],
 }
 # They fail, some of them after they changed many pages.
 FAILURES = ["CREATE UNIQUE INDEX i4 ON t(b)", "INSERT INTO t(a, c, b) SELECT 9, x, y FROM u UNION ALL SELECT 9, 1, 1 UNION ALL SELECT 9, 1, 1", "CREATE TABLE u(z)", "DROP TABLE missing", "INSERT INTO t(b) VALUES ('b1')"]

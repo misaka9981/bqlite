@@ -1,0 +1,190 @@
+namespace bqlite
+
+// A query of WITH that reads its own name:
+//
+//   WITH RECURSIVE below(id, depth) AS (
+//     SELECT 1, 0                                                                        the first rows
+//     UNION ALL
+//     SELECT person.id, depth + 1 FROM person JOIN below ON person.boss = below.id       more rows from one row
+//   ) SELECT * FROM below
+//
+// It works with a queue of rows. The first part fills it. Then the recursive part takes one row out, which is also a row of the
+// answer, and puts the rows that it finds from this row into the queue. This ends when the queue is empty.
+//
+// While the recursive part runs, `below` is not a table but this one row. It lies where the values of an outer query lie. So the
+// plan of the recursive part is made once, it can use an index with `below.id`, and it starts again for each row.
+//
+// Only the queue is in memory. If each row leads to one other row, the queue never has more than one, no matter how far this
+// counts. UNION must also remember every row that was there, because it lets each one in only once. That is what ends the walk
+// through a graph with a circle.
+//
+// A row leaves for the answer before the search for the rows after it begins. So a LIMIT outside can stop a recursion that would
+// never end. An ORDER BY inside the query does not sort the answer. It says which row leaves the queue next: the deepest first
+// goes down each branch to its end before the next branch.
+
+/// The rows that wait for their turn.
+struct Queue {
+    /// Without keys, the oldest row is next.
+    line: std.VecDeque<Vec<Value>>,
+    /// With keys, a heap: the row at `i` comes before those at `2 * i + 1` and `2 * i + 2`. So the next one is at 0, and to add or
+    /// to take one moves only as many rows as the heap has levels.
+    heap: Vec<Queued>,
+    /// How many rows came so far.
+    count: u64,
+}
+
+struct Queued { row: Vec<Value>, number: u64 }
+
+fn Queue.new() -> Queue { Queue { line: std.VecDeque.new<Vec<Value>>(), heap: [], count: 0 } }
+
+fn Queue.is_empty(queue: Queue) -> bool { queue.line.is_empty() && queue.heap.is_empty() }
+
+fn Queue.add(mut queue: Queue, move row: Vec<Value>, keys: Vec<SortKey>) {
+    if keys.is_empty() { queue.line.push_back(move row); return }
+    queue.heap.push(Queued { row, number: queue.count })
+    queue.count += 1
+    let i = queue.heap.len() - 1
+    while i > 0 && queue.is_before(i, (i - 1) / 2, keys) {
+        queue.heap.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+
+fn Queue.next(mut queue: Queue, keys: Vec<SortKey>) -> Option<Vec<Value>> {
+    if keys.is_empty() { return queue.line.pop_front() }
+    if queue.heap.is_empty() { return .None }
+    // The last row takes the place of the first one, and then goes down until both rows below it come later.
+    let last = queue.heap.len() - 1
+    queue.heap.swap(0, last)
+    let next = std.mem.take(mut queue.heap[last].row)
+    queue.heap.truncate(last)
+    let i: u64 = 0
+    loop {
+        let first = i
+        for below in [2 * i + 1, 2 * i + 2] { if below < last && queue.is_before(below, first, keys) { first = below } }
+        if first == i { break }
+        queue.heap.swap(i, first)
+        i = first
+    }
+    .Some(next)
+}
+
+/// Of two rows with equal keys, the older one comes first.
+fn Queue.is_before(queue: Queue, a: u64, b: u64, keys: Vec<SortKey>) -> bool {
+    match compare_rows(queue.heap[a].row, queue.heap[b].row, keys) { .Less => true, .Greater => false, .Equal => queue.heap[a].number < queue.heap[b].number }
+}
+
+// --- Running ---
+
+/// How a recursion works: the order of the queue, and for UNION how to compare rows.
+struct Recursion { keys: Vec<SortKey>, distinct: Option<Vec<Collation>> }
+
+/// The next row of a recursion. The first input gives the first rows, and each other one is a recursive part. `state.partner` holds what
+/// these see as outer values: the real ones, and behind them, from position `first` on, the row that left last.
+fn Recursion.next(recursion: Recursion, first: u64, mut inputs: Vec<Operator>, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !state.ended {
+        state.ended = true
+        while inputs[0].next(mut state.input, mut pager, mut queries, outer)? { recursion.admit(mut state) }
+        state.partner = Here { outer, row: [] }.all(first)
+    } else {
+        for i in 1..inputs.len() {
+            inputs[i].restart()
+            while inputs[i].next(mut state.input, mut pager, mut queries, state.partner)? { recursion.admit(mut state) }
+        }
+    }
+    let .Some(next) = state.queue.next(recursion.keys) else { return false }
+    state.partner.truncate(first)
+    state.partner.append_cloned(next)
+    row = next
+    true
+}
+
+/// Puts the row in `state.input` into the queue. With UNION, only if it was never there.
+fn Recursion.admit(recursion: Recursion, mut state: State) {
+    if recursion.distinct is .Some(collations) && !state.seen.insert(row_key(state.input, collations)) { return }
+    state.queue.add(std.mem.take(mut state.input), recursion.keys)
+}
+
+// --- The plan ---
+
+/// Where the recursive parts begin, as a number in `Select.rest`: the last parts that read the name directly in FROM, with the same UNION
+/// or UNION ALL before each of them. `None` if there are none. Then a read of the name is an error, and `Planner.common_table` finds it.
+fn Select.start_of_recursion(select: Select, name: Name) -> Option<u64> {
+    let count = select.rest.len()
+    if count == 0 || (select.rest[count - 1].op != .Union && select.rest[count - 1].op != .UnionAll) { return .None }
+    let start = count
+    while start > 0 && select.rest[start - 1].op == select.rest[count - 1].op && select.rest[start - 1].part.reads(name) { start -= 1 }
+    if start < count { .Some(start) } else { .None }
+}
+
+fn SelectPart.reads(part: SelectPart, name: Name) -> bool { part is .Query(Query { from: .Some(from), .. }) && from.reads(name) }
+
+fn From.reads(from: From, name: Name) -> bool { from.first.reads(name) || from.joins.view_of().any { join => join.source.reads(name) } }
+
+fn Source.reads(source: Source, name: Name) -> bool {
+    match source { .Table { name: other, .. } => std.text.eq_ignore_ascii_case(other.text, name.text), .Joined(from) => from.reads(name), .Select { .. } => false }
+}
+
+/// Plans the recursive query of the open name number `i`. `start` is where its recursive parts begin. For `wanted` see `Planner.query_for`.
+fn Planner.recursion(mut p: Planner, i: u64, start: u64, wanted: Vec<Option<EnumType>>) -> QueryPlan fails { Refused } {
+    let CommonTable { name, columns: given, select, .. } = p.names[i].table.clone()
+    let Select { with, first: first_part, rest, order_by, limit } = select
+    let before = p.open_names(with)
+    let queries = p.queries.len()
+    let first = p.end()
+    let Combined { plan, outer, names, parts, matches } = p.combined(first_part, rest.view_of()[..start].to_vec(), order_by, false, .None, wanted)?
+    let columns = columns_of(names, parts, 0)
+    rename(mut columns, given, "table ${name.text} has {found} values for {given} columns")?
+
+    // The scope of the row that the recursion works on. Nobody finds a name in it, because the row has its names from `common_table`.
+    p.scopes.push(Scope { hidden: true, end: first + names.len(), ..Scope.new(first) })
+    let after_first = p.queries.len()
+    let plans: Vec<Operator> = []
+    let all: Vec<Vec<Bound>> = []
+    // The affinity of a column depends on all parts, but the recursive parts already use it. So they are planned without any, and once more
+    // if that was wrong.
+    for column in mut columns { column.affinity = .None }
+    loop {
+        p.forget_queries(after_first)
+        plans = []
+        let bounds_of_parts = parts.clone()
+        for next in rest.view_of()[start..] {
+            if next.part.has_groups() { fail Refused { reason: "recursive aggregate queries not supported" } }
+            for j in 0..columns.len() { columns[j].value = .Computed { formula: .Column(first + j), uses: [], outer: [first + j] } }
+            p.names[i].state = .OneRow { columns: columns.clone(), level: p.scopes.len() + 1, was_read: false }
+            let QueryPart { plan, columns: bounds, matches: more, outer: also, .. } = p.part(next.part, order_by, false, .None, wanted)?
+            if bounds.len() != names.len() { fail other_width(next.op, names.len(), bounds.len()) }
+            plan.keep_same_rows()
+            plans.push(plan)
+            bounds_of_parts.push(bounds)
+            for j in 0..matches.len() { if matches[j].is_none() { matches[j] = more[j] } }
+            for at in also { if at < first { outer.push(at) } }
+        }
+        if !all.is_empty() { break }
+        all = bounds_of_parts
+        let same = true
+        for j in 0..columns.len() {
+            // As in SQLite, from left to right: a part that only shows a column of the row counts with what is known about that one now.
+            for part in parts.len()..all.len() { if all[part][j].formula is .Column(at) && at >= first && at < first + columns.len() { all[part][j].affinity = columns[at - first].affinity } }
+            let found = columns_of([names[j].clone()], [[part[j].clone()] for part in all], 0)
+            if columns[j].affinity != found[0].affinity || columns[j].collation != found[0].collation { same = false }
+            columns[j].affinity = found[0].affinity
+            columns[j].collation = found[0].collation
+        }
+        if same { break }
+    }
+    p.names[i].state = .Busy
+    p.scopes.truncate(p.scopes.len() - 1)
+    p.names.truncate(before)
+    let op = rest[start].op
+    if types_together(all, wanted, "the column in the parts of $op")? is .Some(types) {
+        p.forget_queries(queries)
+        return p.recursion(i, start, types)?
+    }
+    let recursion = Recursion { keys: keys_after(op, order_by, matches, all)?, distinct: if op == .Union { .Some(collations_of(all)) } else { .None } }
+    let whole = Operator.recursion(move plan, move plans, move recursion, order_by)
+    if limit is .Some(limit) { whole = p.limited(move whole, limit)? }
+    QueryPlan { plan: whole, outer, names, parts: all }
+}
+
+fn SelectPart.has_groups(part: SelectPart) -> bool { part is .Query(query) && query.has_groups() }

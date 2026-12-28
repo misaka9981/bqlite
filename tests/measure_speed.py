@@ -58,6 +58,13 @@ CREATE TABLE ids(x INTEGER);
 INSERT INTO ids SELECT value * 7919 % {BIG} + 1 FROM generate_series(1, 100000);
 ANALYZE;
 """
+# Everybody has 10 people below him, and the view shows their titles.
+TREE = f"""
+CREATE TABLE staff(id INTEGER PRIMARY KEY, boss INTEGER, name TEXT);
+INSERT INTO staff SELECT value, value / 10, 'name ' || value FROM generate_series(1, {ROWS});
+CREATE INDEX by_boss ON staff(boss);
+CREATE VIEW titles AS SELECT id, boss, 'Dr. ' || name AS title FROM staff WHERE name <> 'nobody';
+"""
 
 
 def one(statements):
@@ -76,6 +83,11 @@ def inserts(together, count=ROWS, in_order=True, first=1):
 def finds(column):
     r = random.Random(2)
     return one([f"SELECT v FROM n WHERE {column} = {r.randrange(1, BIG)};" for _ in range(20_000)])
+
+
+def finds_in_view():
+    r = random.Random(5)
+    return one([f"SELECT id, title FROM titles WHERE boss = {r.randrange(1, ROWS // 5)};" for _ in range(20_000)])
 
 
 def changes(statement):
@@ -116,6 +128,9 @@ WORKLOADS = {
     "group100k": ("1,000,000 rows in 100,003 groups", LARGE, lambda: "SELECT count(*), max(c) FROM (SELECT v, count(*) AS c FROM n GROUP BY v);\n"),
     "order": ("ORDER BY of 200,000 rows, no index", LARGE, lambda: "SELECT id, c4 FROM w ORDER BY c4, c2;\n"),
     "like": ("LIKE on 1,000,000 rows", LARGE, lambda: "SELECT count(*) FROM n WHERE s LIKE '%99%';\n"),
+    "recursion": ("a recursive query counts to 1,000,000", PLAIN, lambda: "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 1000000) SELECT count(*), sum(i) FROM r;\n"),
+    "tree": ("a recursive query walks a tree of 100,000 rows", TREE, lambda: "WITH RECURSIVE below(id, depth) AS (SELECT 0, 0 UNION ALL SELECT staff.id, depth + 1 FROM below JOIN staff ON boss = below.id) SELECT count(*), sum(id), max(depth) FROM below;\n"),
+    "view": ("find 20,000 values by index through a view", TREE, finds_in_view),
 }
 
 
