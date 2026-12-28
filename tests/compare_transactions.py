@@ -1,4 +1,6 @@
-"""Random transactions from several sessions of one shell at the same time, checked by the definition of serializable.
+"""Random transactions from several sessions at the same time, checked by the definition of serializable. There are two
+kinds of histories: one in which the sessions of a single shell take turns, so that the same seed always gives the same
+history, and one in which `bqlite parallel` runs 4 to 8 files with real threads.
 
 For every history, a fresh SQLite in memory runs the same transactions one after another:
 
@@ -10,6 +12,9 @@ For every history, a fresh SQLite in memory runs the same transactions one after
 
 SQLite does not know what bqlite wrote down about reads. So this finds a read that is missing there.
 
+With threads, nobody knows before which commit comes first. But `.sessions` says of the last transaction of a session which
+commit it saw, which one it made, and how many commits its sync saved. This is enough to put all of them in their order.
+
   python3 -I tests/compare_transactions.py [NUMBER OF HISTORIES [FIRST SEED]]
 """
 
@@ -20,6 +25,7 @@ import pathlib
 import random
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -29,6 +35,7 @@ import programs
 from programs import check
 
 HISTORIES = 120
+WITH_THREADS = 80
 TABLES = ("p", "c", "k")
 DUMPS = [*(f"SELECT rowid, * FROM {table} ORDER BY rowid" for table in TABLES), "SELECT name FROM sqlite_master ORDER BY name"]
 
@@ -47,9 +54,9 @@ class Step:
         self.sql, self.tokens, self.table, self.rowids = sql, tokens, table, rowids
         self.rows, self.error = [], ""
 
-    def text(self):
-        """For bqlite."""
-        return f"{self.sql};\n{self.look()};" if self.tokens else f"{self.sql};"
+    def text(self, between=""):
+        """For bqlite. `between` comes before the question for the rowids."""
+        return f"{self.sql};\n{between}{self.look()};" if self.tokens else f"{self.sql};"
 
     def look(self):
         return f"SELECT token, rowid FROM {self.table} WHERE token IN ({', '.join(map(str, self.tokens))})"
@@ -138,8 +145,8 @@ class Transaction:
         """Runs a step in the state of the snapshot. Returns what is different."""
         changes = self.twin.total_changes
         different = step.run_again(self.twin)
-        if step.error.startswith("FOREIGN KEY"):
-            # The whole statement was undone, but SQLite still counts the rows that OR REPLACE deleted.
+        if step.error.startswith("FOREIGN KEY") or step.error and "OR FAIL" not in step.sql:
+            # The whole statement was undone, but SQLite still counts the rows that OR REPLACE or a foreign key changed.
             self.undone += self.twin.total_changes - changes
         return different
 
@@ -296,7 +303,8 @@ class History:
         self.log += [text, *(f"-- {line}" for line in answer.splitlines())]
         return answer
 
-    def play(self):
+    def make_file(self):
+        """The same random tables for both programs. The shell stays open as long as this history lasts."""
         programs.create(self.path)
         programs.use_wal(self.path, always=True)
         self.shell = programs.bqlite_session(self.path)
@@ -310,6 +318,8 @@ class History:
         self.say(1, "".join(f"{sql};\n" for sql in ["BEGIN", *(sql for sql in schema if sql.startswith("CREATE")), *rows, "COMMIT"]))
         self.last = self.newest()
 
+    def play(self):
+        self.make_file()
         sessions = self.rng.randint(2, 4)
         with_other, with_lists = self.rng.random() < 0.15, self.rng.random() < 0.15
         for _ in range(self.rng.randint(12, 45)):
@@ -441,19 +451,22 @@ class History:
         if transaction.twin:
             transaction.twin.close()
 
-    def check_failure(self, transaction, error):
+    def check_reason(self, transaction, error, changed, last):
         """The message must name a commit that came after the snapshot."""
-        later = {number: self.commits[number] for number in range(transaction.snapshot + 1, self.last + 1)}
+        later = {number: self.commits[number] for number in range(transaction.snapshot + 1, last + 1)}
         if found := re.match(r"commit (\d+) of session (\d+) ", error):
             blamed = later.get(int(found[1]))
             fits = blamed is not None and blamed.session == int(found[2])
         else:
             fits = "somebody else changed the file" in error and any(other.kind == "sqlite3" for other in later.values())
-        if not fits or transaction.kind != "BEGIN CONCURRENT" or not transaction.changed():
-            self.fail("a transaction failed without a reason", error, f"it saw commit {transaction.snapshot}, and the last one is {self.last}")
+        if not fits or transaction.kind != "BEGIN CONCURRENT" or not changed:
+            self.fail("a transaction failed without a reason", error, f"it saw commit {transaction.snapshot}, and the last one is {last}")
+
+    def check_failure(self, transaction, error):
+        self.check_reason(transaction, error, transaction.changed(), self.last)
         db = copy_of(self.serial)
         if not transaction.run_again(db):
-            why = "sqlite3 made a commit" if not found else "the list of tables changed" if "a table or an index" in error else "same rows or empty places, but nothing that mattered"
+            why = "sqlite3 made a commit" if "somebody else changed the file" in error else "the list of tables changed" if "a table or an index" in error else "same rows or empty places, but nothing that mattered"
             self.seen[f"not needed: {why}"] += 1
         db.close()
 
@@ -475,31 +488,252 @@ class History:
         self.serial.close()
 
 
-def play(folder, seed):
-    path = folder / f"history-{seed}.db"
-    seen = History(path, seed).play()
+# What `.sessions` says after each statement in a file of `parallel`.
+STATUS = re.compile(r"\* \d+: (?:no transaction(?:\. The last one saw commit (?P<saw>\d+) and made (?:no commit|commit (?P<made>\d+)\. Its sync saved (?P<together>\d+)))?|BEGIN.*)")
+
+
+class ParallelHistory(History):
+    """Plays random files with `bqlite parallel`, and checks them when all are done. The shell of `make_file` stays open, so that
+    nobody deletes the log. Otherwise the numbers of the commits would start again."""
+
+    def play(self):
+        self.make_file()
+        self.first = self.last
+        # In half of the histories, only concurrent transactions write. Then nobody may be refused because of a lock.
+        self.only_concurrent = self.rng.random() < 0.5
+        with_other = not self.only_concurrent and self.rng.random() < 0.5
+        with_lists = self.rng.random() < 0.1
+        plans = [self.random_file(with_lists) for _ in range(self.rng.randint(4, 8))]
+        files = [self.path.with_name(f"{self.path.name}-{number}.sql") for number in range(1, len(plans) + 1)]
+        for file, plan in zip(files, plans):
+            steps = [step if isinstance(step, str) else step.text(".sessions\n") for step in plan]
+            file.write_text(".nullvalue NULL\n" + "".join(f"{step}\n.sessions\n" for step in steps))
+            self.log += [f"-- {file}", file.read_text()]
+
+        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            other = pool.submit(self.write_with_sqlite3, process) if with_other else None
+            out, errors = process.communicate(timeout=120)
+            self.done = other.result() if other else []
+        self.log.append(out.decode())
+        if errors or process.returncode not in (0, 1):
+            self.fail("bqlite parallel stopped", process.returncode, errors.decode())
+        for session, (plan, answer) in enumerate(zip(plans, re.split(r"^--- .*\n", out.decode(), flags=re.M)[1:], strict=True), 1):
+            self.read_answers(session, plan, iter(answer.splitlines()))
+        self.check_order()
+        self.check_end()
+        for file in files:
+            file.unlink()
+        return collections.Counter({f"threads, {what}": number for what, number in self.seen.items()})
+
+    # --- What the files do ---
+
+    def random_file(self, with_lists):
+        """The steps of one session. A text is a statement that starts or ends a transaction, or a checkpoint."""
+        plan = []
+        for _ in range(self.rng.randint(3, 8)):
+            kind = "BEGIN CONCURRENT" if self.only_concurrent else self.rng.choice(["BEGIN CONCURRENT"] * 7 + ["BEGIN", "BEGIN IMMEDIATE", "alone"])
+            if self.rng.random() < 0.04:
+                # TRUNCATE keeps writers away while it runs.
+                plan.append(f"PRAGMA wal_checkpoint({'PASSIVE' if self.only_concurrent else self.rng.choice(['PASSIVE', 'TRUNCATE'])});")
+            if kind == "alone":
+                plan.append(self.random_step(False))
+                continue
+            plan.append(f"{kind};")
+            for _ in range(self.rng.randint(1, 5)):
+                # If BEGIN IMMEDIATE is refused, the statements behind it run alone.
+                plan.append(self.generator.change_list() if with_lists and self.rng.random() < 0.08 else self.random_step(kind != "BEGIN IMMEDIATE"))
+                if "OR ROLLBACK" in plan[-1].sql:
+                    break  # After it, the transaction can be over.
+            # The next one matters only if the one before was refused.
+            plan += [*(["ROLLBACK;"] if self.rng.random() < 0.08 else ["COMMIT;"] * 3), "ROLLBACK;"]
+        return plan
+
+    def random_step(self, in_transaction):
+        """If a statement runs alone, somebody else can change its rows before the question for their rowids. So it has no tokens."""
+        while True:
+            step = self.rng.choice([self.generator.select, self.generator.change, self.generator.change])()
+            if in_transaction or not step.tokens:
+                return step
+
+    def write_with_sqlite3(self, process):
+        """sqlite3 makes commits as long as the other program runs, and returns them. Each one changes a row, so that it counts."""
+        done = []
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=20)
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA synchronous = OFF")
+        while process.poll() is None:
+            transaction = Transaction(0, "sqlite3")
+            db.execute("BEGIN IMMEDIATE")
+            for step in (Step(f"INSERT OR REPLACE INTO k(rowid, x) VALUES (-5, {self.generator.number()})"), self.generator.change(), self.generator.select()):
+                if db.in_transaction:
+                    step.run_first(db)
+                    transaction.steps.append(step)
+            with contextlib.suppress(sqlite3.IntegrityError):
+                if db.in_transaction:
+                    db.execute("COMMIT")
+                    transaction.how = "committed"
+                    done.append(transaction)
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            time.sleep(0.02)
+        db.close()
+        return done
+
+    # --- What they answered ---
+
+    def read_answers(self, session, plan, lines):
+        """Finds the transactions of a session in the lines that it printed."""
+        transaction = None
+        for step in plan:
+            control = step if isinstance(step, str) else ""
+            answer, statuses = [], []
+            while len(statuses) < (1 if control or not step.tokens else 2):
+                if (line := next(lines, None)) is None:
+                    self.fail(f"session {session} stopped at this step, or its status is unknown", step, *answer)
+                if found := STATUS.fullmatch(line):
+                    statuses.append(found)
+                else:
+                    answer.append(line)
+            # After OR ROLLBACK, the question for the rowids can be a transaction of its own. So only the status before it counts.
+            status = statuses[0]
+            self.saw, self.made, self.together = (int(status[name] or 0) for name in ("saw", "made", "together"))
+            if control:
+                step = Step(control[:-1])
+            step.take("\n".join(answer))
+            refused = any(reason in step.error for reason in NOT_NOW)
+            if refused:
+                if self.only_concurrent:
+                    self.fail(f"session {session} was refused, but nobody holds a lock", step.sql, step.error)
+                self.seen["refused because of a lock or an old snapshot"] += 1
+
+            if control.startswith("BEGIN"):
+                if step.error and not refused:
+                    self.fail(f"{control} fails in session {session}", step.error)
+                transaction = None if refused else Transaction(session, control[:-1])
+            elif control.startswith("PRAGMA"):
+                if step.error:
+                    self.fail(f"{control} fails in session {session}", step.error)
+            elif control and not transaction:
+                if "no transaction is open" not in step.error:
+                    self.fail(f"{control} works in session {session} without a transaction", step.error)
+            elif control:
+                if self.end_in_file(transaction, step, refused):
+                    transaction = None
+            elif not transaction:
+                if not refused:
+                    transaction = Transaction(session, "alone")
+                    transaction.steps.append(step)
+                    self.finish_in_file(transaction, "committed")
+                    transaction = None
+            elif not refused:
+                transaction.steps.append(step)
+                if "The whole transaction was rolled back" in step.error:
+                    self.finish_in_file(transaction, "ended by OR ROLLBACK")
+                    transaction = None
+
+    def end_in_file(self, transaction, step, refused):
+        """Returns whether the transaction is over."""
+        if refused:
+            return False
+        if step.error.startswith("FOREIGN KEY"):
+            self.seen["commits refused because of a deferred key"] += 1
+            transaction.steps.append(step)
+            return False
+        if step.error and CONFLICT not in step.error or step.rows:
+            self.fail(f"{step.sql} fails in session {transaction.session}", step.error, step.rows)
+        transaction.error = step.error
+        self.finish_in_file(transaction, "failed" if step.error else "rolled back" if step.sql == "ROLLBACK" else "committed")
+        return True
+
+    def finish_in_file(self, transaction, how):
+        transaction.how, transaction.snapshot, transaction.made = how, self.saw, self.made if how == "committed" else 0
+        self.done.append(transaction)
+        if transaction.made:
+            self.seen[f"commits whose sync saved {self.together}"] += 1
+        elif how == "committed":
+            how = "committed without a change"
+        self.seen[f"{transaction.kind}: {how}"] += 1
+
+    # --- The order ---
+
+    def check_order(self):
+        """Runs all transactions again, one after another. Each one also runs in the state of its snapshot."""
+        last = self.newest()
+        ours = [transaction for transaction in self.done if transaction.kind != "sqlite3" and transaction.made]
+        self.commits = {transaction.made: transaction for transaction in ours}
+        # sqlite3 made the commits that nobody else made, in the same order.
+        free = [number for number in range(self.first + 1, last + 1) if number not in self.commits]
+        theirs = [transaction for transaction in self.done if transaction.kind == "sqlite3"]
+        if len(self.commits) != len(ours) or len(free) != len(theirs):
+            self.fail(f"the numbers of the commits are wrong. sqlite3 made {len(theirs)}, and these belong to nobody", free, f"the others go from {self.first + 1} to {last}", sorted(transaction.made for transaction in ours))
+        for number, transaction in zip(free, theirs):
+            transaction.snapshot, self.commits[number] = number - 1, transaction
+        self.seen["sqlite3: committed"] += len(theirs)
+
+        for self.last in range(self.first, last + 1):
+            if self.last > self.first:
+                transaction = self.commits[self.last]
+                if transaction.snapshot >= self.last:
+                    self.fail(f"commit {self.last} says that it saw commit {transaction.snapshot}")
+                if different := transaction.run_again(self.serial):
+                    self.fail(f"not serializable: the transaction of session {transaction.session} saw commit {transaction.snapshot}, and in its place as commit {self.last} it gives another result", different)
+                self.seen["made again on newer pages"] += transaction.kind == "BEGIN CONCURRENT" and transaction.snapshot < self.last - 1
+            for transaction in self.done:
+                if transaction.snapshot == self.last:
+                    self.check_transaction(transaction, last)
+        if wrong := [transaction.snapshot for transaction in self.done if not self.first <= transaction.snapshot <= last]:
+            self.fail("transactions saw commits that nobody made", wrong)
+
+    def check_transaction(self, transaction, last):
+        """Here the serial copy is in the state of its snapshot."""
+        transaction.begin(self.serial, transaction.snapshot)
+        for step in transaction.steps:
+            if different := transaction.run_first(step):
+                self.fail(f"session {transaction.session} did not see its snapshot, commit {transaction.snapshot}", different)
+        changed = transaction.changed()
+        transaction.twin.close()
+        if transaction.how == "committed" and transaction.kind != "sqlite3" and changed != bool(transaction.made):
+            self.fail(f"session {transaction.session} made commit {transaction.made}, but whether it changed something is: {changed}", *(step.sql for step in transaction.steps))
+        if transaction.how == "failed":
+            self.check_reason(transaction, transaction.error, changed, last)
+
+
+def play(folder, kind, seed):
+    path = folder / f"{kind.__name__}-{seed}.db"
+    seen = kind(path, seed).play()
     path.unlink()
-    return seen + collections.Counter({"histories": 1})
+    return seen
 
 
 def main():
     if programs.CONCURRENT:
         return print("compare_transactions: not run. It chooses the kind of each transaction itself.")
     started = time.monotonic()
-    count = int(sys.argv[1]) if len(sys.argv) > 1 else HISTORIES
+    counts = {History: HISTORIES, ParallelHistory: WITH_THREADS}
+    if len(sys.argv) > 1:
+        counts = dict.fromkeys(counts, int(sys.argv[1]))
     first = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     with tempfile.TemporaryDirectory(prefix="bqlite-transactions-") as name:
         folder = pathlib.Path(name)
         programs.build(folder)
         seen = collections.Counter()
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
-            for job in concurrent.futures.as_completed([pool.submit(play, folder, seed) for seed in range(first, first + count)]):
+            for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
-    for what in ("made again on newer pages", "read an old state", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed"):
+    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed")
+    for what in ("read an old state", *both, *(f"threads, {what}" for what in both)):
         check(seen[what], f"this never happened: {what}", seen)
-    failed, committed = seen["BEGIN CONCURRENT: failed"], seen["BEGIN CONCURRENT: committed"]
-    print(f"compare_transactions: {count} random histories are serializable, {time.monotonic() - started:.0f} seconds")
-    print(f"  of {failed + committed} concurrent transactions with changes, {failed} failed, and {sum(number for what, number in seen.items() if what.startswith('not needed'))} of these failures were not needed")
+    print(f"compare_transactions: {counts[History]} random histories in turns and {counts[ParallelHistory]} with threads are serializable, {time.monotonic() - started:.0f} seconds")
+    for where, name in (("", "in turns"), ("threads, ", "with threads")):
+        failed, committed, again = (seen[f"{where}{what}"] for what in ("BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: committed", "made again on newer pages"))
+        print(f"  {name}: of {failed + committed} concurrent transactions with changes, {failed} failed, and {again} were made again on newer pages")
+    print(f"  in turns: {sum(number for what, number in seen.items() if what.startswith('not needed'))} of the failures were not needed")
+    # Each commit says how many its sync saved.
+    commits = {together: seen[f"threads, commits whose sync saved {together}"] for together in range(1, 9)}
+    shared = sum(number / together for together, number in commits.items() if together > 1)
+    check(shared > counts[ParallelHistory] / 10, "hardly any sync saved more than one commit", commits)
+    print(f"  with threads: {sum(commits.values())} commits needed {shared + commits[1]:.0f} syncs, and {shared:.0f} of these saved more than one commit")
     print("  " + ", ".join(f"{what}: {number}" for what, number in sorted(seen.items())))
 
 

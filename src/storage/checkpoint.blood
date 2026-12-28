@@ -106,6 +106,25 @@ fn Wal.last_safe_frame(w: Wal, frames: u64) -> u64 needs { std.sys.Fs } fails { 
 /// The folder needs no sync: if the log comes back after a power loss, it has the same pages as the file. Before the file
 /// changes in another way, the folder is synced: by the first commit of the next log, or by the next journal.
 fn Pager.remove_log(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+    let common = p.common.share()
+    defer common.release()
+    std.sync.Shared.with_mutex(common.group) { mut group => p.remove_log_if_last(mut group)? }
+}
+
+/// Before a session closes its files: if this is refused or fails, the log stays, and the next program that opens the file uses it.
+/// Sessions in other threads do this one after another, and each one also gives up its lock on the file in its turn. Otherwise
+/// two of them could find the lock of the other one, and each would leave the log to the other.
+fn Pager.leave_log(mut p: Pager) needs { std.sys.Fs } requires !p.in_transaction() {
+    let common = p.common.share()
+    defer common.release()
+    std.sync.Shared.with_mutex(common.group) { mut group =>
+        p.remove_log_if_last(mut group) ?? ()
+        unlock(p.file)
+    }
+}
+
+fn Pager.remove_log_if_last(mut p: Pager, mut group: Group) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+    group.close_index()
     lock_exclusive(p.file)?
     errdefer { exclusive_to_shared(p.file) ?? () }
     if p.copy_log(.Passive)?.frames is .Some((frames, copied)) && frames == copied { return p.wal.delete()? }

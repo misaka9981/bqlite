@@ -48,32 +48,37 @@ pub linear struct Pager {
     changes_before: u64,
     /// The number of this session, and what it shares with the other sessions of the file.
     session: u64,
-    recent: std.sync.Shared<Mutex<Recent>>,
+    common: Common,
+    /// What the last transaction did, for `.sessions` in the shell. With a log, `saw` is the last commit in its snapshot.
+    /// `made` is its own commit, and `together` is how many commits its sync saved.
+    pub saw: Option<u32>,
+    pub made: Option<u32>,
+    pub together: u64,
 }
 
 /// Opens a file that exists. If it cannot be written, it is opened for reading.
 pub fn Pager.open(path: str) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
-    let recent = new_recent()
-    defer std.sync.Shared.release_mutex(move recent)
-    open_for_session(path, 1, recent)?
+    let common = Common.new()
+    defer common.release()
+    open_for_session(path, 1, common)?
 }
 
-fn open_for_session(path: str, session: u64, recent: std.sync.Shared<Mutex<Recent>>) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
-    try { open_as(path, .ReadWrite, session, recent)? } catch {
+fn open_for_session(path: str, session: u64, common: Common) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { open_as(path, .ReadWrite, session, common)? } catch {
         e => {
             if e.kind == .NotFound { fail e }
-            open_as(path, .Read, session, recent)?
+            open_as(path, .Read, session, common)?
         },
     }
 }
 
-fn open_as(path: str, how: std.sys.OpenHow, session: u64, recent: std.sync.Shared<Mutex<Recent>>) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
+fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.Fs.open(path, how)?
     errdefer std.sys.Fs.close_quiet(move file)
     // The journal lies next to the real file, not next to a link to it. sqlite3 looks there too.
     let real = std.sys.Fs.resolve(path)?
     let folder = std.path.parent(real) ?? "."
-    std.sync.Shared.with_mutex(recent) { mut recent => recent.sessions += 1 }
+    std.sync.Shared.with_mutex(common.recent) { mut recent => recent.sessions += 1 }
     let header = Header { page_size: NEW_PAGE_SIZE, reserved: 0, change_counter: 0, page_count: 0, first_trunk: 0, free_pages: 0 }
     Pager {
         file: move file,
@@ -101,7 +106,10 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, recent: std.sync.Share
         changes: [],
         changes_before: 0,
         session,
-        recent: recent.share(),
+        common: common.share(),
+        saw: .None,
+        made: .None,
+        together: 0,
     }
 }
 
@@ -109,11 +117,10 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, recent: std.sync.Share
 /// copies the log into the file and deletes it.
 pub fn Pager.close(move p: Pager) needs { std.sys.Fs } {
     p.rollback()
-    // If this is refused or fails, the log stays, and the next program that opens the file uses it.
-    if p.wal.is_open() { p.remove_log() ?? () }
-    let Pager { file, wal, recent, .. } = move p
-    std.sync.Shared.with_mutex(recent) { mut recent => recent.sessions -= 1 }
-    std.sync.Shared.release_mutex(move recent)
+    if p.wal.is_open() { p.leave_log() }
+    let Pager { file, wal, common, .. } = move p
+    std.sync.Shared.with_mutex(common.recent) { mut recent => recent.sessions -= 1 }
+    common.release()
     wal.close()
     std.sys.Fs.close_quiet(move file)
 }
@@ -125,6 +132,12 @@ pub fn Pager.begin(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, R
     p.start_reading()?
     errdefer p.rollback()
     p.read_state()?
+    p.note_snapshot()
+}
+
+fn Pager.note_snapshot(mut p: Pager) {
+    p.saw = if p.wal.is_open() { .Some(p.wal.now.commits) } else { .None }
+    p.made = .None
 }
 
 /// Reads the header, and forgets the copies of pages if another program changed the file.
@@ -200,10 +213,11 @@ pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.Io
             errdefer p.rollback()
             p.wal.read_again()?
             p.read_state()?
+            p.note_snapshot()
         }
         p.lock = .Reserved
         // Only the other sessions of this file can ask for the changes.
-        p.keeps_changes = p.concurrent || p.wal.is_open() && std.sync.Shared.with_mutex(p.recent) { mut recent => recent.sessions > 1 }
+        p.keeps_changes = p.concurrent || p.wal.is_open() && std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.sessions > 1 }
     }
     p.changes_before = p.changes.len()
     p.header_before = p.header
@@ -253,8 +267,7 @@ pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
 pub fn Pager.commit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     for rule in p.unmet.keys() { fail Refused { reason: rule.clone() } }
     if p.changed.is_empty() { return p.rollback() }
-    if p.concurrent { p.catch_up()? }
-    if p.wal.is_open() { p.commit_to_log()? } else { p.commit_with_journal()? }
+    if p.concurrent { p.commit_in_group()? } else if p.wal.is_open() { p.commit_to_log()? } else { p.commit_with_journal()? }
 }
 
 // --- Committing with a journal ---
@@ -346,6 +359,13 @@ fn Pager.start_reading(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoErro
         p.lock = .Shared
         return
     }
+    // Another session can delete the log now, and then it has the file alone for a moment. So this waits for its turn.
+    let common = p.common.share()
+    defer common.release()
+    std.sync.Shared.with_mutex(common.group) { mut _group => p.lock_and_repair()? }
+}
+
+fn Pager.lock_and_repair(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     try { lock_shared(p.file)? } catch {
         // The last program that closes a log takes the file for a moment.
         Refused { .. } => if std.sys.Fs.exists(p.wal.path)? { fail std.sys.io(.WouldBlock, p.wal.path) } else { fail Refused { reason: FILE_IN_USE } },
@@ -419,19 +439,45 @@ fn Pager.open_log_if_used(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoE
     p.wal.start_reading()?
 }
 
+/// The commit of a transaction that holds the write lock itself. Those of BEGIN CONCURRENT are in src/txn/group.blood.
 fn Pager.commit_to_log(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
+    let before = p.wal.now
     try {
-        // With a log, others see from its index that there is a commit. If each one also counted itself in the header, it would add page 1 to the log.
-        if p.header != p.old_header { p.count_change()? }
-        let before = p.wal.now
-        // This is the moment of commit, and its only sync.
+        p.make_room()?
+        before = p.wal.now
         p.wal.append(p.changed, p.header.page_count)?
-        p.remember_commit(before)
-        p.keep_new_pages()
+        // This is the moment of commit, and its only sync.
+        p.wal.sync()?
+        p.wal.publish(p.wal.now)?
     } catch {
-        std.sys.IoError { kind, .. } => { p.rollback(); fail Refused { reason: "the change was not saved: $kind. The file is as it was before." } },
-        Refused { reason } => { p.rollback(); fail Refused { reason: "the change was not saved: $reason" } },
+        std.sys.IoError { kind, .. } => { let gone = p.wal.take_back(before); fail p.not_saved("$kind", gone) }
+        Refused { reason } => { let gone = p.wal.take_back(before); fail p.not_saved(reason, gone) }
     }
+    p.remember_commit(before)
+    p.saved(1)
+}
+
+/// The last step before the changed pages go into the log. After it, `wal.now` is the state to go back to if that fails.
+fn Pager.make_room(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // With a log, others see from its index that there is a commit. If each one also counted itself in the header, it would add page 1 to the log.
+    if p.header != p.old_header { p.count_change()? }
+    p.wal.make_room()?
+}
+
+/// The commit failed, so this transaction ends with nothing. `gone` is what `Wal.take_back` returned.
+fn Pager.not_saved(mut p: Pager, reason: str, gone: bool) -> Refused needs { std.sys.Fs } {
+    // What this session knows about the frames includes its own ones, and maybe others that failed. The next frames with these
+    // numbers can have other pages.
+    p.wal.forget_pages()
+    p.rollback()
+    Refused { reason: "the change was not saved: $reason. ${if gone { "The file is as it was before." } else { "Nobody sees it, but a power loss before the next commit could bring it back." }}" }
+}
+
+/// The commit is safe, together with others or alone, and everybody sees it.
+fn Pager.saved(mut p: Pager, together: u64) needs { std.sys.Fs } {
+    p.made = .Some(p.wal.now.commits)
+    p.together = together
+    p.keep_new_pages()
     let frames = p.wal.now.frames
     p.rollback()
     // The commit is safe already. If this stops early, the log stays as it is, and the next commit tries again.

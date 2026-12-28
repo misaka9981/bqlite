@@ -1,0 +1,237 @@
+namespace bqlite
+
+// One sync for many commits.
+//
+// The sync is by far the longest part of a commit, and it saves everything that is in the log by then. So the commits of all
+// sessions share it:
+//
+//   append    in its turn, a commit checks its reads against all commits in the log, and adds its pages behind them
+//   sync      one of those that wait syncs the log for all of them. Meanwhile, the next ones append
+//   publish   the synced state goes into the index, and each commit in it gets its answer
+//
+//   session 1   append | sync for 1 ........ publish |
+//   session 2     append | wait ......................| sync for 2 and 3 ... publish |
+//   session 3        append | wait ...................| wait ....................... |
+//
+// Why a crash at any time leaves a start of the order of the commits, with every commit that was answered:
+//
+//   1. The log has the commits in their order, because each one is appended behind all others. A frame counts only if all
+//      frames before it are right. So a recovery finds the first commits of the log, and each one complete.
+//   2. A commit is answered after a sync that began when its frames were in the log. This sync also saved everything before
+//      them. So the recovery finds this commit.
+//   3. Before that sync, the index does not have the commit. So no reader, no other program, and no checkpoint uses it. Only
+//      later commits build on it. They are behind it in the log, so they never survive without it.
+//   4. The group holds the write lock from its first append until all of it is published. So nobody writes over these frames.
+
+/// The commits of this process that are in the log, but not published yet. Only the session whose turn it is uses this.
+struct Group {
+    /// The session that takes the write lock can get its answer before the others do, so it cannot be the owner of the lock. A lock
+    /// belongs to an open file, so the group opens the index once more for itself. This is open only while a session has the log
+    /// open, because after that, another program can delete the index.
+    index: Option<WalIndex>,
+    /// Whether the group has the write lock of the log.
+    locked: bool,
+    /// What everybody sees, and the state behind the last commit in the log. They count only while the group has the lock.
+    published: Snapshot,
+    newest: Snapshot,
+    /// The sessions with a commit between these two states, in the order of the log. A session waits for one commit at a time.
+    waiting: Vec<u64>,
+    /// Whether one of them syncs the log now. Those that cannot do anything until then wait for the flag. Each sync has a new one.
+    syncing: bool,
+    synced: std.sync.Shared<std.sync.WaitFlag>,
+    /// The answers that the sessions did not take yet.
+    answers: Map<u64, CommitAnswer>,
+    /// Since when the group takes the lock again and again, when it released it for the last time, and whether it takes a break.
+    busy_since: u64,
+    free_since: u64,
+    on_break: bool,
+}
+
+enum CommitAnswer {
+    /// One sync saved so many commits, up to this state.
+    Saved { together: u64, state: Snapshot },
+    /// See `Wal.take_back` for `gone`.
+    Failed { reason: str, gone: bool },
+}
+
+fn Group.new() -> Group { Group { index: .None, locked: false, published: NO_FRAMES, newest: NO_FRAMES, waiting: [], syncing: false, synced: std.sync.Shared.new(std.sync.WaitFlag.new()), answers: Map.new(), busy_since: 0, free_since: 0, on_break: false } }
+
+fn Group.close(move group: Group) needs { std.sys.Fs } {
+    let Group { index, synced, .. } = move group
+    std.sync.Shared.release(move synced)
+    close_files(.None, move index)
+}
+
+/// A session calls this before it closes the log. If another one waits, that one does it later.
+fn Group.close_index(mut group: Group) needs { std.sys.Fs } {
+    if !group.locked { close_files(.None, std.mem.replace(mut group.index, .None)) }
+}
+
+/// The commit of a concurrent transaction. If somebody else writes now, it is refused, and the transaction stays open.
+fn Pager.commit_in_group(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
+    loop {
+        let wait = p.append_in_turn()?
+        if wait == 0 { break }
+        // Sleeping with the clock service would mean that every caller of `commit` needs a clock.
+        let _ = std.sync.WaitFlag.new().wait_timeout(wait)
+    }
+    p.wait_for_answer()?
+}
+
+// --- Append ---
+
+/// Checks this transaction and appends it. Returns 0 then. Otherwise it is time for a break, and this returns after how many
+/// nanoseconds to try again.
+fn Pager.append_in_turn(mut p: Pager) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
+    let common = p.common.share()
+    defer common.release()
+    std.sync.Shared.with_mutex(common.group) { mut group =>
+        let wait = group.break_left()
+        if wait == 0 {
+            if !group.take_lock(p.wal.index_path)? { fail Refused { reason: SOMEBODY_WRITES } }
+            defer group.release_lock()
+            p.wal.writes = true
+            // An error here is only about this transaction, because nothing of it is in the log.
+            p.catch_up(if group.waiting.is_empty() { .None } else { .Some(group.newest) })?
+            if group.waiting.is_empty() { group.published = p.wal.now }
+            try {
+                p.make_room()?
+                let before = p.wal.now
+                // The log can have started again.
+                if group.waiting.is_empty() { group.published = before }
+                p.wal.grow(p.changed.len())?
+                p.wal.append(p.changed, p.header.page_count)?
+                p.remember_commit(before)
+                group.newest = p.wal.now
+                group.waiting.push(p.session)
+            } catch {
+                std.sys.IoError { kind, .. } => { let gone = p.fail_group(mut group, "$kind"); fail p.not_saved("$kind", gone) }
+                Refused { reason } => { let gone = p.fail_group(mut group, reason); fail p.not_saved(reason, gone) }
+            }
+            p.wal.writes = false
+        }
+        wait
+    }
+}
+
+/// Returns false if another program or a transaction without CONCURRENT writes now.
+fn Group.take_lock(mut group: Group, index_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if group.index is .None { close_files(.None, std.mem.replace(mut group.index, .Some(WalIndex.open(index_path)?))) }
+    if group.index is .Some(index) {
+        // A session that begins to read can hold this lock for a moment too: see `Wal.newest_snapshot`.
+        for _ in 0..TRIES { if !group.locked { group.locked = index.lock(WRITE_LOCK, 1)? } }
+    }
+    group.locked
+}
+
+/// Only if nothing waits: another program may write only behind frames that are published.
+fn Group.release_lock(mut group: Group) needs { std.sys.Fs } {
+    if !group.waiting.is_empty() || !group.locked { return }
+    if group.index is .Some(index) { index.unlock(WRITE_LOCK, 1) }
+    group.locked = false
+    group.free_since = std.perf.now_ns()
+}
+
+/// With many writers, a new commit is always there before the last one is published, so the group would never release the lock.
+/// Other programs can only ask for it again and again, and a sleeping sqlite3 does so every 100 ms. So after 2 seconds, nothing
+/// is appended until the lock was free for 200 ms.
+const BUSY_NS: u64 = 2000000000
+const BREAK_NS: u64 = 200000000
+
+/// How long to wait before the next look at the break. 0 if there is none.
+fn Group.break_left(mut group: Group) -> u64 {
+    let now = std.perf.now_ns()
+    let free = if group.locked { 0 } else { now - group.free_since }
+    if free >= BREAK_NS {
+        group.on_break = false
+        group.busy_since = now
+    }
+    if now - group.busy_since >= BUSY_NS { group.on_break = true }
+    if group.on_break { BREAK_NS - free } else { 0 }
+}
+
+// --- Sync and publish ---
+
+/// What a commit can do that waits for its answer.
+enum NextStep { Take(CommitAnswer), Sync(GroupSync), Wait(std.sync.Shared<std.sync.WaitFlag>) }
+
+/// What a sync saves: the first `count` commits that wait, up to this state.
+@derive(Copy)
+struct GroupSync { count: u64, state: Snapshot }
+
+/// Ends the transaction with the answer that its commit gets. If nobody syncs the log, this one does, for all that wait.
+fn Pager.wait_for_answer(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
+    loop {
+        match move p.next_step() {
+            .Take(answer) => return p.take_answer(answer)?,
+            .Sync(sync) => {
+                let error: Option<str> = try { p.wal.sync()?; Option.None } catch { e => Option.Some("${e.kind}") }
+                p.end_sync(sync, error)
+            }
+            .Wait(synced) => {
+                let _ = std.sync.Shared.with(synced) { flag => flag.wait_timeout(std.u64.MAX) }
+                std.sync.Shared.release(move synced)
+            }
+        }
+    }
+}
+
+fn Pager.next_step(p: Pager) -> NextStep {
+    let session = p.session
+    std.sync.Shared.with_mutex(p.common.group) { mut group =>
+        if group.answers.remove(session) is .Some(answer) { return .Take(answer) }
+        if group.syncing { return .Wait(group.synced.share()) }
+        group.syncing = true
+        NextStep.Sync(GroupSync { count: group.waiting.len(), state: group.newest })
+    }
+}
+
+/// Publishes what was synced, or fails it.
+fn Pager.end_sync(mut p: Pager, sync: GroupSync, error: Option<str>) needs { std.sys.Fs } {
+    let common = p.common.share()
+    defer common.release()
+    std.sync.Shared.with_mutex(common.group) { mut group =>
+        let failure = error.clone()
+        // During the sync, an append can have failed. Then this commit has its answer, and those that wait now came later.
+        if failure.is_none() && !group.answers.contains(p.session) {
+            try {
+                p.wal.publish(sync.state)?
+                group.published = sync.state
+                for session in group.waiting.view_of()[..sync.count] { group.answers.insert(session, .Saved { together: sync.count, state: sync.state }) }
+                group.waiting.drop_front(sync.count)
+            } catch { e => { failure = .Some("${e.kind}") } }
+        }
+        // If nothing waits any more, the group does not have the write lock, and somebody else can have written to the log since.
+        if failure is .Some(reason) && !group.waiting.is_empty() { let _ = p.fail_group(mut group, reason) }
+        group.release_lock()
+        group.syncing = false
+        std.sync.Shared.with(group.synced) { flag => flag.notify_all() }
+        std.sync.Shared.release(std.mem.replace(mut group.synced, std.sync.Shared.new(std.sync.WaitFlag.new())))
+    }
+}
+
+/// Fails every commit that is not published, and removes it from the log. The next commit goes on from the published state.
+///
+/// After a sync that failed, nobody knows which bytes are on the disk. Another sync could say that all is well without writing
+/// them again. The commits that came during the sync build on the others, so they cannot stay either. An append fails when the
+/// disk is full or broken. The commits before it could still be saved, but one rule for both is simpler, and right too: none
+/// of them was answered, so nobody relies on them. Returns what `Wal.take_back` returns.
+fn Pager.fail_group(mut p: Pager, mut group: Group, reason: str) -> bool needs { std.sys.Fs } {
+    let gone = p.wal.take_back(group.published)
+    for session in group.waiting { group.answers.insert(session, .Failed { reason: reason.clone(), gone }) }
+    let lost = group.waiting.len()
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.commits.truncate(recent.commits.len() - lost) }
+    group.waiting.clear()
+    group.newest = group.published
+    gone
+}
+
+fn Pager.take_answer(mut p: Pager, answer: CommitAnswer) needs { std.sys.Fs } fails { Refused } {
+    match answer {
+        .Saved { together, state } => {
+            p.wal.safe = state
+            p.saved(together)
+        }
+        .Failed { reason, gone } => fail p.not_saved(reason, gone),
+    }
+}

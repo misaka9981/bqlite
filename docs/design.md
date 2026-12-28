@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 8, and 9a.
+Done: blocks 1 to 9.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -364,6 +364,7 @@ COMMIT: nobody committed since 7
 | `src/txn/reads.blood` | What a transaction read: rows, and ranges of rows and index entries |
 | `src/txn/changes.blood` | What it changed: each row and index entry with its old and new bytes |
 | `src/txn/database.blood` | One open file with its sessions, and the changes of recent commits |
+| `src/txn/group.blood` | Commits that share one sync, and why a crash cannot break their order |
 
 - **Row versions stay outside the table, in the log of block 8.** A snapshot reads old pages from there, so nothing new is needed for old versions. The first plan kept a second store of old rows in memory. This one has less code, survives a crash by itself, and lets sessions read in parallel. Its price: while one snapshot stays open, the log grows by whole pages and not by rows.
 - **`BEGIN CONCURRENT`** starts a transaction that takes no write lock. It runs like any other one, on its own copies of the changed pages. Nothing in the executor changes.
@@ -380,9 +381,23 @@ COMMIT: nobody committed since 7
 ### 9b: threads and shared syncs
 
 - **Each session has its own pager,** so threads read and compute at the same time. Only the commit goes one after another.
-- **One sync for many commits:** a commit takes its turn, checks its reads, and adds its pages to the log, but does not sync yet. The next one can already build on it. Then one of them syncs the log for all that are in it, and only then others see these commits, and each one is answered. While that sync runs, the next commits gather. So eight writers do not wait for eight syncs. If the sync fails, all commits that wait for it fail.
+- **One sync for many commits:** the commit of a `BEGIN CONCURRENT` takes its turn, checks its reads, and adds its pages to the log, but does not sync yet. The next one can already build on it. Then one of them syncs the log for all that are in it, and only then others see these commits, and each one is answered. While that sync runs, the next commits gather. So eight writers do not wait for eight syncs. If the sync or an append fails, all commits that nobody sees yet fail, also those that came during the sync, because they build on the others.
 - **After a crash,** the log can hold commits that were not answered yet. Recovery keeps the first ones that are complete. This is right: they are a start of the same order.
 - **The commit knows every changed row, its old and new values, and its place in the order.** A later stream of changes can start from there.
+- **Other transactions keep their own sync.** `BEGIN`, `BEGIN IMMEDIATE`, and statements alone work as in block 8.
+- **Other programs get their turn.** Busy writers would never release the write lock. So after 2 seconds they leave it free for 200 ms. A waiting sqlite3 got it after 2.1 seconds at most.
+- **The log grows up to 4 MB ahead,** with zeros. On macOS, a write that makes a file longer waits until a running sync of this file is done. A write inside the file does not.
+- **Measured** with `tests/measure_writers.py`, commits per second:
+
+| Writers | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| bqlite | 185 | 208 | 412 | 869 | 1,612 |
+| commits per sync | 1.0 | 1.0 | 2.0 | 4.0 | 7.7 |
+| sqlite3 with the same strong sync | 212 | 212 | 215 | 197 | 196 |
+
+  One sync takes 4.0 ms, so nobody gets more than about 249 syncs per second. While one half of the writers waits for a sync, the other half appends. So a sync saves about half as many commits as there are writers. Eight threads that scan a table make 152 scans per second, and one makes 23.
+- **Checked:** 5,000 random histories with real threads, 500 kills, and a power loss, a failing sync, and a failing write at every call on the simulated disk.
+- **Not covered:** while writers never pause, the log cannot start again, so it grows. A `COMMIT` that meets another program's write is refused at once instead of waiting. The transaction stays open, and `COMMIT` can be tried again. Under heavy load, `tests/compare_shared.py` failed once in 18 runs because too many reads were refused. The cause is not known.
 
 ## Block 10: statistics and hash joins
 

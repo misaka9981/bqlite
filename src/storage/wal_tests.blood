@@ -89,8 +89,8 @@ priv fn number_after_restart() -> Option<i64> needs { std.sys.Fs } fails { std.s
 
 /// Ends the program without its last checkpoint, as `kill -9` does.
 fn Pager.kill(move db: Pager) needs { std.sys.Fs } {
-    let Pager { file, wal, recent, .. } = move db
-    std.sync.Shared.release_mutex(move recent)
+    let Pager { file, wal, common, .. } = move db
+    common.release()
     wal.close()
     std.sys.Fs.close_quiet(move file)
 }

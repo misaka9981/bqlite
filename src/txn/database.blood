@@ -3,23 +3,48 @@ namespace bqlite
 // Several transactions that change one file at the same time.
 //
 // `BEGIN CONCURRENT` takes a snapshot and no lock. The transaction changes its own copies of the pages, and writes down what
-// it read and what it changed. At its commit, it takes the write lock, and looks at the commits that came after its snapshot:
+// it read and what it changed. At its commit, it waits for its turn, and looks at the commits that came after its snapshot:
 //
 //   none                                      its pages go to the log as they are
 //   some, but they changed nothing it read    it makes its changes again on the newest pages, and those go to the log
 //   one changed something that it read        it fails, and nothing of it stays
+//
+// What happens in the log then is in group.blood.
 
-/// One open file with its sessions. Each session is a pager with its own transaction.
-pub linear struct Database { path: str, recent: std.sync.Shared<Mutex<Recent>> }
+/// One open file with its sessions. Each session is a pager with its own transaction, and one thread uses it.
+pub struct Database { path: str, common: Common }
 
-/// What the sessions of a file share. Only this process knows it.
+/// What the sessions of a file share. Only this process knows it, and all threads use it. Who needs both takes `group` first. So no
+/// two threads wait for each other.
+struct Common {
+    recent: std.sync.Shared<Mutex<Recent>>,
+    /// The commits that are on their way. A commit has its turn while it holds this.
+    group: std.sync.Shared<Mutex<Group>>,
+}
+
+fn Common.new() -> Common {
+    Common {
+        recent: std.sync.Shared.new_mutex(Recent { sessions: 0, commits: [], snapshots: Map.new(), rowids: Map.new() }),
+        group: std.sync.Shared.new_mutex(Group.new()),
+    }
+}
+
+fn Common.share(common: Common) -> Common { Common { recent: common.recent.share(), group: common.group.share() } }
+
+fn Common.release(move common: Common) needs { std.sys.Fs } {
+    let Common { recent, group } = move common
+    std.sync.Shared.release_mutex(move recent)
+    std.sync.Shared.release_mutex_with(move group) { move group => group.close() }
+}
+
+/// What sessions tell each other about their transactions.
 struct Recent {
     /// How many sessions are open.
     sessions: u64,
     /// The commits that an open concurrent transaction did not see, the oldest first.
     commits: Vec<Commit>,
-    /// The snapshot of each open concurrent transaction, by the number of its session.
-    snapshots: Map<u64, Snapshot>,
+    /// The snapshot of each open concurrent transaction, by the number of its session. `None` while it still takes it.
+    snapshots: Map<u64, Option<Snapshot>>,
     /// The largest rowid that each session chose for a new row, by the root of the table and the number of the session.
     rowids: Map<(u32, u64), i64>,
 }
@@ -27,32 +52,37 @@ struct Recent {
 /// A commit of one of the sessions. `after.commits` is its number.
 struct Commit { session: u64, before: Snapshot, after: Snapshot, rows: Vec<RowChange> }
 
-fn new_recent() -> std.sync.Shared<Mutex<Recent>> { std.sync.Shared.new_mutex(Recent { sessions: 0, commits: [], snapshots: Map.new(), rowids: Map.new() }) }
-
 /// The file at this path, without a session.
-pub fn Database.new(path: str) -> Database { Database { path: path.clone(), recent: new_recent() } }
+pub fn Database.new(path: str) -> Database { Database { path: path.clone(), common: Common.new() } }
+
+/// The same file with the same sessions, for another thread.
+pub fn Database.share(d: Database) -> Database { Database { path: d.path.clone(), common: d.common.share() } }
 
 /// Opens the file once more. Each session needs its own number.
-pub fn Database.open_session(d: Database, number: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } { open_for_session(d.path, number, d.recent)? }
+pub fn Database.open_session(d: Database, number: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } { open_for_session(d.path, number, d.common)? }
 
 /// The sessions are closed one by one, before or after this.
-pub fn Database.close(move d: Database) {
-    let Database { recent, .. } = move d
-    std.sync.Shared.release_mutex(move recent)
+pub fn Database.close(move d: Database) needs { std.sys.Fs } {
+    let Database { common, .. } = move d
+    common.release()
 }
 
 // --- Begin ---
 
 /// Starts a transaction that others do not have to wait for. It can fail at its commit, and then it can be tried again.
 pub fn Pager.begin_concurrent(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
+    let session = p.session
+    // Another session can make a commit before this one can say which snapshot it got. That commit must be kept for it.
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.snapshots.insert(session, .None) }
+    errdefer p.leave_recent()
     p.begin()?
     if !p.has_log() {
         p.rollback()
         fail Refused { reason: "BEGIN CONCURRENT needs a write-ahead log, because old pages must stay readable. Run this first: PRAGMA journal_mode = WAL;" }
     }
     p.concurrent = true
-    let (session, now) = (p.session, p.wal.now)
-    std.sync.Shared.with_mutex(p.recent) { mut recent => recent.snapshots.insert(session, now) }
+    let now = p.wal.now
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.snapshots.insert(session, .Some(now)) }
 }
 
 /// The transaction of this session is over, so it needs no old commits any more.
@@ -62,16 +92,18 @@ fn Pager.leave_recent(mut p: Pager) {
     p.keeps_changes = false
     p.changes = []
     let session = p.session
-    std.sync.Shared.with_mutex(p.recent) { mut recent =>
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent =>
         let _ = recent.snapshots.remove(session)
         recent.forget()
     }
 }
 
 /// Forgets the commits that every open transaction saw. This happens at the end of each transaction, so nothing else must clean up.
+/// A commit that is not published yet stays, because its own transaction is open until it is.
 fn Recent.forget(mut recent: Recent) {
     let known = recent.commits.len()
     for snapshot in recent.snapshots.values_view() {
+        let .Some(snapshot) = snapshot else { return }
         for i in 0..known { if recent.commits[i].before.has_same_data(snapshot) { known = i; break } }
     }
     recent.commits.drop_front(known)
@@ -81,7 +113,11 @@ fn Recent.forget(mut recent: Recent) {
 /// Whether a state has the same data as the older snapshot of a transaction that is still open. A checkpoint can start the
 /// log again without a commit. Then the log is empty, and the first salt is another one. No commit can hide behind that:
 /// the log starts again only after everything is in the database file, and nothing gets there while the transaction reads.
-fn Snapshot.has_same_data(now: Snapshot, old: Snapshot) -> bool { now == old || now.frames == 0 && now.commits == old.commits }
+/// With the same salt, an empty log is not a later state, but one from before. Numbers alone do not show that, because they
+/// start again when a program repairs the index.
+fn Snapshot.has_same_data(now: Snapshot, old: Snapshot) -> bool {
+    now == old || now.frames == 0 && now.commits == old.commits && (old.frames == 0 || now.salt_1 != old.salt_1)
+}
 
 // --- New rowids ---
 
@@ -91,7 +127,7 @@ fn Snapshot.has_same_data(now: Snapshot, old: Snapshot) -> bool { now == old || 
 /// Choosing is not reading: any free rowid is right, so a commit at the end of the table does not disturb this one.
 fn Pager.choose_rowid(p: Pager, tree: Tree, next: i64) -> i64 {
     let session = p.session
-    std.sync.Shared.with_mutex(p.recent) { mut recent =>
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent =>
         let chosen = next
         recent.rowids.for_each { key, last => if key.0 == tree.root && key.1 != session && last >= chosen && last < std.i64.MAX { chosen = last + 1 } }
         recent.rowids.insert((tree.root, session), chosen)
@@ -101,7 +137,8 @@ fn Pager.choose_rowid(p: Pager, tree: Tree, next: i64) -> i64 {
 
 // --- Commit ---
 
-/// Prepares the commit of a concurrent transaction. After this, it holds the write lock, and its pages belong to the newest state.
+/// Prepares the commit of a concurrent transaction, in its turn. After this, its pages belong to the state behind the last commit
+/// in the log, also if that commit is not published yet. `newest` is that state then.
 ///
 /// Why the result is as if the transactions ran one after another, in the order of their commits:
 ///
@@ -110,22 +147,22 @@ fn Pager.choose_rowid(p: Pager, tree: Tree, next: i64) -> i64 {
 ///   2. So if no commit after its snapshot changed something in these spans, it would read the same now, right behind those
 ///      commits. It would also do the same. A change of a row depends only on that row, and the transaction read it before:
 ///      to find it, or to see that the rowid is free. So `repeat` gives the rows and entries that a new run would give.
-///   3. The write lock stays from this check until the commit is in the log. So nobody gets in between, and its place in the
-///      order is the place of its commit.
+///   3. The turn lasts from this check until the commit is in the log, and the group holds the write lock. So nobody gets in
+///      between, and its place in the order is the place of its commit.
 ///
 /// A transaction that changed nothing does not come here. Its place is right behind the last commit in its snapshot.
 /// Two things are not in the spans, because any answer to them is right: which rowid is chosen, and which pages are free.
-fn Pager.catch_up(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
-    // If somebody else writes now, this is refused, and the transaction stays open.
-    if p.wal.start_writing()? { return }
-    errdefer p.rollback()
-    let .Some(now) = p.wal.newest_snapshot()? else { fail Refused { reason: "somebody else repairs the log now. $TRY_AGAIN" } }
+fn Pager.catch_up(mut p: Pager, newest: Option<Snapshot>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent && p.wal.writes {
+    // If this fails after it read a state that is not published, that state can still disappear.
+    errdefer { p.rollback(); p.wal.forget_pages() }
+    let .Some(now) = (if newest.is_some() { newest } else { p.wal.newest_snapshot()? }) else { fail Refused { reason: "somebody else repairs the log now. $TRY_AGAIN" } }
+    if now == p.wal.now { return }
     let .Some(commits) = p.commits_until(now) else { fail Refused { reason: "somebody else changed the file after this transaction began, for example another program, and bqlite does not know which rows. $TRY_AGAIN" } }
     let reads = std.mem.replace(mut p.reads, Reads.new())
     for of in mut reads.trees { of.merge() }
     for commit in commits { if p.conflict(reads, commit)? is .Some(reason) { fail Refused { reason: "$reason $TRY_AGAIN" } } }
 
-    try { p.wal.read_again()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Refused { reason: "somebody else is using the log now. $TRY_AGAIN" }, _ => ? }
+    try { if newest is .Some(state) { p.wal.read_unpublished(state)? } else { p.wal.read_again()? } } catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Refused { reason: "somebody else is using the log now. $TRY_AGAIN" }, _ => ? }
     // Without a commit in between, only the log started again, and the pages still fit.
     if commits.is_empty() { return }
     let rows = std.mem.replace(mut p.changes, [])
@@ -143,7 +180,7 @@ const TRY_AGAIN: str = "Nothing of this transaction was saved. Please try again:
 /// If there is a gap, somebody else made a commit there, and this returns `None`.
 fn Pager.commits_until(p: Pager, now: Snapshot) -> Option<Vec<Commit>> {
     let start = p.wal.now
-    std.sync.Shared.with_mutex(p.recent) { mut recent =>
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent =>
         let state = start
         let found: Vec<Commit> = []
         for commit in recent.commits {
@@ -158,7 +195,7 @@ fn Pager.remember_commit(mut p: Pager, before: Snapshot) {
     let (session, after) = (p.session, p.wal.now)
     if !p.keeps_changes { return }
     let rows = std.mem.replace(mut p.changes, [])
-    std.sync.Shared.with_mutex(p.recent) { mut recent => recent.commits.push(Commit { session, before, after, rows }) }
+    std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.commits.push(Commit { session, before, after, rows }) }
 }
 
 /// Why this transaction cannot come behind the commit. `None` if it can.

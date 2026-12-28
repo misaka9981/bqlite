@@ -1,13 +1,14 @@
 namespace bqlite
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 3 && args[0] == "create" { return run_create(args[1], args[2])? }
         if args.len() == 2 && args[0] == "info" { return run_info(args[1])? }
         if args.len() == 2 && args[0] == "shell" { return run_shell(args[1])? }
+        if args.len() >= 3 && args[0] == "parallel" { return run_parallel(args[1], args.view_of()[2..])? }
         if args.len() == 2 && args[0] == "parse" { return run_parse(args[1])? }
-        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH | shell PATH | parse PATH")
+        std.sys.Stdio.eprintln("usage: create FOLDER NAME | info PATH | shell PATH | parallel PATH FILE... | parse PATH")
         2
     }
 }
@@ -115,7 +116,8 @@ A line that starts with a dot is a command of this shell:
   .nullvalue X  print X for NULL, which is empty otherwise
   .stats        show how many pages were used since the last .stats
   .session N    go on as session N, which is like another person with the same file
-  .sessions     show all sessions, and what their transactions see
+  .sessions     show all sessions, what their transactions see, and what the last ones did
+  .output FILE  write the answers into this file from now on, or .output to show them again
   .help         show this list
   .exit         leave the shell
 To see the steps of a query, put EXPLAIN before it.
@@ -143,6 +145,11 @@ struct Shell {
     first_line: u64,
     /// What to print for NULL.
     null_text: str,
+    /// The file that gets the answers, after `.output FILE`.
+    file: Option<std.os.Fd>,
+    /// Whether this is one of several shells of `parallel`. Then answers and errors are kept together in `kept`.
+    parallel: bool,
+    kept: std.bytes.Bytes,
     failed: bool,
 }
 
@@ -155,26 +162,89 @@ fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         if status != 0 { return status }
         std.sys.Stdio.write_out("For help, type .help\n")?
     }
-    let database = Database.new(path)
-    let pager = try { database.open_session(1)? } catch {
+    let shell = try { Shell.open(Database.new(path), 1)? } catch {
         std.sys.IoError { kind, .. } => {
-            database.close()
             std.sys.Stdio.eprintln("cannot read $path: $kind")
             return 1
         },
     }
-    let shell = Shell { database, session: Session { number: 1, pager, begun: .None }, others: Vec.new_linear<Session>(), path: path.clone(), typing, waiting: "", first_line: 1, null_text: "", failed: false }
+    shell.typing = typing
     defer shell.close()
-    shell.run_lines()?
-    if shell.session.in_transaction() || (shell.others.view_linear().any { other => other.in_transaction() }) {
-        std.sys.Stdio.eprintln("the open transaction was rolled back. To keep its changes, run COMMIT; before you leave.")
-    }
+    shell.run_input()?
+    shell.say_what_is_open()
     // A person saw the errors already.
     if shell.failed && !typing { 1 } else { 0 }
 }
 
+/// What one of the files of `parallel` printed, and whether something in it failed.
+struct FileAnswer { text: std.bytes.Bytes, failed: bool }
+
+/// Runs each file with SQL at the same time, in a session and a thread of its own. Then it prints what each one answered, in
+/// the order of the files, with the errors where they came. Returns the exit status: 1 if something failed.
+fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let database = Database.new(path)
+    defer database.close()
+    let answers: Vec<FileAnswer> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<FileAnswer, std.tasks.NoError>>()
+        for i in 0..files.len() { tasks.push_linear(fork { run_file(database.share(), i + 1, files[i]) }) }
+        Vec.drain_with(move tasks) { move task => answers.push(task.join_ok()) }
+    }
+    for i in 0..files.len() {
+        std.sys.Stdio.write_out("--- ${files[i]}\n")?
+        std.sys.Stdio.write_out(answers[i].text)?
+    }
+    if (answers.any { answer => answer.failed }) { 1 } else { 0 }
+}
+
+/// Runs a file with SQL as `shell PATH < FILE` does, in the session with this number.
+fn run_file(move database: Database, session: u64, file: str) -> FileAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let path = database.path.clone()
+    let shell = try { Shell.open(move database, session)? } catch {
+        std.sys.IoError { kind, .. } => return FileAnswer { text: std.bytes.Bytes.from_vec(std.bytes.of_str("cannot read $path: $kind\n")), failed: true },
+    }
+    defer shell.close()
+    shell.parallel = true
+    let sql = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => { shell.report("cannot read $file: $kind"); "" }
+        std.Malformed { .. } => { shell.report("the text is not UTF-8"); "" }
+    }
+    let number: u64 = 0
+    let more = true
+    for line in std.text.lines(sql) {
+        number += 1
+        if shell.waiting.is_empty() { shell.first_line = number }
+        more = shell.run_line(line)
+        if !more { break }
+    }
+    if more { shell.run_rest() }
+    shell.say_what_is_open()
+    FileAnswer { text: shell.kept.clone(), failed: shell.failed }
+}
+
+fn Shell.open(move database: Database, session: u64) -> Shell needs { std.sys.Fs } fails { std.sys.IoError } {
+    errdefer database.close()
+    let path = database.path.clone()
+    let pager = database.open_session(session)?
+    Shell {
+        database: move database,
+        session: Session { number: session, pager, begun: .None },
+        others: Vec.new_linear<Session>(),
+        path,
+        typing: false,
+        waiting: "",
+        first_line: 1,
+        null_text: "",
+        file: .None,
+        parallel: false,
+        kept: std.bytes.Bytes.new(),
+        failed: false,
+    }
+}
+
 fn Shell.close(move shell: Shell) needs { std.sys.Fs } {
-    let Shell { database, session, others, .. } = move shell
+    let Shell { database, session, others, file, .. } = move shell
+    close_files(move file, .None)
     others.push_linear(move session)
     Vec.drain_with(move others) { move other => other.close() }
     database.close()
@@ -199,45 +269,75 @@ fn Shell.go_to_session(mut shell: Shell, number: u64) needs { std.sys.Fs } fails
 fn Session.description(session: Session) -> str {
     let pager = session.pager
     if session.begun is .Some(mode) { return "${Statement.Begin(mode)}, and nothing after it yet" }
-    if !pager.in_transaction() { return "no transaction" }
+    if !pager.in_transaction() {
+        let .Some(saw) = pager.saw else { return "no transaction" }
+        let made = if pager.made is .Some(commit) { "made commit $commit. Its sync saved ${pager.together}" } else { "made no commit" }
+        return "no transaction. The last one saw commit $saw and $made"
+    }
     let kind = if pager.concurrent { "BEGIN CONCURRENT" } else { "BEGIN" }
     let sees = if pager.has_log() { ", sees the file as of commit ${pager.wal.now.commits}" } else { "" }
     let changed = if pager.lock != .Reserved { "changed nothing" } else if pager.concurrent { "row changes: ${pager.changes.len()}" } else { "keeps other writers away" }
     "$kind$sees, $changed"
 }
 
-fn Shell.run_lines(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Runs the lines that a person types, or those of a file that is the standard input.
+fn Shell.run_input(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     // Room for the longest row, with each byte as two hex digits.
     let input = std.io.StdinLineReader.new(std.io.Options.bounded(2 * LONGEST_RECORD + 1000000))
     let number: u64 = 0
-    let more = true
-    while more {
+    loop {
         number += 1
         if shell.waiting.is_empty() { shell.first_line = number }
         if shell.typing { std.sys.Stdio.write_out(if shell.waiting.is_empty() { "bqlite> " } else { "   ...> " })? }
         try {
-            if input.next_line()? is .Some(line) {
-                more = shell.take_line(line)?
-            } else {
-                more = false
-                // As in sqlite3, the last statement does not need a `;`.
-                let sql = std.mem.replace(mut shell.waiting, "")
-                shell.run_sql(sql)?
-            }
+            let .Some(line) = input.next_line()? else { return shell.run_rest() }
+            if !shell.run_line(line) { return }
         } catch {
-            std.sys.IoError { kind, .. } => shell.report("cannot use ${shell.path}: $kind"),
-            Refused { reason } => shell.report(reason),
+            std.sys.IoError { kind, .. } => return shell.report("cannot read the next line: $kind. The shell stops here."),
             // Without the bad line, the rest of its statement could mean something else.
-            std.Malformed { .. } => { more = false; shell.report("the text is not UTF-8. The shell stops here.") },
-            std.io.TooLong { max } => { more = false; shell.report("a line can have at most $max bytes. The shell stops here.") },
+            std.Malformed { .. } => return shell.report("the text is not UTF-8. The shell stops here."),
+            std.io.TooLong { max } => return shell.report("a line can have at most $max bytes. The shell stops here."),
         }
     }
 }
 
-fn Shell.report(mut shell: Shell, reason: str) needs { std.sys.Stdio } {
+/// Returns false if the line ends the shell.
+fn Shell.run_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try { shell.take_line(line)? } catch {
+        std.sys.IoError { kind, .. } => { shell.report("cannot use ${shell.path}: $kind"); true }
+        Refused { reason } => { shell.report(reason); true }
+    }
+}
+
+/// As in sqlite3, the last statement does not need a `;`.
+fn Shell.run_rest(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let sql = std.mem.replace(mut shell.waiting, "")
+    try { shell.run_sql(sql)? } catch {
+        std.sys.IoError { kind, .. } => shell.report("cannot use ${shell.path}: $kind"),
+        Refused { reason } => shell.report(reason),
+    }
+}
+
+/// Prints an answer: at once, into the file of `.output`, or after all files of `parallel` are done.
+fn Shell.print(mut shell: Shell, text: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if shell.file is .Some(file) { std.sys.Fs.write_all(file, text)? } else if shell.parallel { shell.kept.push_bytes(text) } else { std.sys.Stdio.write_out(text)? }
+}
+
+fn Shell.print_error(mut shell: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    // If the file of `.output` cannot be written, the statement before this one said so already.
+    if shell.parallel { shell.print("$text\n") ?? () } else { std.sys.Stdio.eprintln(text) }
+}
+
+fn Shell.report(mut shell: Shell, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
     shell.failed = true
     // A person sees the line that was wrong. In a file it needs a number.
-    std.sys.Stdio.eprintln(if shell.typing { "error: $reason" } else { "error near line ${shell.first_line}: $reason" })
+    shell.print_error(if shell.typing { "error: $reason" } else { "error near line ${shell.first_line}: $reason" })
+}
+
+fn Shell.say_what_is_open(mut shell: Shell) needs { std.sys.Fs, std.sys.Stdio } {
+    if shell.session.in_transaction() || (shell.others.view_linear().any { other => other.in_transaction() }) {
+        shell.print_error("the open transaction was rolled back. To keep its changes, run COMMIT; before you leave.")
+    }
 }
 
 /// Returns false if the line ends the shell.
@@ -290,7 +390,13 @@ fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys
         let text = std.text.trim(command[9..])
         let number = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
         if number == 0 { fail Refused { reason: "a session has a number from 1 on, as in: .session 2" } }
+        if shell.parallel { fail Refused { reason: "with parallel, each file is one session. Put the statements of another session into another file." } }
         shell.go_to_session(number)?
+    } else if command == ".output" {
+        close_files(std.mem.replace(mut shell.file, .None), .None)
+    } else if command.starts_with(".output ") {
+        let file = std.sys.Fs.open(std.text.trim(command[8..]), .Truncate)?
+        close_files(std.mem.replace(mut shell.file, .Some(move file)), .None)
     } else if command == ".sessions" {
         let lines: Vec<(u64, str)> = [(shell.session.number, "* ${shell.session.number}: ${shell.session.description()}\n")]
         for i in 0..shell.others.len_linear() { lines.push((shell.others[i].number, "  ${shell.others[i].number}: ${shell.others[i].description()}\n")) }
@@ -307,7 +413,7 @@ fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys
     } else {
         fail Refused { reason: "there is no command $command. To see all commands, run: .help" }
     }
-    std.sys.Stdio.write_out(answer)?
+    shell.print(answer)?
     true
 }
 
@@ -363,7 +469,7 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
             if shell.session.pager.in_transaction() { return shell.report("a checkpoint cannot run inside a transaction. End it with COMMIT or ROLLBACK first.") }
             let result = shell.session.pager.checkpoint(mode)?
             let counts = if result.frames is .Some((frames, copied)) { "$frames|$copied" } else { "-1|-1" }
-            return std.sys.Stdio.write_out("${if result.busy { "1" } else { "0" }}|$counts\n")?
+            return shell.print("${if result.busy { "1" } else { "0" }}|$counts\n")?
         }
         _ => {}
     }
@@ -378,7 +484,7 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
         match move work {
             .Print(plan) => shell.print_rows(move plan)?,
             .Change(plan) => if run_change(mut shell.session.pager, move plan)? is .Some(reason) { shell.report(reason) },
-            .Explain(text) => std.sys.Stdio.write_out(text)?,
+            .Explain(text) => shell.print(text)?,
         }
         if alone { shell.session.pager.commit()? }
     } catch {
@@ -409,7 +515,7 @@ fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { s
         has_log = !has_log
         shell.session.pager.use_log(has_log)?
     }
-    std.sys.Stdio.write_out(if has_log { "wal\n" } else { "delete\n" })?
+    shell.print(if has_log { "wal\n" } else { "delete\n" })?
 }
 
 /// A statement that is ready to run.
@@ -440,12 +546,12 @@ fn Shell.print_rows(mut shell: Shell, move plan: Plan) needs { std.sys.Fs, std.s
     loop {
         let row = try { plan.next(mut shell.session.pager)? } catch {
             // The rows before the damaged one are good.
-            e => { std.sys.Stdio.write_out(lines)?; fail e }
+            e => { shell.print(lines.view_of())?; fail e }
         }
         if row is .Some(row) { push_line(mut lines, row, shell.null_text) }
         // One write for many short rows is faster than one for each.
         if row.is_none() || lines.len() > 65536 {
-            std.sys.Stdio.write_out(lines)?
+            shell.print(lines.view_of())?
             lines = std.bytes.Bytes.new()
         }
         if row.is_none() { return }

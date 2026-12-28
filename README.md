@@ -6,6 +6,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Power loss:** a change is done completely or not at all, and a finished change survives. Tests cut the power on a simulated disk to check this.
 - **Write-ahead log:** after `PRAGMA journal_mode = WAL`, a commit adds the new pages to a second file, `school.db-wal`, with one sync instead of five. `PRAGMA wal_checkpoint` copies them into the database. bqlite also does that when the log is long, and when it closes the file. Several programs, `sqlite3` too, can read such a file while one of them writes. Each transaction sees one state of the data until it ends.
 - **Concurrent transactions:** with such a log, `BEGIN CONCURRENT` starts a transaction that waits for nobody and that nobody waits for. At `COMMIT`, bqlite checks whether another commit changed something that the transaction read. If not, both count, even if they changed the same page. If so, the transaction fails, and the message says what happened. Then run it again. The result is always as if the transactions ran one after another.
+- **Threads:** each session can run in its own thread. When several of them commit `BEGIN CONCURRENT` transactions at the same time, one sync saves all of them. So 8 writers make about 4 times as many commits per second as one.
 - **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `EXPLAIN` shows which index a query uses, and `NOT INDEXED` after a table forbids them.
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
@@ -44,6 +45,8 @@ COMMIT;  -- fails: to find Ann, this transaction read all rows, and session 2 in
 
 `shell school.db < file.sql` runs a file. It prints what `sqlite3 school.db < file.sql` prints.
 
+`parallel school.db a.sql b.sql` runs several files at the same time, each one in its own session and thread. When all are done, it prints a line `--- a.sql` and what this file printed, then the same for the next file. Errors are between the rows, where they happened. bqlite does not run a failed transaction again. To see answers at once, let a file write them into another one with `.output FILE`. In a session without a transaction, `.sessions` says which commit the last transaction saw, which one it made, and how many commits its sync saved.
+
 ## Test it
 
 ```sh
@@ -68,15 +71,18 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
 | `tests/compare_wal.py` | Each program continues with the log that the other one left after a kill, a power loss, or damage |
 | `tests/compare_shared.py` | Several programs of both kinds use one file with a log at the same time, and some are killed. No reader sees half of a commit, and no commit is lost |
-| `tests/compare_transactions.py` | Random transactions run at the same time in several sessions, and `sqlite3` writes in between. Then `sqlite3` runs those that were committed one after another, and must give the same answers and the same rows. It also counts how many failures were not needed |
+| `tests/compare_transactions.py` | Random transactions run at the same time in several sessions, and `sqlite3` writes in between. Then `sqlite3` runs those that were committed one after another, and must give the same answers and the same rows. In some histories the sessions take turns, and in the others they are threads of `parallel`. It also counts how many failures were not needed, and how many syncs saved more than one commit |
+| `tests/compare_parallel.py` | `parallel` prints the same as `shell`. When it is killed, all answered commits are left, and `sqlite3` finds the file in order. `sqlite3` gets its turn next to 8 busy sessions |
 
-`tests/compare_transactions.py 20000` plays 20,000 random histories instead of 120. A second number is the first seed, and a history that fails is written to a file.
+`tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_parallel.py 500` kills 500 times instead of 40.
 
 `python3 -I tests/measure_indexes.py` is not a check. It shows on a million rows how many pages and how much time an index saves, and when it is slower than reading the whole table. It takes about a minute.
 
 `python3 -I tests/measure_wal.py` is not a check either. It counts the commits per second and the syncs per commit, with a journal and with a log, next to SQLite. It needs the C compiler `cc`.
 
 `python3 -I tests/measure_readers.py` shows how often a reader or a writer is refused while another program works, with a journal and with a log, and how long the log gets while one reader stays open. It takes about 70 seconds.
+
+`python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, next to SQLite, and how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute.
 
 With the variable `BQLITE_TEST_WAL=1`, the scripts give every database a write-ahead log. Alone, `compare_sql.py` and `compare_constraints.py` do that for about half of their files.
 

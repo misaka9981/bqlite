@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// One file with two sessions.
-priv linear struct Two { database: Database, a: Pager, b: Pager }
+priv struct Two { database: Database, a: Pager, b: Pager }
 
 priv fn Two.close(move two: Two) needs { std.sys.Fs } {
     let Two { database, a, b } = move two
@@ -202,7 +202,7 @@ test "old commits are kept as long as a transaction needs them, and not longer" 
     provide { std.sys.MemFs } {
         let two = two_sessions()?
         defer two.close()
-        let known: fn(Two) -> u64 = { two => std.sync.Shared.with_mutex(two.database.recent) { mut recent => recent.commits.len() } }
+        let known: fn(Two) -> u64 = { two => std.sync.Shared.with_mutex(two.database.common.recent) { mut recent => recent.commits.len() } }
         for i in 0..3 { commit_alone(mut two.b, ["INSERT INTO notes VALUES ($i)"])? }
         assert known(two) == 0
         two.a.begin_concurrent()?
@@ -251,11 +251,11 @@ test "BEGIN CONCURRENT needs a log" {
 
 /// Session 2 makes a commit, and then session 1 makes its changes again on the new pages. `done` counts the commits.
 priv fn two_commits(mut done: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let recent = new_recent()
-    defer std.sync.Shared.release_mutex(move recent)
-    let a = open_for_session(SCHOOL, 1, recent)?
+    let database = Database.new(SCHOOL)
+    defer database.close()
+    let a = database.open_session(1)?
     defer a.kill()
-    let b = open_for_session(SCHOOL, 2, recent)?
+    let b = database.open_session(2)?
     defer b.kill()
     a.begin_concurrent()?
     for i in 200..204 { let _ = run(mut a, "INSERT INTO people VALUES ($i, '${"a".repeat(3000)}', $i)")? }
