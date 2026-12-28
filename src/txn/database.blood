@@ -176,17 +176,21 @@ fn Pager.catch_up(mut p: Pager, newest: Option<Snapshot>) needs { std.sys.Fs } f
 
 const TRY_AGAIN: str = "Nothing of this transaction was saved. Please try again: run it once more from its BEGIN."
 
-/// The commits between the snapshot of this transaction and the newest state. Each one must start where the one before ended.
-/// If there is a gap, somebody else made a commit there, and this returns `None`.
+/// The commits between the snapshot of this transaction and the newest state, the oldest first. Each one must start where the one
+/// before ended. If there is a gap, somebody else made a commit there, and this returns `None`.
+/// This goes back from the newest state. In front of the snapshot, there can be commits of a log that was deleted meanwhile, and the
+/// next log counts from 0 again. So an old commit can seem to start at the snapshot.
 fn Pager.commits_until(p: Pager, now: Snapshot) -> Option<Vec<Commit>> {
     let start = p.wal.now
     std.sync.Shared.with_mutex(p.common.recent) { mut recent =>
-        let state = start
-        let found: Vec<Commit> = []
-        for commit in recent.commits {
-            if commit.before.has_same_data(state) { state = commit.after; found.push(commit.clone()) }
+        let state = now
+        let first = recent.commits.len()
+        while !state.has_same_data(start) {
+            if first == 0 || !state.has_same_data(recent.commits[first - 1].after) { return .None }
+            first -= 1
+            state = recent.commits[first].before
         }
-        if now.has_same_data(state) { Option.Some(found) } else { .None }
+        Option.Some(recent.commits[first..].to_vec())
     }
 }
 

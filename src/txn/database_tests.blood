@@ -394,3 +394,29 @@ test "a session does not see the changes in place of another one" {
         }
     }
 }
+
+/// Each new log counts its commits from 0 again, so an old commit can look like one of the new log.
+test "the commits of a deleted log are not mixed with those of the next log" {
+    provide { std.sys.MemFs } {
+        two_sessions()?.close()
+        let database = Database.new(SCHOOL)
+        defer database.close()
+        let slow = database.open_session(1)?
+        defer slow.close()
+        // Session 1 begins, so the commits are kept for it. Before it reads, session 2 makes a commit and deletes the log.
+        std.sync.Shared.with_mutex(slow.common.recent) { mut recent => recent.snapshots.insert(1, .None) }
+        for note in [1u64, 2] {
+            let quick = database.open_session(2)?
+            defer quick.close()
+            commit_alone(mut quick, ["INSERT INTO notes VALUES ($note)"])?
+        }
+        slow.begin_concurrent()?
+        let _ = run(mut slow, "INSERT INTO people VALUES (20, 'Dan', 60)")?
+        let other = database.open_session(3)?
+        defer other.close()
+        commit_alone(mut other, ["INSERT INTO notes VALUES (3)"])?
+        std.test.assert_eq("the commit", why_no_commit(mut slow)?, "")
+        assert rows_now(mut other, "SELECT x FROM notes ORDER BY x")? == ["1", "2", "3"]
+        assert rows_now(mut other, "SELECT id FROM people WHERE id > 9")? == ["20"]
+    }
+}
