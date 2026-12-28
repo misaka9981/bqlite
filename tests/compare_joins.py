@@ -213,7 +213,8 @@ def measure(db, sql, way, limit):
         given.write(f".nullvalue NULL\n.stats\nEXPLAIN {sql};\n.stats\n{sql};\n.stats\n".encode())
         given.seek(0)
         process = subprocess.Popen([programs.bqlite, "shell", str(db)], stdin=given, stdout=printed, stderr=subprocess.STDOUT, env={**os.environ, "BQLITE_TEST_JOINS": way})
-        clock = threading.Timer(limit, process.kill)
+        # Not `process.kill`: if the program just ended, that takes its status away, and `wait4` finds no process.
+        clock = threading.Timer(limit, os.kill, (process.pid, signal.SIGKILL))
         clock.start()
         _, status, usage = os.wait4(process.pid, 0)
         process.returncode = os.waitstatus_to_exitcode(status)

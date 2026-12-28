@@ -104,15 +104,11 @@ pub fn Index.entry(index: Index, schema: Schema, row: Row) -> Vec<Value> {
     entry
 }
 
-/// The rowid of a row with these values, if there is one besides row `own`. The key has the values of the first columns.
+/// The rowid of a row with these values, if there is one besides row `own`. The key has the values of all columns.
 pub fn Index.find(index: Index, mut pager: Pager, key: [Value], own: Option<i64>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     // Two NULLs are not equal, so nothing equals a key with NULL.
     if (key.any { value => value is .Null }) { return .None }
-    let cursor = index.tree.entries(mut pager, Place { key: key.to_vec(), side: .Before }, Place { key: key.to_vec(), side: .After }, .Forward)?
-    while cursor.next(mut pager)? is .Some(entry) {
-        if entry[entry.len() - 1] is .Integer(rowid) && own != .Some(rowid) { return .Some(rowid) }
-    }
-    .None
+    index.tree.find(mut pager, key, own)?
 }
 
 /// The message of SQLite when two rows have the same values.

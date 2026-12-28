@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PUBLIC = ROOT / ".toolchain" / "slt"
@@ -98,6 +99,14 @@ def for_bqlite(sql, always=False):
     return re.sub(r"\bBEGIN;", "BEGIN CONCURRENT;", sql) if always or CONCURRENT else sql
 
 
+def settings(name, joins=""):
+    """The environment for bqlite, with the settings that may change no answer. `joins` says how to join: see TestJoins in
+    src/exec/order.blood. In half of the runs, only so few new entries of indexes may wait that they go into their pages in the
+    middle of a statement: see src/storage/waiting.blood. The same name always gives the same settings."""
+    few = ["", "", "", "1", "2", "7"][zlib.crc32(name.encode()) % 6]
+    return {"BQLITE_TEST_WAITING": few, **os.environ, "BQLITE_TEST_JOINS": joins}
+
+
 def unit_test_files(folder, variable, test):
     """Runs one unit test that writes files into the folder which the environment variable names."""
     folder.mkdir()
@@ -168,7 +177,7 @@ def sqlite(db, sql):
 
 def shell(db, sql):
     """Runs SQL in one bqlite shell. Returns the bytes that it printed, and its errors."""
-    done = subprocess.run([bqlite, "shell", str(db)], input=for_bqlite(sql).encode(), capture_output=True)
+    done = subprocess.run([bqlite, "shell", str(db)], input=for_bqlite(sql).encode(), capture_output=True, env=settings(sql))
     check(done.returncode == (1 if "error" in done.stderr.decode() else 0), f"the bqlite shell stopped on {db}", sql[-300:], done.stderr.decode()[:500])
     return done.stdout, done.stderr.decode()
 
@@ -195,7 +204,7 @@ class Session:
         """After each answer, the line `ask` makes the program print something that matches `end`. It must not read the file,
         because that would start a transaction after BEGIN."""
         self.ask, self.end, self.translate = ask, re.compile(end), translate
-        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, "BQLITE_TEST_JOINS": joins})
+        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=settings(db.name, joins))
 
     def run(self, sql):
         """Runs SQL and returns what the program printed for it, errors too."""
@@ -241,7 +250,6 @@ def sqlite_session(db):
 
 
 def bqlite_session(db, joins=""):
-    """`joins` says how to join: see TestJoins in src/exec/order.blood."""
     return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite, joins)
 
 

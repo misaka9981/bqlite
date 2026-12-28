@@ -122,6 +122,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 
 With the variable `BQLITE_TEST_JOINS=hashes` or `loops`, bqlite joins only in this way wherever it can. With a number, it takes random orders and ways, and the same number gives the same ones. The rows must never change.
 
+New entries of an index first wait in memory, and go into its pages many at once. With `BQLITE_TEST_WAITING=1`, `2`, or any other number, only so many entries may wait. The answers must never change. Alone, the scripts choose 1, 2, or 7 for about half of the runs, and always the same number for the same run.
+
 With the variable `BQLITE_TEST_WAL=1`, the scripts give every database a write-ahead log. Alone, `compare_sql.py` and `compare_constraints.py` do that for about half of their files.
 
 With `BQLITE_TEST_CONCURRENT=1`, they also use `BEGIN CONCURRENT` for each `BEGIN`. With one session, nothing may change. Alone, the same two scripts do that for a quarter of their files.

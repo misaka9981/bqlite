@@ -55,4 +55,5 @@ fn Pager.repeat(mut p: Pager, rows: Vec<RowChange>) needs { std.sys.Fs } fails {
             if !done { fail damaged("a change of ${row.table} cannot be made again, so the table and its indexes do not fit together") }
         }
     }
+    p.write_all_waiting()?
 }

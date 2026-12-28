@@ -34,6 +34,8 @@ pub linear struct Pager {
     /// So a page is copied when a transaction changes it for the first time, and again when a later operation does.
     changed: Map<u32, Page>,
     cache: Cache,
+    /// The new entries of indexes that are not in a page yet. See waiting.blood.
+    waiting: Waiting,
     /// Changes when the list of tables or the types of the user can be other ones than before, and never comes back to an old
     /// number. So whoever made something from them knows with one comparison whether it is still true. It changes
     ///
@@ -118,6 +120,7 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pag
         old_page_count: 0,
         changed: Map.new(),
         cache: Cache.new(.Counter(0)),
+        waiting: Waiting.new(),
         schema_version: 1,
         last_path: [],
         pages_used: 0,
@@ -274,19 +277,25 @@ pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.Io
     p.header_before = p.header
     p.before = Map.new()
     p.unmet_before = p.unmet.clone()
+    p.waiting.begin_operation()
 }
 
 /// Forgets what the current operation wrote. Earlier operations of the transaction stay.
 pub fn Pager.undo(mut p: Pager) {
     p.schema_version += 1
-    p.last_path = []
-    for number in p.before.keys() {
-        if p.before.remove(number) is .Some(.Some(page)) { p.changed.insert(number, page) } else { let _ = p.changed.remove(number) }
-    }
+    p.put_back_pages()
+    p.waiting.undo()
     p.header = p.header_before
     p.unmet = p.unmet_before.clone()
     // What the operation read stays, because its failure told the transaction something about it.
     p.changes.truncate(p.changes_before)
+}
+
+fn Pager.put_back_pages(mut p: Pager) {
+    p.last_path = []
+    for number in p.before.keys() {
+        if p.before.remove(number) is .Some(.Some(page)) { p.changed.insert(number, page) } else { let _ = p.changed.remove(number) }
+    }
 }
 
 /// Replaces a whole page, or adds the page `next_page`. This changes only memory, so it cannot fail.
@@ -324,6 +333,7 @@ fn Pager.forget_changes(mut p: Pager) {
     }
     p.changed = Map.new()
     p.before = Map.new()
+    p.waiting.clear()
 }
 
 /// Forgets the changes and ends the transaction. The file was never touched.
@@ -343,13 +353,20 @@ pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
 /// still broken, or if somebody else holds the write lock. A concurrent transaction whose reads are old ends here with nothing.
 pub fn Pager.commit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     for rule in p.unmet.keys() { fail Refused { reason: rule.clone() } }
+    // Everything must be in the pages before the first byte goes to the journal or to the log.
+    try { p.write_all_waiting()? } catch {
+        std.sys.IoError { kind, .. } => { p.rollback(); fail not_even_begun("$kind") }
+        Refused { reason } => { p.rollback(); fail not_even_begun(reason) }
+    }
     if p.changed.is_empty() { return p.rollback() }
     if p.concurrent { p.commit_in_group()? } else if p.wal.is_open() { p.commit_to_log()? } else { p.commit_with_journal()? }
 }
 
+fn not_even_begun(reason: str) -> Refused { Refused { reason: "the change was not saved: $reason. The file is as it was before." } }
+
 // --- Committing with a journal ---
 
-fn Pager.commit_with_journal(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Pager.commit_with_journal(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.waiting.batches.is_empty() {
     lock_exclusive(p.file)?
     defer p.rollback()
     try {
@@ -535,7 +552,7 @@ fn Pager.commit_to_log(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
 }
 
 /// The last step before the changed pages go into the log. After it, `wal.now` is the state to go back to if that fails.
-fn Pager.make_room(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Pager.make_room(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.waiting.batches.is_empty() {
     // With a log, others see from its index that there is a commit. If each one also counted itself in the header, it would add page 1 to the log.
     if p.header != p.old_header { p.count_change()? }
     p.wal.make_room()?

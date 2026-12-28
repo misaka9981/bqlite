@@ -21,7 +21,6 @@ commit it saw, which one it made, and how many commits its sync saved. This is e
 import collections
 import concurrent.futures
 import contextlib
-import os
 import pathlib
 import random
 import re
@@ -536,7 +535,7 @@ class ParallelHistory(History):
             file.write_text(".nullvalue NULL\n" + "".join(f"{step}\n.sessions\n" for step in steps))
             self.log += [f"-- {file}", file.read_text()]
 
-        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, "BQLITE_TEST_JOINS": self.joins})
+        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=programs.settings(self.path.name, self.joins))
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             other = pool.submit(self.write_with_sqlite3, process) if with_other else None
             out, errors = process.communicate(timeout=120)

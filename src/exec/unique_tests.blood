@@ -101,6 +101,7 @@ test "an UPDATE writes only the indexes whose values change" {
             db.rollback()
             db.begin()?
             let _ = run(mut db, "UPDATE t SET $set")?
+            db.write_all_waiting()?
             assert (db.changed.contains(indexes[1].tree.root), db.changed.contains(indexes[0].tree.root)) == (i, j)
         }
     }

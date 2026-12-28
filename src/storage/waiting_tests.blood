@@ -1,0 +1,507 @@
+namespace bqlite
+
+// New entries of an index wait in memory: see waiting.blood. Nobody may notice that, whatever happens in between.
+
+/// All entries of an index, those in its pages and those that wait. This does not use the door in `open_root`, so what waits stays there.
+priv fn entries_anywhere(mut db: Pager, tree: IndexTree) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let (low, high) = (Place { key: [], side: .Before }, Place { key: [], side: .After })
+    let path = tree.path_in_pages(mut db, [], .Before)?
+    let cursor = cursor_from(tree, mut db, move path, low, high, .Forward)?
+    let found: Vec<Vec<Value>> = []
+    while cursor.next(mut db)? is .Some(entry) { found.push(entry) }
+    if db.waiting.batch_of(tree.root) is .Some(at) { for item in db.waiting.batches[at].items { found.push(db.waiting.batches[at].entry(item)?) } }
+    found.sort_by { a, b => compare_keys(a, b, tree.order) }
+    found
+}
+
+/// Whether each index of a table has exactly the entries of the rows. The index `few` leaves out some rows: see `RANDOM_TABLES`.
+priv fn check_indexes(mut db: Pager, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let table = read_catalog(mut db)?.open(name)?
+    let rows = all_rows(mut db, name)?
+    for index in table.indexes {
+        let wanted = [index.entry(table.schema, row) for row in rows if index.name != "few" || row.values[3] is .Integer(c) && c > 10]
+        wanted.sort_by { a, b => compare_keys(a, b, index.tree.order) }
+        let found = entries_anywhere(mut db, index.tree)?
+        if found != wanted { dbg("${index.name} has $found, but the rows need $wanted") }
+        assert found == wanted
+    }
+}
+
+/// Checks the trees of all tables and indexes, and that each page is used once or is free. This writes what waits first.
+priv fn check_pages(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.write_all_waiting()?
+    let catalog = read_catalog(mut db)?
+    let pages = shape_of(mut db, LIST)?.pages
+    for listed in catalog.list {
+        if listed.kind != "table" { continue }
+        pages.append_move(shape_of(mut db, Tree { root: listed.page.to_u32() })?.pages.clone())
+        for index in catalog.open(listed.name)?.indexes {
+            let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
+            walk_index(mut db, index.tree, index.tree.root, 1, mut shape)?
+            pages.append_move(shape.pages.clone())
+        }
+    }
+    let used: Set<u32> = Set.new<u32>()
+    for number in pages { assert used.insert(number) }
+    assert used.len() + db.header.free_pages.to_u64() == db.header.page_count.to_u64()
+}
+
+// --- Random statements ---
+
+priv const RANDOM_TABLES: [str; 6] = [
+    "CREATE TABLE p(id INTEGER PRIMARY KEY, u UNIQUE)",
+    "INSERT INTO p VALUES (1, 1), (2, 'x'), (3, NULL), (4, 'yy')",
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b COLLATE NOCASE, c INT CHECK (c < 90), d REFERENCES p(u) ON DELETE CASCADE ON UPDATE CASCADE, UNIQUE (b, c))",
+    "CREATE INDEX falling ON t(b DESC, a)",
+    "CREATE UNIQUE INDEX few ON t(c, b) WHERE c > 10",
+    "CREATE INDEX of_parent ON t(d)",
+]
+
+/// Values that are often equal, or only almost: 1 and 1.0, 'x' and 'X'. Some are longer than a page.
+priv fn random_value(mut rng: std.rand.Rng) -> str {
+    match rng.below(10) {
+        0 => "NULL",
+        1 | 2 => "${rng.below(12)}",
+        3 => "${rng.below(12)}.0",
+        4 => "'${["x", "X", "x ", "yy", "YY", ""][rng.below(6)]}'",
+        5 => "X'78'",
+        6 => "'${["long", "LONG"][rng.below(2)].repeat(20 + rng.below(4) * 70)}'",
+        _ => "${rng.below(400)}",
+    }
+}
+
+/// A row for table t. Some break a rule.
+priv fn random_values(mut rng: std.rand.Rng) -> str {
+    let id = if rng.below(3) > 0 { "NULL" } else { "${rng.below(60)}" }
+    let parent = ["NULL", "NULL", "1", "1.0", "'x'", "'yy'", "'nobody'"][if rng.below(12) == 0 { 6 } else { rng.below(6) }]
+    "($id, ${random_value(mut rng)}, ${random_value(mut rng)}, ${if rng.below(25) == 0 { 90 } else { rng.below(90) }}, $parent)"
+}
+
+priv fn random_statement(mut rng: std.rand.Rng) -> str {
+    let how = ["", "", "", "OR IGNORE ", "OR REPLACE ", "OR FAIL ", "OR ABORT "][rng.below(7)]
+    let row = rng.below(60)
+    match rng.below(20) {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => "INSERT ${how}INTO t VALUES ${std.text.join([random_values(mut rng) for _ in 0..1 + rng.below(4)], ", ")}",
+        8 => "INSERT ${how}INTO t(a, b, c, d) SELECT a || 'n', b, c + ${rng.below(4)}, d FROM t WHERE id > $row",
+        9 | 10 => "UPDATE ${how}t SET a = ${random_value(mut rng)} WHERE id = $row",
+        11 => "UPDATE ${how}t SET a = a + ${1 + rng.below(5)} WHERE typeof(a) <> 'text' AND id > $row",
+        12 => "UPDATE ${how}t SET b = ${random_value(mut rng)}, c = c + 1 WHERE id BETWEEN $row AND ${row + 8}",
+        13 => "UPDATE ${how}t SET id = id + ${rng.below(9)} WHERE id > $row",
+        14 => "DELETE FROM t WHERE id BETWEEN $row AND ${row + rng.below(9)}",
+        15 => "DELETE FROM t WHERE b = ${random_value(mut rng)}",
+        16 => ["DELETE FROM p WHERE id = 2", "INSERT OR IGNORE INTO p VALUES (2, 'x')", "UPDATE p SET u = 'yy' WHERE id = 4", "UPDATE p SET u = 'zz' WHERE id = 4"][rng.below(4)].clone(),
+        17 => ["DROP INDEX falling", "CREATE INDEX falling ON t(b DESC, a)"][rng.below(2)].clone(),
+        18 => "SELECT id, a FROM t INDEXED BY few WHERE c > $row",
+        _ => ["ANALYZE", "SELECT count(*) FROM t WHERE a > 5", "DELETE FROM t WHERE id % 3 = 0"][rng.below(3)].clone(),
+    }
+}
+
+/// Runs random statements in a few transactions. After each one, each index must have the entries of the rows. Returns what the
+/// statements answered, with all rows after each.
+priv fn random_answers(seed: u64, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let rng = std.rand.seeded(seed)
+    let db = new_tree_file(512, 0)?
+    defer db.close()
+    for sql in RANDOM_TABLES { let _ = run(mut db, sql)? }
+    db.commit()?
+    db.waiting.most_entries = limit
+    let answers: Vec<str> = []
+    for _ in 0..5 {
+        db.begin()?
+        for _ in 0..12 {
+            let sql = random_statement(mut rng)
+            let answer = try { "${run(mut db, sql)?}" } catch { Refused { reason } => reason, _ => ? }
+            answers.push("$sql: $answer, then ${run(mut db, "SELECT * FROM t NOT INDEXED")?}")
+            for table in ["t", "p"] { check_indexes(mut db, table)? }
+        }
+        let saved = rng.below(3) > 0
+        if saved { answers.push("commit: ${why_no_commit(mut db)?}") }
+        db.rollback()
+        db.begin()?
+        for table in ["t", "p"] { check_indexes(mut db, table)? }
+        check_pages(mut db)?
+        db.rollback()
+    }
+    answers
+}
+
+test "after each random statement, each index has the entries of its rows, however many may wait" {
+    let failed: Vec<u64> = [0, 0, 0]
+    for seed in 0..60u64 {
+        // With 1, each entry goes into its page at once.
+        let wanted = provide { std.sys.MemFs } { random_answers(seed, 1)? }
+        for limit in [2u64, 7, 40, std.u64.MAX] {
+            let answers = provide { std.sys.MemFs } { random_answers(seed, limit)? }
+            for i in 0..answers.len() {
+                if answers[i] != wanted[i] { dbg("seed $seed, limit $limit, statement $i: ${answers[i]}, but with the limit 1 ${wanted[i]}") }
+                assert answers[i] == wanted[i]
+            }
+        }
+        for answer in wanted { for i in 0..3 { if answer.contains(["UNIQUE constraint", "CHECK constraint", "FOREIGN KEY"][i]) { failed[i] += 1 } } }
+    }
+    dbg("statements that failed with UNIQUE, CHECK, and FOREIGN KEY: $failed")
+    assert failed.all { n => n > 20 }
+}
+
+// --- What waits, and what does not ---
+
+/// How many entries wait for all indexes.
+priv fn Waiting.count(w: Waiting) -> u64 {
+    let count: u64 = 0
+    for batch in w.batches { count += batch.items.len() }
+    count
+}
+
+test "UNIQUE finds a row whose entry waits, and leaves it there" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT COLLATE NOCASE, b, c INT, UNIQUE (a, b))")?
+        let _ = run(mut db, "CREATE UNIQUE INDEX few ON t(c) WHERE c > 10")?
+        // Row 1 is in the pages, and row 2 waits.
+        let _ = run(mut db, "INSERT INTO t VALUES (1, 'ann', 1, 20)")?
+        db.write_all_waiting()?
+        let _ = run(mut db, "INSERT INTO t VALUES (2, 'bob', 1, 30)")?
+        for (row, reason) in [
+            ("(NULL, 'ann', 1, 0)", "t.a, t.b"), ("(NULL, 'ANN', 1.0, 0)", "t.a, t.b"), ("(NULL, 'bob', 1, 0)", "t.a, t.b"), ("(NULL, 'BOB', 1.0, 0)", "t.a, t.b"),
+            ("(NULL, 'x', 1, 20.0)", "t.c"), ("(NULL, 'x', 1, 30.0)", "t.c"),
+        ] { assert why_not(mut db, "INSERT INTO t VALUES $row")? == "UNIQUE constraint failed: $reason" }
+        assert db.waiting.count() == 2
+        // These are different, or NULL, or not in the index, or the own old row.
+        for sql in ["INSERT INTO t VALUES (3, 'bob', '1', 5), (4, 'bob ', 1, 5), (5, NULL, 1, 3), (6, NULL, 1, 3), (7, 'bob', NULL, NULL), (8, 'bob', NULL, NULL)", "UPDATE t SET a = 'Bob', b = 1.0, c = 30.0 WHERE id = 2"] { assert why_not(mut db, sql)? == "" }
+        check_indexes(mut db, "t")?
+        assert run(mut db, "SELECT id FROM t WHERE a = 'BOB' AND b = 1")? == ["2"]
+    }
+}
+
+// In a UNIQUE index, two entries that wait have the same hash only by accident. No statement can bring that about, so this test uses
+// entries with the same values.
+test "a search looks at every waiting entry with the same hash, also after an undo" {
+    let tree = IndexTree { root: 9, order: [PLAIN] }
+    let w = Waiting.new()
+    w.add(tree, [.Integer(5), .Integer(1)])
+    w.begin_operation()
+    w.add(tree, [.Integer(5), .Integer(2)])
+    assert w.find(9, [.Integer(5)], .None)? == .Some(2)
+    assert w.find(9, [.Integer(5)], .Some(2))? == .Some(1)
+    w.undo()
+    assert w.find(9, [.Integer(5)], .None)? == .Some(1)
+    assert w.find(9, [.Integer(5)], .Some(1))? == .None
+}
+
+test "new rows, and changes of rows that do not wait, go into the pages together" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b)")?
+        let _ = run(mut db, "CREATE INDEX i ON t(b)")?
+        for i in 0..300 { let _ = run(mut db, "INSERT INTO t VALUES ($i, ${i * 7 % 300}, 'some text ${i * 11 % 300}')")? }
+        assert db.waiting.count() == 600
+        db.write_all_waiting()?
+        assert db.waiting.count() == 0
+        for i in 0..300 { let _ = run(mut db, "UPDATE t SET a = a + 1000, b = b || '!' WHERE id = $i")? }
+        assert db.waiting.count() == 600
+        // The entry of a row that was just changed must go away again.
+        let _ = run(mut db, "DELETE FROM t WHERE id = 200")?
+        check_indexes(mut db, "t")?
+        assert run(mut db, "SELECT count(*) FROM t WHERE a >= 1000")? == ["299"]
+        assert run(mut db, "SELECT id FROM t WHERE b = 'some text 11!'")? == ["1"]
+    }
+}
+
+test "long entries that wait do not take much memory" {
+    provide { std.sys.MemFs } {
+        let db = new_tree_file(4096, 0)?
+        defer db.close()
+        let tree = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
+        let size: u64 = 300000
+        let most: u64 = 0
+        for i in 0..200u64 {
+            tree.insert(mut db, [.Text("${1000 + i * 37 % 200}".repeat(size / 4)), .Integer(i.to_i64())])?
+            let bytes: u64 = 0
+            for batch in db.waiting.batches { bytes += batch.records.len() }
+            most = std.num.max(most, bytes)
+        }
+        assert most < MOST_WAITING + size && most > MOST_WAITING / 2
+        let rowids = [last_integer(entry) for entry in entries_from(mut db, tree, [], .Before, .Forward)?]
+        assert rowids == [i.to_i64() * 173 % 200 for i in 0..200u64]
+    }
+}
+
+test "an entry that is too long is refused at once, and not only at the commit" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(a)", "CREATE INDEX i ON t(a)", "INSERT INTO t VALUES ('short')"] { let _ = run(mut db, sql)? }
+        // The entry has the rowid too, so it is longer than the row.
+        db.start_writing()?
+        let tree = read_catalog(mut db)?.open("t")?.indexes[0].tree
+        let why = try { tree.insert(mut db, [.Text("x".repeat(LONGEST_RECORD)), .Integer(2)])?; "" } catch { Refused { reason } => reason, _ => ? }
+        assert why.contains("Insert shorter values")
+        db.undo()
+        db.commit()?
+        assert rows_now(mut db, "SELECT a FROM t WHERE a > ''")? == ["short"]
+    }
+}
+
+// --- Large batches ---
+
+test "a batch turns one page into a tree of three levels, and another one goes between its entries" {
+    let orders: Vec<Vec<KeyPart>> = [
+        [PLAIN, PLAIN],
+        [KeyPart { collation: .NoCase, descending: true }, PLAIN],
+        [KeyPart { collation: .Rtrim, descending: false }, KeyPart { collation: .Binary, descending: true }],
+    ]
+    for seed in 0..6u64 {
+        for page_size in [512u32, 4096] {
+            provide { std.sys.MemFs } {
+                let rng = std.rand.seeded(seed)
+                let db = new_tree_file(page_size, 0)?
+                defer db.close()
+                let tree = IndexTree { root: new_tree(mut db, true)?, order: orders[seed % 3].clone() }
+                let expected: Vec<Vec<Value>> = []
+                // One entry, very many, a few, and many again.
+                for (round, count) in [(1i64, 1u64), (2, 1500), (3, 5), (4, 700)] {
+                    for i in 0..count {
+                        let entry = random_key(mut rng, page_size.to_u64())
+                        // Equal keys get rowids on both sides of the older ones.
+                        entry.push(.Integer((i.to_i64() * 10 + round) * if i % 2 == 0 { 1 } else { -1 }))
+                        expected.push(entry.clone())
+                        tree.insert(mut db, entry)?
+                    }
+                    assert db.waiting.count() == count
+                    // This time, take the batch back, and write it again after that.
+                    db.start_writing()?
+                    let _ = tree.entries(mut db, Place { key: [], side: .Before }, Place { key: [], side: .After }, .Forward)?
+                    assert db.waiting.count() == 0
+                    db.undo()
+                    assert db.waiting.count() == count
+                    expected.sort_by { a, b => compare_keys(a, b, tree.order) }
+                    let shape = check_index(mut db, tree, expected)?
+                    assert page_size > 512 || round != 2 || shape.levels >= 3
+                }
+            }
+        }
+    }
+}
+
+test "batches fill the pages as well as single entries do" {
+    for in_order in [true, false] {
+        let pages: Vec<u64> = []
+        for limit in [1u64, 7, 500, std.u64.MAX] {
+            provide { std.sys.MemFs } {
+                let db = new_tree_file(4096, 0)?
+                defer db.close()
+                db.waiting.most_entries = limit
+                let tree = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
+                let entries: Vec<Vec<Value>> = [[.Text("name ${100000 + if in_order { i } else { i * 7919 % 20000 }}"), .Integer(i)] for i in 0i64..20000]
+                for entry in entries { tree.insert(mut db, entry)? }
+                entries.sort_by { a, b => compare_keys(a, b, tree.order) }
+                pages.push(check_index(mut db, tree, entries)?.pages.len())
+            }
+        }
+        dbg("in order: $in_order, pages with the limits 1, 7, 500, and none: $pages")
+        // An entry takes 18 bytes and a position 2.
+        for count in pages { assert if in_order { count <= 20000 * 20 / 4080 + 2 } else { count * 10 <= pages[0] * 11 } }
+    }
+}
+
+// --- Errors in the middle ---
+
+/// The read number `at` of the disk fails, and only that one.
+priv layer OneBadRead(at: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let now: u64 = 0
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1; now = n })
+        if now == at { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        std.sys.Fs.read_at(fd, from, len, mut into)?
+    }
+    ..
+}
+
+/// 1500 rows with two indexes of three levels.
+priv fn make_waiting_file() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let db = new_tree_file(512, 0)?
+    defer db.close()
+    let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b)")?
+    let _ = run(mut db, "CREATE INDEX i ON t(b)")?
+    for i in 0..1500 { let _ = run(mut db, "INSERT INTO t VALUES ($i, ${i * 7 % 1500}, 'some text ${i * 11 % 1500}')")? }
+    db.commit()?
+    std.sys.Fs.read(TREE_DB)?
+}
+
+/// Runs this, or a commit if it is empty. Returns why it failed.
+priv fn why_it_fails(mut db: Pager, sql: str) -> str needs { std.sys.Fs } {
+    try { if sql == "" { db.commit()? } else { let _ = run(mut db, sql)? }; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+}
+
+test "a disk error while entries go into the pages changes nothing" {
+    let file = provide { std.sys.MemFs } { make_waiting_file()? }
+    let failures: u64 = 0
+    // What makes the entries go into the pages: a query, a change that fails or works after that, a limit, and the commit.
+    for (sql, limit) in [
+        ("SELECT count(*) FROM t WHERE b >= 'some'", std.u64.MAX), ("DELETE FROM t WHERE id >= 2005", std.u64.MAX), ("INSERT INTO t SELECT id + 5000, a + 5000, b FROM t WHERE id >= 1995", 31),
+        ("DROP INDEX i", std.u64.MAX), ("", std.u64.MAX),
+    ] {
+        let at: u64 = 1
+        loop {
+            let finished = false
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/data")?
+                std.sys.Fs.write(TREE_DB, file)?
+                let db = Pager.open(TREE_DB)?
+                defer db.close()
+                db.begin()?
+                db.waiting.most_entries = limit
+                // Each long text needs new pages.
+                for i in 0..10 { let _ = run(mut db, "INSERT INTO t VALUES (${2000 + i}, ${2000 + i}, 'some text ${i * 150}${" and more".repeat(i % 2 * 60)}')")? }
+                assert db.waiting.count() == 20
+                let answer = provide { OneBadRead(at) } { why_it_fails(mut db, sql) }
+                finished = answer == ""
+                if !finished {
+                    failures += 1
+                    if sql == "" {
+                        assert answer.contains("The file is as it was before.") && !db.in_transaction() && std.sys.Fs.read(TREE_DB)? == file
+                        db.begin()?
+                        assert run(mut db, "SELECT count(*) FROM t NOT INDEXED")? == ["1500"]
+                    } else {
+                        assert run(mut db, "SELECT count(*) FROM t NOT INDEXED")? == ["1510"]
+                    }
+                    check_indexes(mut db, "t")?
+                    // The disk works again.
+                    assert why_it_fails(mut db, sql) == ""
+                }
+                if !db.in_transaction() { db.begin()? }
+                check_indexes(mut db, "t")?
+                check_pages(mut db)?
+            }
+            if finished { break }
+            at += 1
+        }
+    }
+    dbg("disk errors: $failures")
+    assert failures > 100
+}
+
+// --- Several sessions ---
+
+test "two sessions whose entries go to the same pages lose none" {
+    let repeated: u64 = 0
+    for seed in 0..40u64 {
+        provide { std.sys.MemFs } {
+            let rng = std.rand.seeded(seed)
+            let Two { database, a, b } = two_sessions()?
+            defer database.close()
+            defer { a.close(); b.close() }
+            commit_alone(mut a, ["CREATE UNIQUE INDEX by_name ON people(name COLLATE NOCASE)"])?
+            a.waiting.most_entries = [1u64, 2, 7, std.u64.MAX][rng.below(4)]
+            b.waiting.most_entries = [1u64, 2, 7, std.u64.MAX][rng.below(4)]
+            let next: i64 = 100
+            for _ in 0..4 {
+                a.begin_concurrent()?
+                b.begin_concurrent()?
+                for _ in 0..30 {
+                    next += 1
+                    let sql = match rng.below(5) {
+                        0 => "UPDATE people SET age = age + 1, name = name || 'n' WHERE id = ${next - 1 - rng.below(20).to_i64()}",
+                        1 => "INSERT INTO people VALUES ($next, 'twin ${next / 2}', 1), (${next + 5000}, 'Twin ${next / 2}', 1)",
+                        _ => "INSERT INTO people VALUES ($next, 'name ${rng.below(1000)} $next', ${rng.below(50)})",
+                    }
+                    let _ = if rng.below(2) == 0 { why_not(mut a, sql)? } else { why_not(mut b, sql)? }
+                    check_indexes(mut a, "people")?
+                }
+                let before = a.wal.now.commits
+                let reason = why_no_commit(mut a)?
+                if reason == "" && why_no_commit(mut b)? == "" && b.wal.now.commits > before + 1 { repeated += 1 }
+                b.rollback()
+                a.begin()?
+                check_indexes(mut a, "people")?
+                check_pages(mut a)?
+                a.rollback()
+            }
+        }
+    }
+    dbg("commits on newer pages: $repeated")
+    assert repeated > 20
+}
+
+test "a disk error while a commit makes its changes again on newer pages leaves all of them or none" {
+    let failures: u64 = 0
+    let at: u64 = 1
+    loop {
+        let finished = false
+        provide { std.sys.MemFs } {
+            let Two { database, a, b } = two_sessions()?
+            defer database.close()
+            defer { a.close(); b.close() }
+            commit_alone(mut b, ["INSERT INTO people SELECT a.id * 1000 + b.id * 100 + c.id * 10 + d.id, '${"b".repeat(2000)}', a.id * 7 + d.id FROM people a, people b, people c, people d"])?
+            a.begin_concurrent()?
+            for i in 0..20 { let _ = run(mut a, "INSERT INTO people VALUES (${30000 + i}, 'a', ${i * 5})")? }
+            commit_alone(mut b, ["INSERT INTO people VALUES (20000, 'b', 1)", "DELETE FROM people WHERE id BETWEEN 5000 AND 6000"])?
+            assert a.waiting.count() == 20
+            let reason = provide { OneBadRead(at) } { why_it_fails(mut a, "") }
+            finished = reason == ""
+            assert !a.in_transaction()
+            a.begin()?
+            assert run(mut a, "SELECT count(*) FROM people WHERE id >= 30000")? == [if finished { "20" } else { "0" }]
+            check_indexes(mut a, "people")?
+            check_pages(mut a)?
+            assert a.waiting.count() == 0
+        }
+        if finished { break }
+        failures += 1
+        at += 1
+    }
+    dbg("disk errors: $failures")
+    assert failures > 5
+}
+
+// --- Damaged files ---
+
+/// Adds 30 entries to a damaged index, and commits. Returns all entries in its pages after that, or why this was refused.
+priv fn add_to_damaged(bytes: std.bytes.Bytes, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.write(DAMAGED, bytes.view_of().to_vec())?
+    let db = Pager.open(DAMAGED)?
+    defer db.close()
+    db.waiting.most_entries = limit
+    db.begin()?
+    try {
+        db.start_writing()?
+        for i in 0i64..30 { small_index().insert(mut db, [.Text("${100 + i} y".repeat(8)), .Integer(i)])? }
+        db.commit()?
+    } catch {
+        Refused { reason } => {
+            db.rollback()
+            assert std.sys.Fs.read(DAMAGED)? == bytes.view_of().to_vec()
+            return "refused: $reason"
+        },
+        _ => ?
+    }
+    db.begin()?
+    let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
+    walk_index(mut db, small_index(), small_index().root, 1, mut shape)?
+    // If the old entries are not in order, a new one can have more than one right place.
+    let entries = ["$entry" for entry in shape.entries]
+    entries.sort()
+    std.text.join(entries, "\n")
+}
+
+test "a batch does with a damaged index what single entries do" {
+    provide { std.sys.MemFs } {
+        let good = make_small_file()?
+        let (refused, worked): (u64, u64) = (0, 0)
+        for page in [3u32, 9] {
+            for at in place(page)..place(page) + 512 {
+                for value in [good.byte(at) ^ 1, 255] {
+                    let bytes = good.clone()
+                    bytes.set(at, value)
+                    let (single, batch) = (add_to_damaged(bytes, 1)?, add_to_damaged(bytes, std.u64.MAX)?)
+                    if single.starts_with("refused") { refused += 1; assert batch.starts_with("refused") } else { worked += 1; assert batch == single }
+                }
+            }
+        }
+        dbg("a damaged index: worked=$worked refused=$refused")
+        assert worked > 500 && refused > 500
+    }
+}

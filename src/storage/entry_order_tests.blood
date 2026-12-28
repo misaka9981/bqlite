@@ -55,6 +55,34 @@ test "a key and the bytes of an entry have the same order as their values" {
     assert sum == 832323208
 }
 
+/// A batch of entries is sorted by a number first, and only equal numbers look at the entries. A UNIQUE index compares only entries with equal hashes.
+test "ranks have the order of the values, and equal values have the same hash" {
+    let rng = std.rand.seeded(3)
+    let values = close_values(mut rng)
+    let different: u64 = 0
+    for collation in [Collation.Binary, .NoCase, .Rtrim] {
+        for descending in [false, true] {
+            let part = KeyPart { collation, descending }
+            for a in values {
+                for b in values {
+                    let (one, other) = (Vec.filled(1, a.clone()), Vec.filled(1, b.clone()))
+                    let (wanted, rank, other_rank) = (compare_keys(one, other, [part]), rank_of(a, part), rank_of(b, part))
+                    match wanted {
+                        .Less => { assert rank <= other_rank; if rank != other_rank { different += 1 } }
+                        .Equal => { assert rank == other_rank && hash_of(one, [part]) == hash_of(other, [part]) }
+                        .Greater => {}
+                    }
+                    one.push(.Integer(1))
+                    other.push(.Integer(2))
+                    assert compare_records(encode_record(one), encode_record(other), [part])? == if wanted == .Equal { .Less } else { wanted }
+                }
+            }
+        }
+    }
+    // Most pairs need no look at the entries.
+    assert different * 10 > values.len() * values.len() * 3 * 9
+}
+
 test "damage in an entry is refused, also behind the value that decides" {
     let order = [KeyPart { collation: .Binary, descending: false }, KeyPart { collation: .Binary, descending: false }]
     let good = encode_record([.Integer(5), .Text("abc"), .Integer(7)])

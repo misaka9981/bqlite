@@ -30,7 +30,14 @@ pub enum Direction { Forward, Backward }
 
 // --- The way down ---
 
-fn open_root(mut p: Pager, root: u32, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } { open_page(mut p, [], Step { number: root, at: 0, min: std.i64.MIN, max: std.i64.MAX }, of_index)? }
+/// Opens the root of a tree. Every way into an index comes through here, and first puts the entries that wait for it into the pages.
+/// So nobody can read an index and miss some of them. Only `IndexTree.path_in_pages` goes around this.
+fn open_root(mut p: Pager, root: u32, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if of_index { p.write_waiting(root)? }
+    open_root_page(mut p, root, of_index)?
+}
+
+fn open_root_page(mut p: Pager, root: u32, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } { open_page(mut p, [], Step { number: root, at: 0, min: std.i64.MIN, max: std.i64.MAX }, of_index)? }
 
 /// Opens child `i` of the last page of the path.
 fn open_child(mut p: Pager, path: [Step], i: u64) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -101,18 +108,24 @@ fn Way.go_down(mut way: Way, mut p: Pager, direction: Direction) needs { std.sys
     }
 }
 
+/// The page of the path that has the first cell after the place of the path. It is the last page, or one above it if the place is
+/// at the end of the last page.
+fn holder_of(mut p: Pager, path: [Step]) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path[i].at < p.tree_page(path[i].number)?.len() { return .Some(i) }
+    }
+    .None
+}
+
 /// The key after the last page of the path, from the closest page above that has one. Everything in the page comes before it.
 fn key_above(mut p: Pager, path: [Step]) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let key = std.bytes.Bytes.new()
-    let i = path.len() - 1
-    while i > 0 {
-        i -= 1
+    if holder_of(mut p, path[..path.len() - 1])? is .Some(i) {
         let page = p.tree_page(path[i].number)?
-        if path[i].at < page.len() {
-            let cell = page.cell(path[i].at)?
-            key.push_bytes(page.bytes.view_range(cell.from + 4, cell.to))
-            break
-        }
+        let cell = page.cell(path[i].at)?
+        key.push_bytes(page.bytes.view_range(cell.from + 4, cell.to))
     }
     key
 }
@@ -131,12 +144,17 @@ fn cells_of(mut p: Pager, path: [Step]) -> Cells needs { std.sys.Fs } fails { st
 fn insert_cell(mut p: Pager, mut path: Vec<Step>, cell: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let leaf = path[path.len() - 1]
     if p.tree_page(leaf.number)?.fits(cell) { return p.change_page(leaf.number) { mut page => page.insert(leaf.at, cell)? }? }
-    let at_end = true
-    for step in path { at_end = at_end && step.at == p.tree_page(step.number)?.len() }
+    let one = Cells.new()
+    one.push(cell)
+    insert_cells(mut p, mut path, [leaf.at], one, 0)?
+}
+
+/// Puts the cells from number `from` on into the leaf page of the path, one for each place. A place says how many of the cells in
+/// the page come before the new one. The page has no room for all of them, and it can become many pages.
+fn insert_cells(mut p: Pager, mut path: Vec<Step>, places: [u64], new: Cells, from: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let at_end = holder_of(mut p, path)?.is_none()
     let cells = cells_of(mut p, path)?
-    let new = Cells.new()
-    new.push(cell)
-    cells.replace(leaf.at, leaf.at, new)
+    cells.insert(places, new, from)
     store(mut p, mut path, move cells, at_end)?
 }
 
@@ -172,14 +190,15 @@ fn store(mut p: Pager, mut path: Vec<Step>, move cells: Cells, at_end: bool) nee
 }
 
 /// The root keeps its page number. So a full root moves its cells into a new child, and the tree
-/// gets one more level. A root with only one child takes back the cells of the child.
+/// gets one more level. With very many cells, the root is full again after that, and the tree gets another level.
+/// A root with only one child takes back the cells of the child.
 fn store_root(mut p: Pager, mut path: Vec<Step>, move cells: Cells, at_end: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let root = path[0].number
-    let page = p.tree_page(root)?
-    let of_index = page.of_index
-    let leaf = page.is_leaf() || cells.len() == 0
-    if page.needs(cells, leaf) > page.room(leaf) {
-        let child = new_tree(mut p, of_index)?
+    let leaf = p.tree_page(root)?.is_leaf() || cells.len() == 0
+    loop {
+        let page = p.tree_page(root)?
+        if page.needs(cells, leaf) <= page.room(leaf) { break }
+        let child = new_tree(mut p, page.of_index)?
         let only = Cells.new()
         only.push_child(child, NO_KEY)
         p.change_page(root) { mut page => page.fill(false, only, 0, 1) }?
@@ -336,20 +355,6 @@ pub fn new_tree(mut p: Pager, of_index: bool) -> u32 needs { std.sys.Fs } fails 
     let empty = Page.empty(of_index, 0, p.header.page_size.to_u64(), p.header.reserved.to_u64())
     p.write_page(root, move empty.bytes)
     root
-}
-
-/// Fills an empty tree with cells that are in order. This writes each page once, level by level from the leaves up.
-fn fill_tree(mut p: Pager, root: u32, move cells: Cells) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let _ = open_root(mut p, root, true)?
-    let leaf = true
-    loop {
-        let page = p.tree_page(root)?
-        if page.needs(cells, leaf) <= page.room(leaf) { break }
-        let first = new_tree(mut p, true)?
-        cells = write_pages(mut p, mut [first], cells, leaf, NO_KEY, true)?
-        leaf = false
-    }
-    p.change_page(root) { mut page => page.fill(leaf, cells, 0, cells.len()) }?
 }
 
 /// Gives back all pages of a tree, the root and the overflow pages too.

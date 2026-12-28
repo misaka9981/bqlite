@@ -29,7 +29,7 @@ priv fn make_small_file() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sy
     db.start_writing()?
     for i in 0i64..30 {
         let text: Value = .Text("${100 + i * 7 % 30} ".repeat(if i == 9 { 200 } else { 9 }))
-        small_index().insert(mut db, [text.clone(), .Integer(i * 3)])?
+        insert_at_once(mut db, [text.clone(), .Integer(i * 3)])?
         assert SMALL_TABLE.insert(mut db, i * 3, encode_record([text]))?
     }
     db.commit()?
@@ -39,6 +39,13 @@ priv fn make_small_file() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sy
 priv const SMALL_TABLE: Tree = Tree { root: 2 }
 
 priv fn small_index() -> IndexTree { IndexTree { root: 3, order: [PLAIN] } }
+
+/// Until block 12c, a new entry went into its page at once. Now it waits until somebody looks into the index, so this does.
+priv fn insert_at_once(mut db: Pager, entry: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    small_index().insert(mut db, entry)?
+    let place = Place { key: entry.clone(), side: .Before }
+    let _ = small_index().entries(mut db, place.clone(), place, .Forward)?
+}
 
 /// Reads the table and the index in both directions. Returns a checksum of the rows, or the reason of a refusal, for each of the four.
 priv fn read_everything(mut db: Pager) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -63,7 +70,7 @@ priv fn change_much(mut db: Pager) -> str needs { std.sys.Fs } fails { std.sys.I
         db.start_writing()?
         for i in 0i64..30 { let _ = SMALL_TABLE.insert(mut db, i * 3 + 1, encode_record([.Text("x".repeat(100))]))? }
         for i in 5i64..25 { let _ = SMALL_TABLE.delete(mut db, i * 3)? }
-        for i in 0i64..30 { small_index().insert(mut db, [.Text("${100 + i} y".repeat(8)), .Integer(i)])? }
+        for i in 0i64..30 { insert_at_once(mut db, [.Text("${100 + i} y".repeat(8)), .Integer(i)])? }
         for i in 0i64..30 { let _ = small_index().delete(mut db, [.Text("${100 + i * 7 % 30} ".repeat(9)), .Integer(i * 3)])? }
     } catch {
         Refused { reason } => return reason,

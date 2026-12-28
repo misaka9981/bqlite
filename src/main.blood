@@ -154,6 +154,13 @@ struct Shell {
     joins: TestJoins,
 }
 
+/// With the variable BQLITE_TEST_WAITING, fewer entries of indexes may wait. That may change no answer.
+fn open_database(path: str) -> Database needs { std.sys.Env } {
+    let database = Database.new(path)
+    database.most_waiting = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_WAITING") ?? "") ?? database.most_waiting
+    database
+}
+
 /// Runs SQL and dot commands until `.exit` or the end of the input. Returns the exit status.
 fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let typing = std.sys.Stdio.is_tty(0)
@@ -163,7 +170,7 @@ fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
         if status != 0 { return status }
         std.sys.Stdio.write_out("For help, type .help\n")?
     }
-    let shell = try { Shell.open(Database.new(path), 1, TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS")))? } catch {
+    let shell = try { Shell.open(open_database(path), 1, TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS")))? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("cannot read $path: $kind")
             return 1
@@ -183,7 +190,7 @@ struct FileAnswer { text: std.bytes.Bytes, failed: bool }
 /// Runs each file with SQL at the same time, in a session and a thread of its own. Then it prints what each one answered, in
 /// the order of the files, with the errors where they came. Returns the exit status: 1 if something failed.
 fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let database = Database.new(path)
+    let database = open_database(path)
     defer database.close()
     let answers: Vec<FileAnswer> = []
     let joins = TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS"))

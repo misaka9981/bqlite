@@ -21,6 +21,8 @@ priv fn walk_index(mut db: Pager, tree: IndexTree, number: u32, level: u64, mut 
 
 /// Checks the tree against the entries that it must have, and that no page of the file got lost.
 priv fn check_index(mut db: Pager, tree: IndexTree, expected: Vec<Vec<Value>>) -> IndexShape needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // `walk_index` reads the pages themselves, so nothing may wait.
+    db.write_waiting(tree.root)?
     let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
     walk_index(mut db, tree, tree.root, 1, mut shape)?
     assert shape.entries == expected
@@ -151,6 +153,7 @@ test "an entry above the leaf pages can be deleted" {
         // Short and long entries take turns, so the entry that moves up is often longer than the one that goes.
         let entries: Vec<Vec<Value>> = [[.Text("${10000 + i}${"x".repeat(if i % 2 == 0 { 0 } else { 90 })}"), .Integer(i)] for i in 0i64..1500]
         for entry in entries { tree.insert(mut db, entry)? }
+        db.write_waiting(tree.root)?
         let moved: u64 = 0
         while !entries.is_empty() {
             // The first entry of the root always leaves.
@@ -265,17 +268,19 @@ test "a page of an index that is in use and free at once does not cost an entry"
             // Entries that go into the fourth leaf page, or one that needs overflow pages.
             let key = page_of(good, middle)?
             let .Text(text) = decode_record(key.record(key.cell(2)?))?[0].clone() else { fail Refused { reason: "no text" } }
-            for (count, size) in [(20i64, 1u64), (1, 1000)] {
+            // One by one, and all in one batch.
+            for (count, size, limit) in [(20i64, 1u64, 1u64), (20, 1, 100), (1, 1000, 1)] {
                 std.sys.Fs.write(TREE_DB, with_free_page(good, number).into_vec())?
                 let db = Pager.open(TREE_DB)?
                 defer db.close()
+                db.waiting.most_entries = limit
                 db.begin()?
                 db.start_writing()?
                 // Room for the long entry, so that the insert has no other reason to look at the pages above the leaf page.
                 for entry in entries_from(mut db, tree, [.Text(text.clone())], .After, .Forward)?.slice(0, 5) { assert tree.delete(mut db, entry)? }
                 let before = entries_from(mut db, tree, [], .Before, .Forward)?
                 db.start_writing()?
-                let why = try { for i in 0..count { tree.insert(mut db, [.Text("$text${"x".repeat(size)}"), .Integer(1000 + i)])? }; "" } catch { Refused { reason } => reason, _ => ? }
+                let why = try { for i in 0..count { tree.insert(mut db, [.Text("$text${"x".repeat(size)}"), .Integer(1000 + i)])? }; db.write_waiting(tree.root)?; "" } catch { Refused { reason } => reason, _ => ? }
                 assert why.starts_with("the file is damaged")
                 db.undo()
                 assert entries_from(mut db, tree, [], .Before, .Forward)? == before

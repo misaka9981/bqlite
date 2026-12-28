@@ -2,8 +2,9 @@ namespace bqlite
 
 // Pages are changed in place. So every way back must find the old bytes somewhere else: see `Pager.changed`.
 
-/// All pages of the database, one after another, as this transaction sees them.
-priv fn image(mut db: Pager) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// All pages of the database, one after another, as this transaction sees them. Entries of indexes that wait go into the pages first.
+priv fn image(mut db: Pager) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.write_all_waiting()?
     let all = std.bytes.Bytes.new()
     for number in 1u32..=db.header.page_count { all.push_bytes(db.read_page(number)?) }
     all.into_vec()

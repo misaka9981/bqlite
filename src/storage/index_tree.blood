@@ -58,7 +58,28 @@ pub struct IndexCursor {
 pub fn IndexTree.entries(t: IndexTree, mut p: Pager, move low: Place, move high: Place, direction: Direction) -> IndexCursor needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let start = if direction == .Forward { low.clone() } else { high.clone() }
     let path = t.path_to(mut p, start.key, start.side)?
+    cursor_from(t, mut p, move path, move low, move high, direction)?
+}
+
+fn cursor_from(t: IndexTree, mut p: Pager, move path: Vec<Step>, move low: Place, move high: Place, direction: Direction) -> IndexCursor needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     IndexCursor { levels: path.len(), way: Way.new(mut p, move path)?, tree: t.clone(), low, high, direction, border: .None }
+}
+
+/// The rowid of an entry with these values that is not of row `own`. The key has the values of all columns.
+///
+/// A UNIQUE index asks this for each new row. So the entries that wait stay where they are, and this looks at them too.
+pub fn IndexTree.find(t: IndexTree, mut p: Pager, key: [Value], own: Option<i64>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = t.path_in_pages(mut p, key, .Before)?
+    let (low, high) = (Place { key: key.to_vec(), side: .Before }, Place { key: key.to_vec(), side: .After })
+    // Mostly the next entry has other values, and then it is not worth a cursor, which copies pages.
+    if holder_of(mut p, path)? is .Some(i) && p.compare_with_entry(key, path[i].number, path[i].at, t.order)? == .Equal {
+        let cursor = cursor_from(t, mut p, move path, move low, move high, .Forward)?
+        while cursor.next(mut p)? is .Some(entry) {
+            let rowid = last_integer(entry)
+            if own != .Some(rowid) { return .Some(rowid) }
+        }
+    } else if p.concurrent { p.reads.add(t, move low, move high) }
+    p.waiting.find(t.root, key, own)?
 }
 
 /// The next entry, or `None` after the last one. The last value is the rowid.
@@ -168,44 +189,76 @@ fn compare_with_record(key: [Value], record: [u8], order: [KeyPart]) -> Ordering
     found
 }
 
+/// Compares two entries that are both still bytes.
+fn compare_records(a: [u8], b: [u8], order: [KeyPart]) -> Ordering fails { Refused } {
+    let (header, other_header) = (header_of(a)?, header_of(b)?)
+    let (at, from) = (header.next, header.value)
+    let (other_at, other_from) = (other_header.next, other_header.value)
+    for i in 0..order.len() + 1 {
+        let (code, other) = (read_varint(a, at)?, read_varint(b, other_at)?)
+        let bytes = a[from..from + size_of(code.value, a.len() - from)?]
+        let other_bytes = b[other_from..other_from + size_of(other.value, b.len() - other_from)?]
+        let part = part_of(order, i)
+        let is_text = code.value >= 12 && code.value % 2 == 1 && other.value >= 12 && other.value % 2 == 1
+        let found = if is_text { compare_texts(bytes, other_bytes, part.collation) } else { compare_with_bytes(decode_value(code.value, bytes)?, other.value, other_bytes, part.collation)? }
+        if found != .Equal { return if part.descending { found.reverse() } else { found } }
+        at = code.next
+        from += bytes.len()
+        other_at = other.next
+        other_from += other_bytes.len()
+    }
+    .Equal
+}
+
 /// The pages from the root down to a leaf page, along the place before the entries that equal the key, or after them.
 fn IndexTree.path_to(t: IndexTree, mut p: Pager, key: [Value], side: Side) -> Vec<Step> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let path: Vec<Step> = [open_root(mut p, t.root, true)?]
+    let root = open_root(mut p, t.root, true)?
+    t.path_from(mut p, root, key, side)?
+}
+
+/// The same, but entries that wait stay where they are. Only for those who know that: the batch itself, a search that also looks at
+/// what waits, and a delete of an entry that does not wait.
+fn IndexTree.path_in_pages(t: IndexTree, mut p: Pager, key: [Value], side: Side) -> Vec<Step> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let root = open_root_page(mut p, t.root, true)?
+    t.path_from(mut p, root, key, side)?
+}
+
+fn IndexTree.path_from(t: IndexTree, mut p: Pager, root: Step, key: [Value], side: Side) -> Vec<Step> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path: Vec<Step> = [root]
     loop {
         let last = path.len() - 1
         let number = path[last].number
-        let low: u64 = 0
-        let high = p.tree_page(number)?.len()
-        while low < high {
-            let middle = (low + high) / 2
-            let order = p.compare_with_entry(key, number, middle, t.order)?
-            if order == .Greater || side == .After && order == .Equal { low = middle + 1 } else { high = middle }
-        }
-        path[last].at = low
+        path[last].at = t.search(mut p, number, key, side, 0)?
         if p.tree_page(number)?.is_leaf() { return path }
-        let child = open_child(mut p, path, low)?
+        let child = open_child(mut p, path, path[last].at)?
         path.push(child)
     }
 }
 
-/// Adds an entry. The index must not have it.
-pub fn IndexTree.insert(t: IndexTree, mut p: Pager, entry: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    // The path comes second. In a damaged file, a free page can also be a page of the path, and then the entry just took it.
-    let cell = p.new_entry(entry)?
-    let path = t.path_to(mut p, entry, .Before)?
-    insert_cell(mut p, mut path, cell)?
-    if p.keeps_changes { p.note_tree_change(.AddEntry { tree: t.clone(), entry: entry.clone() }) }
+/// How many entries of a page come before the place next to the key. The first `known` ones do.
+fn IndexTree.search(t: IndexTree, mut p: Pager, number: u32, key: [Value], side: Side, known: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let high = p.tree_page(number)?.len()
+    let low = known
+    while low < high {
+        let middle = (low + high) / 2
+        let order = p.compare_with_entry(key, number, middle, t.order)?
+        if order == .Greater || side == .After && order == .Equal { low = middle + 1 } else { high = middle }
+    }
+    low
 }
 
-fn Pager.new_entry(mut p: Pager, entry: Vec<Value>) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let record = encode_record(entry)
-    let overflow = p.write_overflow(record, true)?
-    entry_cell(record, overflow, p.header.usable())
+/// Adds an entry. The index must not have it. The entry waits at first: see waiting.blood.
+pub fn IndexTree.insert(t: IndexTree, mut p: Pager, entry: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.waiting.add(t, entry)
+    if p.keeps_changes { p.note_tree_change(.AddEntry { tree: t.clone(), entry: entry.clone() }) }
+    if p.waiting.is_full() { p.write_all_waiting()? }
 }
 
 /// Removes an entry and gives back its overflow pages. Returns false if the index does not have it.
 pub fn IndexTree.delete(t: IndexTree, mut p: Pager, entry: Vec<Value>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let path = t.path_to(mut p, entry, .Before)?
+    // An entry that waits must be in a page first. If this one does not wait, the others can stay where they are.
+    if p.waiting.may_have(t.root, last_integer(entry)) { p.write_waiting(t.root)? }
+    let path = t.path_in_pages(mut p, entry, .Before)?
     let .Some(holder) = holder_of(mut p, path)? else { return false }
     if p.compare_with_entry(entry, path[holder].number, path[holder].at, t.order)? != .Equal { return false }
     if p.keeps_changes { p.note_tree_change(.RemoveEntry { tree: t.clone(), entry: entry.clone() }) }
@@ -223,7 +276,7 @@ pub fn IndexTree.delete(t: IndexTree, mut p: Pager, entry: Vec<Value>) -> bool n
     let before = leaf.bytes.view_range(cell.from, cell.to).to_vec()
     remove_cell(mut p, mut path)?
     // This can have moved the entry to another page.
-    path = t.path_to(mut p, entry, .Before)?
+    path = t.path_in_pages(mut p, entry, .Before)?
     let .Some(holder) = holder_of(mut p, path)? else { fail damaged("an index lost an entry") }
     path.truncate(holder + 1)
     let at = path[holder].at
@@ -236,22 +289,15 @@ pub fn IndexTree.delete(t: IndexTree, mut p: Pager, entry: Vec<Value>) -> bool n
     true
 }
 
-/// The page of the path that has the first entry after the place of the path. It is the leaf page, or one above it if the
-/// place is at the end of the leaf page.
-priv fn holder_of(mut p: Pager, path: [Step]) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let i = path.len()
-    while i > 0 {
-        i -= 1
-        if path[i].at < p.tree_page(path[i].number)?.len() { return .Some(i) }
-    }
-    .None
-}
-
-/// Fills an empty index with entries that are in order.
+/// Fills an empty index with entries that are in order. This writes each page once, level by level from the leaves up.
 pub fn IndexTree.fill(t: IndexTree, mut p: Pager, entries: Vec<Vec<Value>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let cells = Cells.new()
-    for entry in entries { cells.push(p.new_entry(entry)?) }
+    for entry in entries {
+        let record = encode_record(entry)
+        let overflow = p.write_overflow(record, true)?
+        cells.push_entry(record, overflow, p.header.usable())
+    }
     // As `Page.add_to` does it, the key after the last page comes at the end.
     cells.push(NO_KEY)
-    fill_tree(mut p, t.root, move cells)?
+    store(mut p, mut [open_root(mut p, t.root, true)?], move cells, true)?
 }

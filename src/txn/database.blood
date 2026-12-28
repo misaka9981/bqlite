@@ -12,7 +12,12 @@ namespace bqlite
 // What happens in the log then is in group.blood.
 
 /// One open file with its sessions. Each session is a pager with its own transaction, and one thread uses it.
-pub struct Database { path: str, common: Common }
+pub struct Database {
+    path: str,
+    common: Common,
+    /// How many entries of indexes may wait in a session. Only tests change this: see `Waiting`.
+    most_waiting: u64,
+}
 
 /// What the sessions of a file share. Only this process knows it, and all threads use it. Who needs both takes `group` first. So no
 /// two threads wait for each other.
@@ -53,13 +58,17 @@ struct Recent {
 struct Commit { session: u64, before: Snapshot, after: Snapshot, rows: Vec<RowChange> }
 
 /// The file at this path, without a session.
-pub fn Database.new(path: str) -> Database { Database { path: path.clone(), common: Common.new() } }
+pub fn Database.new(path: str) -> Database { Database { path: path.clone(), common: Common.new(), most_waiting: std.u64.MAX } }
 
 /// The same file with the same sessions, for another thread.
-pub fn Database.share(d: Database) -> Database { Database { path: d.path.clone(), common: d.common.share() } }
+pub fn Database.share(d: Database) -> Database { Database { path: d.path.clone(), common: d.common.share(), most_waiting: d.most_waiting } }
 
 /// Opens the file once more. Each session needs its own number.
-pub fn Database.open_session(d: Database, number: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } { open_for_session(d.path, number, d.common)? }
+pub fn Database.open_session(d: Database, number: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pager = open_for_session(d.path, number, d.common)?
+    pager.waiting.most_entries = d.most_waiting
+    pager
+}
 
 /// The sessions are closed one by one, before or after this.
 pub fn Database.close(move d: Database) needs { std.sys.Fs } {

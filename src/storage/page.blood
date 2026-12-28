@@ -159,15 +159,6 @@ pub fn row_cell(rowid: i64, record: [u8], overflow: u32, usable: u64) -> std.byt
     cell
 }
 
-/// The cell of an entry of an index.
-pub fn entry_cell(record: [u8], overflow: u32, usable: u64) -> std.bytes.Bytes {
-    let cell = std.bytes.Bytes.new()
-    push_varint(mut cell, record.len())
-    cell.push_bytes(record[..local_size(record.len(), usable, true)])
-    if overflow != 0 { cell.push_u32_be(overflow) }
-    cell
-}
-
 /// What an interior page of a table has after a child: the largest rowid that the child may have.
 pub fn rowid_key(rowid: i64) -> std.bytes.Bytes {
     let key = std.bytes.Bytes.new()
@@ -293,6 +284,15 @@ pub fn Cells.push(mut cells: Cells, cell: [u8]) {
     cells.pieces.push(Piece { from, to: cells.bytes.len() })
 }
 
+/// Adds the cell of an entry of an index. `overflow` is what `Pager.write_overflow` returned for the record.
+pub fn Cells.push_entry(mut cells: Cells, record: [u8], overflow: u32, usable: u64) {
+    let from = cells.bytes.len()
+    push_varint(mut cells.bytes, record.len())
+    cells.bytes.push_bytes(record[..local_size(record.len(), usable, true)])
+    if overflow != 0 { cells.bytes.push_u32_be(overflow) }
+    cells.pieces.push(Piece { from, to: cells.bytes.len() })
+}
+
 pub fn Cells.push_child(mut cells: Cells, child: u32, key: [u8]) {
     let from = cells.bytes.len()
     cells.bytes.push_u32_be(child)
@@ -308,6 +308,19 @@ pub fn Cells.replace(mut cells: Cells, from: u64, to: u64, others: Cells) {
     cells.pieces.truncate(from)
     for piece in others.pieces { cells.pieces.push(Piece { from: piece.from + shift, to: piece.to + shift }) }
     cells.pieces.append_move(move after)
+}
+
+/// Puts the cells of `others` from number `from` on between these cells, one for each place. A place is the number of the cell that
+/// comes next, and the places are in order.
+pub fn Cells.insert(mut cells: Cells, places: [u64], others: Cells, from: u64) {
+    let old = std.mem.take(mut cells.pieces)
+    cells.pieces.reserve(old.len() + places.len())
+    let next: u64 = 0
+    for i in 0..places.len() {
+        while next < places[i] { cells.pieces.push(old[next]); next += 1 }
+        cells.push(others.cell(from + i))
+    }
+    for piece in old.view_of()[next..] { cells.pieces.push(piece) }
 }
 
 // --- Bytes of the page header ---

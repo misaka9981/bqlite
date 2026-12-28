@@ -249,7 +249,7 @@ test "a power loss during CREATE INDEX leaves the old or the new file" {
 }
 
 test "a power loss while two indexes change leaves the old or the new file" {
-    for (change, old, new, old_free, new_free) in [(Change.UpdateIndexes, 22u64, 26u64, 0u32, 2u32)] {
+    for (change, old, new, old_free, new_free) in [(Change.UpdateIndexes, 22u64, 22u64, 0u32, 0u32)] {
         let files = provide { std.sys.MemFs } { before_and_after(change)? }
         files.have_pages(old, new, old_free, new_free)
         judge(provide { std.sim.SimDisk, std.sys.SimFs, Committing(change, files.clone()) } { std.sim.sim_fs_cut_sweep()? })

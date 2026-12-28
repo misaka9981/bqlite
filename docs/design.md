@@ -527,3 +527,19 @@ The goal: 100,000 INSERTs into a table with two indexes take at most as long as 
 - **Measured,** in ms, middle of several runs, with block 12a and sqlite3: 100,000 INSERTs with two indexes 488, before 1449, sqlite3 264. Without an index 153, 727, and 112. 20,000 finds by index 406, 518, and 151. Scans did not change. What is left of the INSERTs is mostly the index: each entry goes to another page. That is 12c.
 - **An error of block 9 was repaired:** `commits_until` found the commits after a snapshot from the front. Each new log counts from 0 again, so a commit of a log that was deleted meanwhile could look like the first one. Then a good commit was refused with "somebody else changed the file". Now it goes back from the newest state.
 - **Not covered:** a table with an enum, a domain, or CURRENT_TIMESTAMP in a rule still gets a plan for each INSERT.
+
+### 12c: waiting index entries
+
+| File | Owns |
+|---|---|
+| `src/storage/waiting.blood` | The new entries that are not in a page yet, one batch per index: their order, their way into the pages, and their undo |
+| `src/storage/balance.blood` | `open_root` is the door to a tree: whoever goes into an index first puts its batch into the pages. `insert_cells` adds many cells to a page at once |
+| `src/storage/index_tree.blood` | `IndexTree.find` looks for a key of a UNIQUE index in the pages and among the waiting entries |
+
+- **An entry is in the pages or it waits,** never both and never neither. A batch goes into the pages as a whole, or nothing changes.
+- **When a batch goes into the pages:** before somebody reads the index, when 16 MB wait, and before the first byte of a commit. If that fails in a commit, the transaction ends and the file stays as it was.
+- **UNIQUE does not end the waiting.** Each new row asks whether its key exists. If that put the batch into the pages, each batch would have one entry.
+- **A delete ends it only if its own entry may wait.** The batch knows its lowest and highest rowid. So an UPDATE of many rows still collects their new entries.
+- **Undo has two halves.** The pages go back as before. Of a batch that still waits, the old entries stay. If the statement already put the batch into the pages, its old entries wait again.
+- **Measured,** in ms, middle of 5 runs, with block 12b and sqlite3: 100,000 INSERTs with two indexes 205, before 453, sqlite3 235. With a UNIQUE index 230, 527, and 240. With 500 rows per INSERT 145, 384, and 293. With random rowids 313, 555, and 261, because there the table itself splits its pages.
+- **Not covered:** if a search in the same index follows each INSERT, nothing is gained. A million rows with a UNIQUE index take 1.3 times as long as in sqlite3. In a damaged index that is already out of order, a batch can put entries in other places than single inserts do.

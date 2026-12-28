@@ -11,7 +11,6 @@ Run from the repository root: python3 -I tests/compare_sql.py [--full]
 """
 
 import collections
-import os
 import pathlib
 import random
 import re
@@ -242,11 +241,11 @@ class Writer:
 
 def run(command, statements, concurrent=False, joins=""):
     """Returns the bytes that each statement printed, and the errors by the number of their statement. `joins` tells bqlite
-    how to join: see TestJoins in src/exec/order.blood."""
+    how to join: see `programs.settings`."""
     text = "\n".join(f"{sql};\nSELECT '=== {number}';" for number, sql in enumerate(statements))
     if command[0] == programs.bqlite:
         text = programs.for_bqlite(text, concurrent)
-    done = subprocess.run(command, input=f".nullvalue NULL\n{text}".encode(), capture_output=True, timeout=600, env={**os.environ, "BQLITE_TEST_JOINS": joins})
+    done = subprocess.run(command, input=f".nullvalue NULL\n{text}".encode(), capture_output=True, timeout=600, env=programs.settings(text, joins))
     check(done.returncode in (0, 1), "a program stopped", command, joins, done.stderr[-2000:])
     parts = re.split(rb"(?:\A|(?<=\n))=== \d+\n", done.stdout)
     check(len(parts) == len(statements) + 1, "a program did not answer everything", command, done.stderr[-2000:])
