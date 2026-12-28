@@ -104,6 +104,8 @@ test "if a sync fails, the statements that saw its commit say only that nothing 
         "UPDATE visits SET session = 3 WHERE id = 2;", "INSERT INTO visits VALUES (2, 4);", "INSERT OR FAIL INTO visits VALUES (7, 7), (2, 4);", "INSERT OR ROLLBACK INTO visits VALUES (2, 4);",
         "DELETE FROM visits WHERE session = 7;", "DELETE FROM nowhere;", "INSERT INTO deferred VALUES (77);",
         "INSERT OR FAIL INTO visits SELECT 2, 4;",
+        "INSERT INTO visits VALUES (9, 9) RETURNING *;", "UPDATE visits SET session = 3 RETURNING session;", "DELETE FROM visits RETURNING 'gone', (SELECT count(*) FROM visits);",
+        "INSERT INTO visits VALUES (2, 4) ON CONFLICT DO NOTHING RETURNING id;", "INSERT INTO visits VALUES (2, 4) ON CONFLICT (id) DO UPDATE SET session = excluded.session + session RETURNING session;",
     ]
     for line in lines {
         provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
@@ -392,5 +394,71 @@ test "a statement that does not fit on the disk fails alone" {
         one.wait_for_answer()?
         assert one.together == 2
         assert visits(database)? == ["1", "3"]
+    }
+}
+
+/// What the shell prints for these lines. Each line is on its own, unless one of them is BEGIN.
+priv fn typed_lines(path: str, lines: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let shell = try { Shell.open(Database.new(path), 1, .Cheapest)? } catch { std.sys.IoError { kind, .. } => return "$kind" }
+    defer shell.close()
+    shell.parallel = true
+    for line in lines { let _ = shell.run_line(line) }
+    std.bytes.to_str(shell.kept.clone().into_vec()) ?? ""
+}
+
+test "a transaction shows the rows of RETURNING at once, and a statement alone after its commit" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        make_visits(true)?.close()
+        assert typed_lines(SCHOOL, ["INSERT INTO visits VALUES (1, 5) RETURNING *;", "BEGIN;", "UPDATE visits SET session = 6 RETURNING session;", "ROLLBACK;", "SELECT session FROM visits;"]) == "1|5\n6\n5\n"
+    }
+}
+
+/// Nobody can take an answer now, for example because a pipe is full.
+priv layer FullPipe: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.WouldBlock, "the answer") }
+    ..
+}
+
+test "if the rows of RETURNING cannot be printed, the change is not made again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        make_visits(true)?.close()
+        provide { FullPipe } {
+            let shell = Shell.open(Database.new(SCHOOL), 1, .Cheapest)?
+            defer shell.close()
+            let _ = shell.run_line("INSERT INTO visits(session) VALUES (5) RETURNING *;")
+            assert shell.failed
+        }
+        assert typed_lines(SCHOOL, ["SELECT count(*) FROM visits;"]) == "1\n"
+    }
+}
+
+test "a row of RETURNING that somebody saw survives a power loss" {
+    let line = "INSERT INTO visits VALUES (1, 8), (2, 5) ON CONFLICT (id) DO UPDATE SET session = 7 RETURNING session;"
+    for has_log in [false, true] {
+        let (shown, silent, step): (u64, u64, u64) = (0, 0, 1)
+        // With each step, the power goes off one write or sync later. In the end it stays on until the answer is there.
+        while shown == 0 {
+            for seed in 0..16u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+                    make_visits(has_log)?.close()
+                    assert typed_lines(SCHOOL, ["INSERT INTO visits VALUES (1, 1);"]) == ""
+                    let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
+                    let answer = typed_lines(SCHOOL, [line.clone()])
+                    let _ = std.sim.Disk.run(.CutCrash { seed })?
+                    let left = typed_lines(SCHOOL, ["SELECT session FROM visits;"])
+                    if answer.starts_with("7\n5\n") {
+                        shown += 1
+                        assert left == "7\n5\n"
+                    } else {
+                        silent += 1
+                        assert !answer.contains("7\n")
+                        assert left == "1\n" || left == "7\n5\n"
+                    }
+                }
+            }
+            step += 1
+        }
+        dbg("with a log: $has_log, steps: $step, answers before the power was lost: $shown, no answer: $silent")
+        assert silent > 30
     }
 }

@@ -500,7 +500,8 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
         try { if alone && writes { shell.session.pager.begin_statement()? } else { shell.start(writes)? } } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
     // A statement alone that writes can see commits of others that are not safe yet. So it prints nothing before its transaction is
-    // over, also no error.
+    // over: no error, and no row of RETURNING.
+    let returned: Vec<Vec<Value>> = []
     let failed: Option<str> = .None
     let planned = false
     try {
@@ -510,7 +511,7 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
             .Print(plan) => { shell.print_rows(mut plan)?; shell.session.known.keep(typed.shape, .Print(plan)) }
             .Insert(insert) => failed = run_plain_insert(mut shell.session.pager, mut shell.session.known, insert)?,
             .Change(change) => {
-                failed = run_change(mut shell.session.pager, mut change)?
+                failed = run_change(mut shell.session.pager, mut change, mut returned)?
                 shell.session.known.keep(typed.shape, .Change(change))
             }
             .Explain(text) => shell.print(text)?,
@@ -524,7 +525,9 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
         }
         e => { if alone && !shell.give_up() { return }; fail e }
     }
-    if failed is .Some(reason) { shell.report(reason) }
+    if failed is .Some(reason) { return shell.report(reason) }
+    // The change is done. So if this fails, it must not look like an error of the statement, because that could run again.
+    try { shell.print_returned(returned)? } catch { std.sys.IoError { kind, .. } => shell.report("the change was made, but its rows cannot be shown: $kind") }
 }
 
 /// Ends the transaction of a statement that failed. If what the statement saw does not exist any more, its own error means nothing. Then
@@ -642,6 +645,13 @@ fn Shell.print_rows(mut shell: Shell, mut plan: Plan) needs { std.sys.Fs, std.sy
         }
         if !found { return }
     }
+}
+
+fn Shell.print_returned(mut shell: Shell, rows: Vec<Vec<Value>>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if rows.is_empty() { return }
+    let lines = std.bytes.Bytes.new()
+    for row in rows { push_line(mut lines, row, shell.null_text) }
+    shell.print(lines.view_of())?
 }
 
 /// Prints a row as sqlite3 does: `value|value`.

@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 13.
+Done: blocks 1 to 13, and 14a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -196,7 +196,7 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **Operator precedence** follows SQLite's table. The proof: bqlite prints each query with every parenthesis written out, and sqlite3 gives the same rows for both texts.
 - **Errors** say what was found, what was expected, and where.
 - **Depth is limited,** as in SQLite, so that a deep expression is refused and does not overflow the stack.
-- **Known differences from SQLite:** `WITH`, window functions, row values, `RETURNING`, upsert, `PRAGMA`, and others are refused by name. `tests/compare_parser.py` lists what it accepts as a difference. At most 250 parentheses can be open at once.
+- **Known differences from SQLite:** `WITH`, window functions, row values, and others are refused by name. `RETURNING` and upsert came in block 14a. `tests/compare_parser.py` lists what it accepts as a difference. At most 250 parentheses can be open at once.
 
 ### 5b: queries on one table
 
@@ -703,3 +703,37 @@ session 4                    stands in line ........... copies the last 16, wait
 
   The commits per second stay the same: 976 with 8 `INSERT` sessions, and 1,979 with 16.
 - **Not covered:** with `busy_timeout = 0`, nobody waits for readers, so the log reached 19 MB in a test. After one very large transaction on a busy disk, it took up to 7 seconds until the log was small again. If a program is killed inside `write_snapshot`, others then make exactly as many commits as before and empty the log, and a `COMMIT` stands in line all that time, it can miss a conflict: see `Snapshot.has_same_data`.
+
+## Block 14: everyday SQL
+
+Question: what do people write every day that bqlite still refuses?
+
+| Part | What it adds |
+|---|---|
+| 14a | `RETURNING`, and `ON CONFLICT ... DO` after an INSERT (UPSERT) |
+| 14b | `WITH`, also recursive, and views |
+| 14c | `ALTER TABLE` |
+| 14d | Functions for dates, text, and numbers |
+| 14e | A shell with headers, modes, `.dump`, `.read`, and `.timer` |
+
+### 14a: RETURNING and UPSERT
+
+```text
+INSERT INTO words VALUES ('hi', 1) ON CONFLICT (word) DO UPDATE SET n = n + excluded.n RETURNING n
+
+new row ('hi', 1)   NOT NULL, types, CHECK   is a key taken?   no    insert ...................... show the row
+                                                               yes   update the row that has it .. show the row
+```
+
+| File | Owns |
+|---|---|
+| `src/exec/upsert.blood` | Which unique key a clause means, and the update that replaces the insert |
+| `src/exec/change.blood`, "RETURNING" | A query without a table for each changed row |
+
+- **No row is shown before it is safe.** The rows of `RETURNING` wait in memory until `Pager.commit` returns, and are thrown away if it fails. Inside `BEGIN`, they are shown at once.
+- **`RETURNING` is a small query.** The changed row is the row of a query around it, so expressions and subqueries work as everywhere. What a subquery reads counts as read in a concurrent transaction.
+- **UPSERT is not a second way to insert.** `Writer.change_row` looks for taken keys as always. The clauses only decide in which order, and what happens then. The update goes through `change_row` again, so all rules count.
+- **`excluded` is the row that could not be inserted.** In formulas it is an outer row.
+- **The word after OR is only for the INSERT.** An update that breaks a rule stops the whole statement, also with `OR IGNORE`, as in sqlite3.
+- **Known differences from sqlite3:** without `BEGIN`, a statement that breaks a deferred key shows only the error. sqlite3 shows the rows first, although they are not saved. UPDATE and DELETE return their rows in the order of the rowid. A count of the changing table that stands in a `FROM` inside `RETURNING` is made again for each row, and only once in sqlite3. If a column is not named in the INSERT, `excluded` has its default unconverted, and sqlite3 converts it from the second row on.
+- **Not covered:** an alias for the table of an INSERT, `NULLS FIRST` in a target, `SET (a, b) = ...`. An INSERT with such clauses is planned each time.

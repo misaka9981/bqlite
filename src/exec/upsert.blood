@@ -1,0 +1,126 @@
+namespace bqlite
+
+// `INSERT INTO words VALUES ('hi', 1) ON CONFLICT (word) DO UPDATE SET n = n + 1`: if a row has the key of the new one already,
+// that row changes, and nothing is inserted. This is also called UPSERT.
+//
+// `Writer.change_row` looks for the keys of a new row. The clauses only decide in which order, and what happens if one is taken:
+// DO NOTHING is the same as IGNORE for this key, and DO UPDATE makes an UPDATE of one row out of the INSERT.
+
+/// The ON CONFLICT clauses of an INSERT, ready to run. Without any, both lists are empty.
+struct Upsert {
+    /// All unique keys of the table: first those of the clauses in their order, and then the others.
+    keys: Vec<UniqueKey>,
+    /// `UniqueKey.update` is a number in this list.
+    updates: Vec<ReadyUpdate>,
+}
+
+/// `DO UPDATE`. Its formulas see the row that is there, and as an outer row `excluded`, which is the one that could not be inserted.
+struct ReadyUpdate {
+    set: Vec<(u64, Formula)>,
+    where: Option<Formula>,
+    /// The clause from SET on, for EXPLAIN.
+    text: str,
+}
+
+fn Upsert.none() -> Upsert { Upsert { keys: [], updates: [] } }
+
+fn Upsert.has(upsert: Upsert, index: Option<u64>) -> bool { upsert.keys.view_of().any { key => key.index == index } }
+
+// --- Planning ---
+
+/// Prepares the clauses. If two are for the same key, the first one counts. `chosen` is the word after OR. It decides for the keys
+/// that no clause has.
+fn Planner.upsert(mut p: Planner, t: OpenTable, clauses: Vec<ConflictClause>, chosen: Option<OnConflict>) -> Upsert fails { Refused } {
+    let upsert = Upsert.none()
+    if clauses.is_empty() { return upsert }
+    // The rowid comes before all indexes, also if its own rule says REPLACE.
+    let keys = t.unique_keys(.Some(.Abort))
+    for i in 0..clauses.len() {
+        let clause = clauses[i]
+        let wanted: Vec<Option<u64>> = if clause.target.is_empty() { [key.index for key in keys] } else {
+            [p.key_of(t, clause)? ?? fail Refused { reason: "${if clauses.len() > 1 { ordinal(i + 1) } else { "" }}ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint" }]
+        }
+        for index in wanted {
+            if upsert.has(index) { continue }
+            let key = UniqueKey { index, action: .Ignore, update: .None }
+            if clause.update is .Some(update) {
+                // Each key gets formulas of its own. A query in them that is not correlated runs once for each key, as in SQLite.
+                key.update = .Some(upsert.updates.len())
+                upsert.updates.push(p.ready_update(t.table.schema, update)?)
+            }
+            upsert.keys.push(key)
+        }
+    }
+    let others = t.unique_keys(chosen)
+    for key in keys { if !upsert.has(key.index) { for other in others { if other.index == key.index { upsert.keys.push(other) } } } }
+    upsert
+}
+
+fn ordinal(n: u64) -> str { match n { 1 => "1st ", 2 => "2nd ", 3 => "3rd ", _ => "${n}th " } }
+
+/// Finds the unique key that has the columns of the clause, in any order: the number of its index, or `Some(None)` for the rowid.
+/// As in SQLite, a clause cannot name an index that has the INTEGER PRIMARY KEY in it.
+fn Planner.key_of(mut p: Planner, t: OpenTable, clause: ConflictClause) -> Option<Option<u64>> fails { Refused } {
+    let schema = t.table.schema
+    let scope = Scope.new(0)
+    scope.add_table(schema.name, schema)
+    let scopes = std.mem.replace(mut p.scopes, [scope])
+    let terms = p.bind_all(clause.target)?
+    let where: Option<Formula> = if clause.where is .Some(e) { .Some(p.bind_truth(e)?.formula.clone()) } else { .None }
+    p.scopes = scopes
+    if terms.len() == 1 && terms[0].is_column(schema.columns.len(), .None) { return .Some(.None) }
+    for i in 0..t.table.indexes.len() {
+        let index = t.table.indexes[i]
+        if !index.unique || index.columns.len() != terms.len() { continue }
+        // The clause must repeat the WHERE of the index, so that everybody sees that the other rows have no such rule.
+        if t.rules.partial[i] is .Some(rule) && where != .Some(rule.condition.clone()) { continue }
+        if (index.columns.view_of().all { column => terms.view_of().any { term => term.is_column(column.at, .Some(column.part.collation)) } }) { return .Some(.Some(i)) }
+    }
+    .None
+}
+
+/// Whether the term is this column. If it names a collation, it must be this one.
+fn Bound.is_column(term: Bound, at: u64, collation: Option<Collation>) -> bool { term.formula == .Column(at) && (term.chosen.is_none() || term.chosen == collation) }
+
+fn Planner.ready_update(mut p: Planner, schema: Schema, update: ConflictUpdate) -> ReadyUpdate fails { Refused } {
+    let excluded = Scope.new(0)
+    excluded.add_table("excluded", schema)
+    // SQLite compares the values of `excluded` without the type and the collation of their columns.
+    for name in ["rowid", "oid", "_rowid_"] { excluded.tables[0].columns.push(ScopeColumn { name: name.clone(), affinity: .None, collation: .None, labels: .None, at: schema.columns.len() }) }
+    for column in mut excluded.tables[0].columns { column.affinity = .None; column.collation = .None }
+    // A name without a table means the inner scope.
+    let there = Scope.new(excluded.end)
+    there.add_table(schema.name, schema)
+    let scopes = std.mem.replace(mut p.scopes, [excluded, there])
+    let set = [p.assignment(schema, assignment)? for assignment in update.set]
+    let where: Option<Formula> = if update.where is .Some(e) { .Some(p.bind_truth(e)?.formula.clone()) } else { .None }
+    p.scopes = scopes
+    ReadyUpdate { set, where, text: "$update" }
+}
+
+// --- Running ---
+
+/// The values of the new row for `excluded`, and its rowid as the last one. `given` has them as they were before their conversion, or nothing.
+///
+/// A TEXT column makes '5' from 5. SQLite does this after it looked for the rowid, unless a CHECK needs the values before. If the
+/// rowid is taken, `excluded` still has the 5. Only an integer in a REAL column is a real number already.
+fn Schema.excluded(schema: Schema, row: Row, given: Vec<Value>) -> Vec<Value> {
+    let values = if given.is_empty() { row.values.clone() } else { [if schema.columns[i].affinity == .Real && given[i] is .Integer(_) { row.values[i].clone() } else { given[i].clone() } for i in 0..given.len()] }
+    values.push(.Integer(row.rowid))
+    values
+}
+
+/// Does the DO UPDATE number `number` for the row that has the key.
+fn ChangePlan.update_instead(mut change: ChangePlan, mut pager: Pager, number: u64, rowid: i64, excluded: Vec<Value>) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    let old = change.writer.tables[0].row_with_key(mut pager, rowid)?
+    let update = change.writer.upsert.updates[number]
+    if update.where is .Some(condition) {
+        let row = old.values.clone()
+        row.push(.Integer(old.rowid))
+        if truth_of(condition.value(Here { outer: excluded, row, first: excluded.len() }, mut pager, mut change.source.queries)?) != .Some(true) { return .Skipped }
+    }
+    let new = updated_row(mut pager, change.writer.tables[0].table.schema, update.set, old, excluded, excluded.len(), mut change.source.queries)?
+    let columns = [assignment.0 for assignment in update.set]
+    // As in SQLite, the word after OR is only for the INSERT.
+    change.writer.change_row(mut pager, 0, .Some(old), .Some(new), .Some(columns), .Some(.Abort), 0)?
+}

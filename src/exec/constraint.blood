@@ -101,21 +101,28 @@ fn ReadyCheck.applies(check: ReadyCheck, set: Option<Vec<u64>>) -> bool { set.is
 /// The columns as `is_set` counts them. The column INTEGER PRIMARY KEY is the rowid.
 fn targets(schema: Schema, columns: Vec<u64>) -> Vec<u64> { [if schema.rowid_column == .Some(i) { schema.columns.len() } else { i } for i in columns] }
 
-/// Converts the values of a new row as its columns want, and checks the rules. Returns false if the row must be skipped.
-/// `chosen` is the word after OR in the statement. It wins over the ON CONFLICT of a rule.
-/// An UPDATE checks only the rules for the columns in `set`, as in SQLite.
-/// The first broken rule names the error, so the order is the one of SQLite.
-fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
+// `fill` and then `admit` check a new row. Both return false if the row must be skipped.
+// `chosen` is the word after OR in the statement. It wins over the ON CONFLICT of a rule.
+// An UPDATE checks only the rules for the columns in `set`, as in SQLite.
+// The first broken rule names the error, so the order is the one of SQLite.
+
+/// Looks for NULL where it may not be.
+fn Rules.fill(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
     for i in 0..schema.columns.len() {
         let .Some(declared) = schema.columns[i].not_null else { continue }
         if !(row.values[i] is .Null) || schema.rowid_column == .Some(i) || !is_set(set, i) { continue }
         match chosen ?? declared {
-            // Here REPLACE takes the default. If that is NULL too, the check below refuses it.
+            // Here REPLACE takes the default. If that is NULL too, `admit` refuses it.
             .Replace if schema.has_default(i) => row.values[i] = rules.default(i, mut pager)?,
             .Ignore => return false,
             action => fail Broken { reason: "NOT NULL constraint failed: ${schema.name}.${schema.columns[i].name}", action },
         }
     }
+    true
+}
+
+/// Converts the values as their columns want, and checks the other rules.
+fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
     for i in 0..schema.columns.len() {
         let column = schema.columns[i]
         if row.values[i] is .Null && column.not_null.is_some() && schema.rowid_column != .Some(i) && is_set(set, i) {

@@ -1,0 +1,150 @@
+namespace bqlite
+
+// RETURNING and ON CONFLICT ... DO. The random cases are in tests/compare_constraints.py.
+
+test "DO UPDATE changes the row that is there, also one of the same statement" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE words(word TEXT PRIMARY KEY, n INT DEFAULT 1, last)")?
+        // The key is in an index. The entries of the first rows wait in memory when the next ones look for them.
+        let count = "INSERT INTO words(word, last) VALUES ('hi', 1), ('you', 2), ('hi', 3), ('hi', 4) ON CONFLICT (word) DO UPDATE SET n = n + 1, last = excluded.last"
+        assert run(mut db, "$count RETURNING word, n, last")? == ["hi|1|1", "you|1|2", "hi|2|3", "hi|3|4"]
+        assert run(mut db, "$count WHERE last < 4 RETURNING *")? == ["you|2|2"]
+        assert run(mut db, "SELECT * FROM words")? == ["hi|3|4", "you|2|2"]
+        // A name without a table means the row that is there.
+        assert run(mut db, "INSERT INTO words VALUES ('you', 10, 'x') ON CONFLICT DO UPDATE SET n = n + words.n + excluded.n, last = excluded.rowid RETURNING *")? == ["you|14|3"]
+        assert run(mut db, "INSERT INTO words VALUES ('you', 0, 0), ('new', 0, 0) ON CONFLICT DO NOTHING RETURNING word")? == ["new"]
+    }
+}
+
+test "excluded has the plain values of the new row" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for (check, types) in [("", "text,integer,real,text"), (", CHECK (id > 0)", "integer,text,real,real")] {
+            let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, i INT, t TEXT COLLATE NOCASE, r REAL, r2 REAL, o UNIQUE$check)")?
+            let _ = run(mut db, "INSERT INTO t VALUES (1, 1, 'x', 1, 1, 1)")?
+            // SQLite finds a taken rowid before it converts the values, but a CHECK needs them converted.
+            let kinds = "typeof(excluded.i) || ',' || typeof(excluded.t) || ',' || typeof(excluded.r) || ',' || typeof(excluded.r2)"
+            assert run(mut db, "INSERT INTO t VALUES (1, '7', 5, 5, '5', 9) ON CONFLICT (id) DO UPDATE SET o = $kinds RETURNING o")? == [types.clone()]
+            assert run(mut db, "INSERT INTO t VALUES (9, '7', 5, 5, '5', '$types') ON CONFLICT (o) DO UPDATE SET o = $kinds RETURNING o")? == ["integer,text,real,real"]
+            // They have no type and no collation for a comparison. The row that is there has both.
+            assert run(mut db, "INSERT INTO t VALUES (1, 7, 'X', 5, 5, 9) ON CONFLICT (id) DO UPDATE SET o = (excluded.i = '7') || (excluded.t = 'x') || (excluded.rowid = '1') || (t.i = '1') || (excluded.t = t.t) RETURNING o")? == ["00011"]
+            let _ = run(mut db, "DROP TABLE t")?
+        }
+    }
+}
+
+test "the clause that has the first taken key decides" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, c, UNIQUE (b COLLATE NOCASE, c))")?
+        let _ = run(mut db, "CREATE UNIQUE INDEX part ON t(c) WHERE c > 5")?
+        for (new, clauses, wanted) in [
+            // The clauses come before the other keys, and in their own order.
+            ("1, 2, 'x', 0", "(a) DO UPDATE SET c = 'a'", "2|2|two|a"), ("1, 2, 'x', 0", "(id) DO UPDATE SET c = 'id' ON CONFLICT (a) DO UPDATE SET c = 'a'", "1|1|one|id"),
+            ("1, 2, 'x', 0", "(a) DO NOTHING ON CONFLICT DO UPDATE SET c = 'rest'", ""), ("1, 9, 'x', 0", "(a) DO NOTHING ON CONFLICT DO UPDATE SET c = 'rest'", "1|1|one|rest"),
+            // The columns can have another order, and a collation must be the one of the index.
+            ("9, 9, 'ONE', 1", "(c, b) DO UPDATE SET c = 'bc'", "1|1|one|bc"), ("9, 9, 'ONE', 1", "(b COLLATE NOCASE, c DESC) DO UPDATE SET c = 'bc'", "1|1|one|bc"),
+            ("9, 9, 'x', 8", "(c) WHERE c > 5 DO UPDATE SET c = c + 1", "3|3|three|9"), ("9, 1, 'x', 8", "(rowid) DO NOTHING ON CONFLICT (a) DO NOTHING", ""),
+        ] {
+            let _ = run(mut db, "DELETE FROM t")?
+            let _ = run(mut db, "INSERT INTO t VALUES (1, 1, 'one', 1), (2, 2, 'two', 2), (3, 3, 'three', 8)")?
+            let answer = run(mut db, "INSERT INTO t VALUES ($new) ON CONFLICT $clauses RETURNING *")?
+            dbg("$new / $clauses: $answer")
+            assert std.text.join(answer, "\n") == wanted
+        }
+        for target in ["(b)", "(a, b)", "(b COLLATE BINARY, c)", "(c)", "(c) WHERE c > 6", "(id COLLATE NOCASE)", "(a + 1)"] {
+            assert why_not(mut db, "INSERT INTO t VALUES (7, 7, 7, 7) ON CONFLICT $target DO NOTHING")? == "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+        }
+        for target in ["(d)", "(a) WHERE d"] { assert why_not(mut db, "INSERT INTO t VALUES (7, 7, 7, 7) ON CONFLICT $target DO NOTHING")? == "there is no column d" }
+    }
+}
+
+test "DO UPDATE keeps all rules, and the word after OR is not for it" {
+    for word in ["", " OR IGNORE", " OR REPLACE", " OR FAIL"] {
+        provide { std.sys.MemFs } {
+            let db = new_database()?
+            defer db.close()
+            for sql in [
+                "CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT UNIQUE NOT NULL CHECK (a < 100), p REFERENCES p)",
+                "INSERT INTO p VALUES (1)", "INSERT INTO t VALUES (1, 1, 1), (2, 2, 1)",
+            ] { let _ = run(mut db, sql)? }
+            for (set, reason) in [("a = NULL", "NOT NULL constraint failed: t.a"), ("a = 100", "CHECK constraint failed: a < 100"), ("a = '2'", "UNIQUE constraint failed: t.a"), ("p = 9", "FOREIGN KEY"), ("id = 'x'", "datatype mismatch")] {
+                // The first row is new, and must go away again.
+                let answer = why_not(mut db, "INSERT$word INTO t VALUES (5, 5, 1), (1, 50, 1) ON CONFLICT (id) DO UPDATE SET $set RETURNING id")?
+                if !answer.contains(reason) { dbg("$word $set: $answer") }
+                assert answer.contains(reason)
+                assert run(mut db, "SELECT * FROM t")? == ["1|1|1", "2|2|1"]
+            }
+            assert run(mut db, "INSERT$word INTO t VALUES (1, 50, 1) ON CONFLICT (id) DO UPDATE SET a = '7' RETURNING a, typeof(a)")? == ["7|integer"]
+        }
+    }
+}
+
+// With a CHECK, the types come before the taken rowid. A CHECK for another column does not count.
+test "DO UPDATE checks only the rules for the columns that it sets" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT CHECK (b < 5)) STRICT")?
+        let _ = run(mut db, "INSERT INTO t VALUES (1, 1, 1), (2, 2, 2)")?
+        assert why_not(mut db, "INSERT INTO t VALUES (2, 0, 0) ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x'")?.starts_with("UNIQUE constraint failed: t.id")
+        assert why_not(mut db, "INSERT INTO t VALUES (2, 0, 0) ON CONFLICT (id) DO UPDATE SET id = 1, a = 'x', b = 3")? == "cannot store TEXT value in INT column t.a"
+    }
+}
+
+test "RETURNING shows a row after its own change, and its queries see the tables at that moment" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, up REFERENCES t ON DELETE CASCADE ON UPDATE CASCADE)", "CREATE TYPE size AS ENUM ('small', 'large')", "CREATE TABLE shirts(s size)"] { let _ = run(mut db, sql)? }
+        assert run(mut db, "INSERT INTO t(a) VALUES (1.0), (2), (3) RETURNING id, a, rowid + 1 AS next, (SELECT count(*) FROM t)")? == ["1|1.0|2|1", "2|2|3|2", "3|3|4|3"]
+        // The row refers to itself. It is shown before the action, but the query comes after it.
+        let _ = run(mut db, "UPDATE t SET up = 1 WHERE id < 3")?
+        assert run(mut db, "UPDATE t SET id = 10 WHERE id = 1 RETURNING *, (SELECT group_concat(up) FROM t)")? == ["10|1.0|1|10,10"]
+        assert run(mut db, "DELETE FROM t WHERE id > 2 RETURNING t.id, a || '!', (SELECT count(*) FROM t)")? == ["3|3!|2", "10|1.0!|0"]
+        // As in SQLite, only a query about the table that changes gets a new answer for each row.
+        for sql in ["CREATE TABLE p(id INTEGER PRIMARY KEY)", "CREATE TABLE c(p REFERENCES p ON DELETE CASCADE)", "INSERT INTO p VALUES (1), (2), (3)", "INSERT INTO c VALUES (1), (2), (3)"] { let _ = run(mut db, sql)? }
+        assert run(mut db, "DELETE FROM p RETURNING id, (SELECT count(*) FROM c), (SELECT count(*) FROM p)")? == ["1|2|2", "2|2|1", "3|2|0"]
+        // The row that REPLACE deletes takes row 2 with it, before that one changes. So nothing changed, and nothing is shown.
+        for sql in ["CREATE TABLE s(id INTEGER PRIMARY KEY, up REFERENCES s ON DELETE CASCADE, v UNIQUE)", "INSERT INTO s VALUES (1, NULL, 1), (2, 1, 2), (3, NULL, 3)"] { let _ = run(mut db, sql)? }
+        assert run(mut db, "UPDATE OR REPLACE s SET v = 1 WHERE id = 2 RETURNING *")? == []
+        assert run(mut db, "SELECT id FROM s")? == ["3"]
+        assert run(mut db, "INSERT INTO shirts VALUES ('large') RETURNING s, s = 'small', *")? == ["large|0|large"]
+        assert run(mut db, "INSERT INTO t DEFAULT VALUES RETURNING *")? == ["1|NULL|NULL"]
+        for (columns, reason) in [("t.*", "wildcards"), ("count(*)", "misuse of aggregate"), ("b", "no column b"), ("u.a", "no column u.a")] { assert why_not(mut db, "UPDATE t AS u SET a = 5 RETURNING $columns")?.contains(reason) }
+    }
+}
+
+test "a statement that FAIL stops keeps its first rows, but shows none" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY)")?
+        let .Change(change) = plan_statement(mut db, mut Known.new(), typed("INSERT OR FAIL INTO t VALUES (1), (2), (1) RETURNING id")?, whole_second(std.time.Timestamp { ns: 1 }), .Cheapest)? else { fail Refused { reason: "no change" } }
+        let returned: Vec<Vec<Value>> = []
+        assert run_change(mut db, mut change, mut returned)? is .Some(_)
+        assert returned.is_empty()
+        assert run(mut db, "SELECT id FROM t")? == ["1", "2"]
+    }
+}
+
+test "EXPLAIN shows the clauses and what is returned" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, n NOT NULL)")?
+        assert run(mut db, "EXPLAIN INSERT INTO t VALUES (1, 1, 1) ON CONFLICT (a) DO UPDATE SET n = n + 1 WHERE n < 5 ON CONFLICT DO NOTHING RETURNING id, a IN (SELECT id FROM t) AS known, (SELECT 1)")? == [
+            "insert into t", "|-- check: NOT NULL t.n, else ABORT",
+            "|-- check: UNIQUE t(a), else update the row that has it: SET n = (n + 1) WHERE (n < 5)", "|-- check:     NOT NULL t.n, else ABORT", "|-- check: the rowid is free, else IGNORE",
+            "|-- return: id, a IN (SELECT id FROM t), (SELECT 1)", "`-- 1 row without a table -- about 1 row, cost 1",
+            // The first query reads the table that changes.
+            "(SELECT id FROM t) runs again for each outer row:", "`-- project id -- about 1000000 rows, cost 26669", "    `-- scan t: all entries of the index sqlite_autoindex_t_1, without reading the table -- about 1000000 rows, cost 26669",
+            "(SELECT 1) runs once:", "`-- project 1 -- about 1 row, cost 1", "    `-- 1 row without a table -- about 1 row, cost 1",
+        ]
+        assert run(mut db, "EXPLAIN DELETE FROM t RETURNING *")?[1] == "|-- return: id, a, n"
+    }
+}

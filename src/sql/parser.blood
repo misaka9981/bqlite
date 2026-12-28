@@ -493,8 +493,7 @@ fn Parser.select_part(mut p: Parser) -> SelectPart fails { Refused } {
     p.expect("SELECT")?
     let distinct = p.take("DISTINCT")
     let _ = !distinct && p.take("ALL")
-    let columns: Vec<ResultColumn> = [p.result_column()?]
-    while p.take(",") { columns.push(p.result_column()?) }
+    let columns = p.result_columns()?
     let from: Option<From> = if p.take("FROM") { .Some(p.from()?) } else { .None }
     let where = p.where()?
     let group_by: Vec<Expr> = []
@@ -508,6 +507,12 @@ fn Parser.select_part(mut p: Parser) -> SelectPart fails { Refused } {
 
 fn Parser.where(mut p: Parser) -> Option<Expr> fails { Refused } {
     if p.take("WHERE") { .Some(p.expression()?) } else { .None }
+}
+
+fn Parser.result_columns(mut p: Parser) -> Vec<ResultColumn> fails { Refused } {
+    let columns: Vec<ResultColumn> = [p.result_column()?]
+    while p.take(",") { columns.push(p.result_column()?) }
+    columns
 }
 
 fn Parser.result_column(mut p: Parser) -> ResultColumn fails { Refused } {
@@ -551,7 +556,13 @@ fn Parser.limit(mut p: Parser) -> Limit fails { Refused } {
 fn Parser.from(mut p: Parser) -> From fails { Refused } {
     let first = p.source()?
     let joins: Vec<Join> = []
-    while p.join()? is .Some(join) { joins.push(move join) }
+    let may_have_on = false
+    while p.join()? is .Some(join) {
+        may_have_on = !(join.condition is .Natural)
+        joins.push(move join)
+    }
+    // After a join, `ON CONFLICT` can only follow its own ON.
+    if !may_have_on && p.sees("ON") { fail Refused { reason: "${place_of(p.sql, p.next().from)}: ON needs a JOIN before it. In INSERT ... SELECT, write WHERE true before ON CONFLICT" } }
     From { first, joins }
 }
 
@@ -688,6 +699,8 @@ fn Parser.pragma(mut p: Parser) -> Statement fails { Refused } {
     if !is_mode && !p.take("wal_checkpoint") { fail p.unsupported("PRAGMA ${p.next().shown(p.sql)}") }
     let in_parentheses = p.take("(")
     if !in_parentheses && !p.take("=") { return if is_mode { .JournalMode(.None) } else { .Checkpoint(.Passive) } }
+    // sqlite3 reads these too, and ignores them.
+    if p.next().kind == .Number || (["+", "-", "ON", "DEFAULT"].any { word => p.sees(word) }) { fail p.unsupported("${p.next().shown(p.sql)} here") }
     // DELETE is a keyword, so it is not a name.
     let value = if p.take("DELETE") { "delete" } else { std.text.ascii_lower_str(p.name()?.text) }
     if in_parentheses { p.expect(")")? }
@@ -748,29 +761,60 @@ fn Parser.insert(mut p: Parser, on_conflict: Option<OnConflict>) -> Insert fails
     let table = p.table_name()?
     if p.sees("AS") { fail p.unsupported("another name for the table of an INSERT") }
     let columns = p.names()?
+    let conflicts: Vec<ConflictClause> = []
     let rows: Option<Select> = if p.take("DEFAULT") {
         p.expect("VALUES")?
         .None
     } else if p.sees_select() {
-        .Some(p.select()?)
+        let select = p.select()?
+        // A clause without a target is for all keys, so none can follow it.
+        while (conflicts.view_of().all { clause => !clause.target.is_empty() }) && p.take("ON") { conflicts.push(p.conflict_clause()?) }
+        .Some(select)
     } else {
         fail p.expected("VALUES or SELECT")
     }
-    if p.sees("ON") { fail p.unsupported("ON CONFLICT after an INSERT") }
-    p.refuse_returning()?
-    Insert { on_conflict, table, columns, rows }
+    Insert { on_conflict, table, columns, rows, conflicts, returning: p.returning()? }
+}
+
+/// Reads one `ON CONFLICT ... DO ...` from CONFLICT.
+fn Parser.conflict_clause(mut p: Parser) -> ConflictClause fails { Refused } {
+    p.expect("CONFLICT")?
+    let target: Vec<Expr> = []
+    let where: Option<Expr> = .None
+    if p.take("(") {
+        loop {
+            target.push(p.expression()?)
+            // The order of an index does not matter here.
+            let _ = p.descending()
+            if p.sees("NULLS") { fail p.unsupported("NULLS FIRST and NULLS LAST in an ON CONFLICT") }
+            if !p.take(",") { break }
+        }
+        p.expect(")")?
+        where = p.where()?
+    }
+    p.expect("DO")?
+    if p.take("NOTHING") { return ConflictClause { target, where, update: .None } }
+    if !p.take("UPDATE") { fail p.expected("NOTHING or UPDATE") }
+    p.expect("SET")?
+    let set = p.assignments()?
+    ConflictClause { target, where, update: .Some(ConflictUpdate { set, where: p.where()? }) }
 }
 
 fn Parser.update(mut p: Parser) -> Update fails { Refused } {
     let on_conflict = p.or_action()?
     let (table, alias, indexing) = p.changed_table()?
     p.expect("SET")?
-    let set: Vec<Assignment> = [p.assignment()?]
-    while p.take(",") { set.push(p.assignment()?) }
+    let set = p.assignments()?
     if p.sees("FROM") { fail p.unsupported("FROM in an UPDATE") }
     let where = p.where()?
-    p.refuse_returning()?
-    Update { on_conflict, table, alias, indexing, set, where }
+    Update { on_conflict, table, alias, indexing, set, where, returning: p.returning()? }
+}
+
+/// What comes after SET.
+fn Parser.assignments(mut p: Parser) -> Vec<Assignment> fails { Refused } {
+    let set: Vec<Assignment> = [p.assignment()?]
+    while p.take(",") { set.push(p.assignment()?) }
+    set
 }
 
 fn Parser.assignment(mut p: Parser) -> Assignment fails { Refused } {
@@ -784,8 +828,7 @@ fn Parser.delete(mut p: Parser) -> Delete fails { Refused } {
     p.expect("FROM")?
     let (table, alias, indexing) = p.changed_table()?
     let where = p.where()?
-    p.refuse_returning()?
-    Delete { table, alias, indexing, where }
+    Delete { table, alias, indexing, where, returning: p.returning()? }
 }
 
 /// The table that an UPDATE or a DELETE changes. Here another name needs AS.
@@ -795,9 +838,11 @@ fn Parser.changed_table(mut p: Parser) -> (Name, Option<Name>, Indexing) fails {
     (table, alias, p.indexing()?)
 }
 
-fn Parser.refuse_returning(p: Parser) fails { Refused } {
-    if p.sees("RETURNING") { fail p.unsupported("RETURNING") }
+/// Reads the end of a change: RETURNING with its columns, or nothing.
+fn Parser.returning(mut p: Parser) -> Vec<ResultColumn> fails { Refused } {
+    let columns = if p.take("RETURNING") { p.result_columns()? } else { [] }
     if p.sees("ORDER") || p.sees("LIMIT") { fail p.unsupported("ORDER BY and LIMIT in a change") }
+    columns
 }
 
 fn Parser.drop(mut p: Parser) -> Statement fails { Refused } {

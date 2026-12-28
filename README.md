@@ -12,6 +12,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Plans by cost:** for each table, bqlite estimates how many pages and rows the scan and each index would read, and takes the cheapest way. `ANALYZE` counts the rows and values, into the same table `sqlite_stat1` as `sqlite3`. `EXPLAIN` shows the steps with the estimated rows. `EXPLAIN ANALYZE` also runs the query, and shows the real rows next to them. Wrong or old numbers make a query slower, but never wrong.
 - **Joins:** bqlite chooses the order of the tables, up to 64 of them, and how to join each one: it searches an index for each row, or it reads both inputs once and keeps the smaller one in memory as a hash table. This table must fit in memory. A million rows with two values take about 390 MB. Nothing moves over an outer join, and `CROSS JOIN` keeps the order that you wrote, as in `sqlite3`.
 - **Your own types:** `CREATE TYPE ... AS ENUM` makes a type from a list of labels, and `CREATE DOMAIN` one from a base type and rules. See [below](#your-own-types).
+- **Changes that answer:** `RETURNING` after an `INSERT`, `UPDATE`, or `DELETE` shows the changed rows, for example the new `id`. Without `BEGIN`, nobody sees them before the commit is saved. With `ON CONFLICT (word) DO UPDATE SET n = n + excluded.n`, an `INSERT` changes the row that has this key already, and with `DO NOTHING` it leaves it alone.
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -83,8 +84,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | Script | Compares |
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
-| `tests/compare_sql.py` | Random statements on random tables, most with random indexes and some with random wrong statistics, print the same and leave the same rows. It fails if too few queries use an index |
-| `tests/compare_constraints.py` | Both accept and refuse the same random changes to tables with rules and unique indexes, name the same rule, and keep the same rows |
+| `tests/compare_sql.py` | Random statements on random tables, most with random indexes and some with random wrong statistics, print the same and leave the same rows, also with `RETURNING` and `ON CONFLICT`. It fails if too few queries use an index |
+| `tests/compare_constraints.py` | Both accept and refuse the same random changes to tables with rules and unique indexes, name the same rule, show the same rows with `RETURNING`, and keep the same rows. It fails if a kind of `ON CONFLICT` never happens |
 | `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows, with and without indexes, with wrong statistics, and with every kind of join |
 | `tests/compare_joins.py` | Random joins of up to 5 tables, whose columns have almost equal values such as `1`, `'1'`, and 2^53 + 1, give the same rows with the chosen plan, with hash joins, with loops, and in random orders. On larger tables, the script prints how often the chosen plan needs at most twice the pages and the time of the best one, and the worst case |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |

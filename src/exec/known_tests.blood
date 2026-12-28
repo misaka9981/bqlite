@@ -143,7 +143,7 @@ test "CURRENT_TIMESTAMP in a table is the time of each statement" {
         for i in 1i64..=3 {
             match plan_statement(mut db, mut known, typed("INSERT INTO log(x) VALUES ($i)")?, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? {
                 .Insert(insert) => { let _ = run_plain_insert(mut db, mut known, insert)? },
-                .Change(change) => { let _ = run_change(mut db, mut change)? },
+                .Change(change) => { let _ = run_change(mut db, mut change, mut [])? },
                 _ => { assert false },
             }
         }
@@ -154,7 +154,7 @@ test "CURRENT_TIMESTAMP in a table is the time of each statement" {
         for i in 1i64..=3 {
             let change = typed("UPDATE OR REPLACE seen SET at = NULL WHERE x = $i")?
             let .Change(plan) = plan_statement(mut db, mut known, change, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? else { fail Refused { reason: "no change" } }
-            let _ = run_change(mut db, mut plan)?
+            let _ = run_change(mut db, mut plan, mut [])?
             known.keep(change.shape, .Change(plan))
         }
         assert run(mut db, "SELECT at FROM seen")? == ["1970-01-01 00:00:01", "1970-01-01 00:00:02", "1970-01-01 00:00:03"]
@@ -177,7 +177,7 @@ test "these statements share a plan if only their literals differ, and no others
         let shared = [
             "SELECT b FROM t WHERE id = 5", "SELECT * FROM t WHERE a = 'x' AND b = X'00' AND id = 1.5", "SELECT t.*, b AS c FROM t WHERE t.a = -5", "SELECT b FROM t", "SELECT b FROM t WHERE a = NULL AND id = 3",
             "SELECT id FROM t WHERE b = 'the row' || 7 * (a - 2)", "UPDATE t SET b = 'x', a = a + 1 WHERE id = 5", "UPDATE OR IGNORE t SET id = 5 WHERE a = b", "UPDATE t SET a = 0", "DELETE FROM t WHERE id = 5",
-            "DELETE FROM t INDEXED BY t_a WHERE a = 5", "UPDATE shirts SET n = 5 WHERE n = 6", "SELECT s FROM shirts WHERE n = 5", "UPDATE other SET z = NULL WHERE z = 4", "SELECT at FROM log WHERE x = 5",
+            "DELETE FROM t INDEXED BY t_a WHERE a = 5", "UPDATE shirts SET n = 5 WHERE n = 6", "SELECT s FROM shirts WHERE n = 5", "UPDATE other SET z = NULL WHERE z = 4", "UPDATE t SET a = 5 WHERE id = 6 RETURNING *", "DELETE FROM t WHERE id = 7 RETURNING b AS name, id", "SELECT at FROM log WHERE x = 5",
         ]
         for sql in shared {
             assert person.commit([sql.clone()])? == ""
@@ -192,7 +192,7 @@ test "these statements share a plan if only their literals differ, and no others
             // The literal is not only a value, or the estimate looks at it.
             "SELECT b FROM t WHERE id < 5", "SELECT b FROM t WHERE id IN (5)", "SELECT b FROM t WHERE id = 5 LIMIT 5", "SELECT b FROM t WHERE id = 5 ORDER BY 1", "SELECT 5 FROM t", "SELECT b FROM t WHERE b LIKE 'x%'", "SELECT b, count(*) FROM t WHERE id = 5 GROUP BY 1",
             "SELECT b FROM t WHERE id = 5 OR id = 6", "SELECT b FROM t WHERE id = 5 UNION SELECT 6", "SELECT DISTINCT b FROM t WHERE id = 5", "SELECT b FROM t WHERE 5", "SELECT b FROM t WHERE id = (SELECT 5)", "SELECT x FROM t, part WHERE id = 5", "SELECT b FROM (SELECT * FROM t) WHERE id = 5",
-            "SELECT b FROM 't' WHERE id = 5", "UPDATE t SET 'b' = 5 WHERE id = 6", "SELECT b AS 'x' FROM t WHERE id = 5", "SELECT 5", "INSERT INTO t VALUES (NULL, 5, 5)", "EXPLAIN SELECT b FROM t WHERE id = 5", "UPDATE t SET b = CURRENT_TIMESTAMP WHERE id = 5", "UPDATE t SET b = upper('x') WHERE id = 5", "SELECT b FROM t WHERE a = -0.0", "SELECT b FROM t WHERE a = -9223372036854775808",
+            "SELECT b FROM 't' WHERE id = 5", "UPDATE t SET 'b' = 5 WHERE id = 6", "SELECT b AS 'x' FROM t WHERE id = 5", "SELECT 5", "INSERT INTO t VALUES (NULL, 5, 5)", "EXPLAIN SELECT b FROM t WHERE id = 5", "UPDATE t SET b = CURRENT_TIMESTAMP WHERE id = 5", "UPDATE t SET b = upper('x') WHERE id = 5", "UPDATE t SET a = 5 WHERE id = 5 RETURNING a + 5", "DELETE FROM t WHERE id = 5 RETURNING (SELECT 5)", "SELECT b FROM t WHERE a = -0.0", "SELECT b FROM t WHERE a = -9223372036854775808",
             // An index with a WHERE, a rule with the time, and a label.
             "SELECT y FROM part WHERE x = 5", "DELETE FROM part WHERE y = 5", "UPDATE log SET x = 5 WHERE x = 6", "UPDATE shirts SET s = 'small' WHERE n = 5", "SELECT n FROM shirts WHERE s = 'small'",
         ]
@@ -279,7 +279,7 @@ const ALL_OF_T: str = "SELECT id, a, typeof(a), b, typeof(b), c, typeof(c) FROM 
 test "a plan that a session kept is the one that the statement would get alone, and does the same" {
     let shapes = [
         "SELECT * FROM t WHERE id = ?", "SELECT b FROM t WHERE a = ?", "SELECT a, id FROM t WHERE a = ?", "SELECT id FROM t WHERE b = ? AND a = ?", "SELECT c, a FROM t WHERE c = ? AND b = ? AND id = ?", "SELECT id FROM t WHERE c = ? AND a = b",
-        "UPDATE t SET b = ? WHERE id = ?", "UPDATE t SET a = ?, b = a || ? WHERE a = ?", "UPDATE t SET c = c + ? WHERE b = ?", "UPDATE OR REPLACE t SET id = ? WHERE a = ?", "UPDATE t SET a = b, b = a WHERE c = ?", "DELETE FROM t WHERE id = ?", "DELETE FROM t WHERE b = ? AND c = ?",
+        "UPDATE t SET b = ? WHERE id = ?", "UPDATE t SET a = ?, b = a || ? WHERE a = ?", "UPDATE t SET c = c + ? WHERE b = ?", "UPDATE OR REPLACE t SET id = ? WHERE a = ?", "UPDATE t SET a = b, b = a WHERE c = ? RETURNING *", "DELETE FROM t WHERE id = ? RETURNING a, id", "DELETE FROM t WHERE b = ? AND c = ?",
     ]
     let changes = [
         "SELECT 1", "CREATE INDEX t_a ON t(a)", "INSERT INTO t SELECT id + 20, a % 3, b, c FROM t", "ANALYZE", "INSERT INTO t SELECT id + 1000, a, '${"x".repeat(100)}', c FROM t", "CREATE UNIQUE INDEX t_cb ON t(c, b, id)",

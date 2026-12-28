@@ -46,19 +46,23 @@ NOT_NOW = ("somebody else is changing the file", "changed the file after this tr
 # No history comes near this rowid.
 FREE = 1000000
 CONFLICT = "Please try again"
+# What the changes must do sometimes. See `History.count`.
+KINDS = ("RETURNING shows a row", "RETURNING has a query", "a statement without BEGIN has RETURNING", "RETURNING shows nothing, because the statement fails", "DO NOTHING skips a row", "DO UPDATE changes a row")
 
 
 class Step:
-    """One statement. With `tokens`, it adds rows without a rowid, and `look` asks which ones they got. A token is in no
-    other row, so asking reads nothing that somebody else changes."""
+    """One statement. With `tokens`, it adds rows without a rowid. RETURNING says which ones they got, or `look` asks for them.
+    A token is in no other row, so asking reads nothing that somebody else changes."""
 
     def __init__(self, sql, tokens=(), table="", rowids=None):
         self.sql, self.tokens, self.table, self.rowids = sql, tokens, table, rowids
+        # If OR FAIL stops, the rows before it stay, but RETURNING shows none.
+        self.asks = bool(tokens) and (" RETURNING " not in sql or " OR FAIL " in sql)
         self.rows, self.error = [], ""
 
     def text(self, between=""):
         """For bqlite. `between` comes before the question for the rowids."""
-        return f"{self.sql};\n{between}{self.look()};" if self.tokens else f"{self.sql};"
+        return f"{self.sql};\n{between}{self.look()};" if self.asks else f"{self.sql};"
 
     def look(self):
         return f"SELECT token, rowid FROM {self.table} WHERE token IN ({', '.join(map(str, self.tokens))})"
@@ -76,7 +80,9 @@ class Step:
         """The same statement, but with the rowids that bqlite chose. The rows that are not there in the end get those from `free` on."""
         if not self.tokens:
             return in_rowid_order(self.sql)
-        chosen = {int(token): int(rowid) for token, rowid in (line.split("|") for line in self.rows)}
+        # The rows of `look`, and the rows of RETURNING without those that DO UPDATE changed.
+        answers = [line.removeprefix("new|").split("|")[:2] for line in self.rows]
+        chosen = {int(token): int(rowid) for token, rowid in answers if token in map(str, self.tokens)}
         rowids = {token: chosen.get(token, free + i) for i, token in enumerate(self.tokens)}
         if db and chosen and not self.error:
             # A later row of the same statement can replace one. Until then, a row of c could refer to it. So its rowid matters,
@@ -94,7 +100,7 @@ class Step:
             rows = db.execute(sql).fetchall()
         except sqlite3.Error as e:
             error = str(e)
-        if self.tokens:
+        if self.asks:
             rows += db.execute(self.look()).fetchall()
         lines = ["|".join("NULL" if value is None else str(value) for value in row) for row in rows]
         return lines if "ORDER BY" in self.sql else sorted(lines), error
@@ -126,8 +132,9 @@ class Step:
 
 
 def in_rowid_order(sql):
-    """bqlite updates rows in the order of their rowids. SQLite can take the order of an index, and then OR IGNORE can skip another row."""
-    return re.sub(r"^(UPDATE (?:OR \w+ )?\w+) SET", r"\1 NOT INDEXED SET", sql)
+    """bqlite changes rows in the order of their rowids. SQLite can take the order of an index, and then OR IGNORE can skip another row,
+    or a query in RETURNING counts something else."""
+    return re.sub(r"^(UPDATE (?:OR \w+ )?\w+|DELETE FROM \w+) (SET|WHERE)", r"\1 NOT INDEXED \2", sql)
 
 
 class Transaction:
@@ -219,9 +226,12 @@ class Generator:
         pick = self.rng.choice
         action = lambda: pick(["", " ON DELETE CASCADE", " ON DELETE SET NULL", " ON DELETE RESTRICT", " ON DELETE CASCADE ON UPDATE CASCADE", " ON UPDATE SET NULL"])
         deferred = pick(["", " DEFERRABLE INITIALLY DEFERRED"])
-        yield f"CREATE TABLE p(id INTEGER PRIMARY KEY, token INT UNIQUE, a INT, name TEXT{pick(['', ' COLLATE NOCASE'])}{pick(['', ' UNIQUE', ' UNIQUE ON CONFLICT REPLACE', ' UNIQUE ON CONFLICT IGNORE'])})"
+        names, pairs = pick(["", " UNIQUE", " UNIQUE ON CONFLICT REPLACE", " UNIQUE ON CONFLICT IGNORE"]), pick(["", ", UNIQUE (x, y)", ", UNIQUE (y, x) ON CONFLICT REPLACE"])
+        # What an ON CONFLICT can name.
+        self.keys = {"p": ["(id)", *(["(name)"] * 3 if names else [])], "c": ["(id)"], "k": ["(rowid)", *(["(x, y)"] * 3 if pairs else [])]}
+        yield f"CREATE TABLE p(id INTEGER PRIMARY KEY, token INT UNIQUE, a INT, name TEXT{pick(['', ' COLLATE NOCASE'])}{names})"
         yield f"CREATE TABLE c(id INTEGER PRIMARY KEY, token INT UNIQUE, p INT{pick(['', ' NOT NULL'])} REFERENCES p{action()}{deferred}, b INT CHECK (b < {9 * self.width}))"
-        yield f"CREATE TABLE k(token INT UNIQUE, x INT, y TEXT{pick(['', ', UNIQUE (x, y)', ', UNIQUE (y, x) ON CONFLICT REPLACE'])})"
+        yield f"CREATE TABLE k(token INT UNIQUE, x INT, y TEXT{pairs})"
         yield from self.indexes
         for table in TABLES:
             for _ in range(self.rng.randint(0, 6 * self.width)):
@@ -235,16 +245,34 @@ class Generator:
             "k": lambda: f"{self.number()}, {self.name()}",
         }[table]
         columns = {"p": "a, name", "c": "p, b", "k": "x, y"}[table]
+        end = "" if explicit else self.on_conflict(table) + self.returning()
         if explicit is None and self.rng.random() < 0.15:
             # What it adds depends on what it counts. Two of these at the same time are a write skew.
             token, other = self.new_token(), self.rng.choice(TABLES)
-            text = f"SELECT {token}{{}}, count(*), {self.name()} FROM {other} WHERE {self.condition(other)}"
+            text = f"SELECT {token}{{}}, count(*), {self.name()} FROM {other} WHERE {self.condition(other)}{self.on_conflict('k')}{self.returning()}"
             return Step(f"INSERT INTO k(token, x, y) {text.format('')}", [token], "k", lambda rowids: f"INSERT INTO k(token, rowid, x, y) {text.format(f', {rowids[token]}')}")
         rows = {self.new_token(): values() for _ in range(self.rng.choice([1, 1, 1, 2, 3]))}
-        with_rowids = lambda rowids: f"INSERT {words}INTO {table}(token, rowid, {columns}) VALUES {', '.join(f'({token}, {rowids[token]}, {row})' for token, row in rows.items())}"
-        if explicit or explicit is None and self.rng.random() < 0.4:
+        with_rowids = lambda rowids: f"INSERT {words}INTO {table}(token, rowid, {columns}) VALUES {', '.join(f'({token}, {rowids[token]}, {row})' for token, row in rows.items())}{end}"
+        if explicit or explicit is None and self.rng.random() < (0.7 if " ON CONFLICT" in end else 0.4):
             return Step(with_rowids({token: self.rowid() for token in rows}))
-        return Step(f"INSERT {words}INTO {table}(token, {columns}) VALUES {', '.join(f'({token}, {row})' for token, row in rows.items())}", list(rows), table, with_rowids)
+        return Step(f"INSERT {words}INTO {table}(token, {columns}) VALUES {', '.join(f'({token}, {row})' for token, row in rows.items())}{end}", list(rows), table, with_rowids)
+
+    def on_conflict(self, table):
+        """Perhaps some ON CONFLICT clauses. They leave the token and the rowid of a row alone, because the checks need them."""
+        if self.rng.random() < 0.5:
+            return ""
+        number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
+        change = lambda: self.rng.choice([f"{number} = {number} + 1", f"{number} = excluded.{number}", f"{text} = excluded.{text}, {number} = {number} + excluded.{number}", f"{number} = (SELECT count(*) FROM p WHERE {self.condition('p')})"])
+        outcome = lambda: self.rng.choice(["NOTHING", f"UPDATE SET {change()}", f"UPDATE SET {change()}", f"UPDATE SET {change()} WHERE {table}.{number} < {self.number()}"])
+        targets = [f"{key} " for key in self.rng.sample(self.keys[table], self.rng.randint(0, 1))] + self.rng.choice([[], [""]])
+        return "".join(f" ON CONFLICT {target}DO {outcome()}" for target in targets)
+
+    def returning(self):
+        """Perhaps a RETURNING. A query in it reads more than the changed row, so a concurrent transaction must write that down."""
+        if self.rng.random() < 0.5:
+            return ""
+        other = self.rng.choice(TABLES)
+        return f" RETURNING 'new', token, rowid, *{self.rng.choice(['', f', (SELECT count(*) FROM {other} WHERE {self.condition(other)})'])}"
 
     def condition(self, table):
         number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
@@ -279,7 +307,7 @@ class Generator:
             return self.insert(table)
         where = self.condition(table) if self.rng.random() < 0.4 else f"rowid = {self.rowid()}"
         if kind < 0.65:
-            return Step(f"DELETE FROM {table} WHERE {where}")
+            return Step(f"DELETE FROM {table} WHERE {where}{self.returning()}")
         words = self.rng.choice(["", "", "", "OR REPLACE ", "OR IGNORE "])
         number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
         value = self.rowid() if table == "c" else self.name()
@@ -287,7 +315,7 @@ class Generator:
             f"{number} = {number} + 1", f"{number} = {self.number()}", f"{text} = {value}", f"{text} = {value}, {number} = {self.number()}",
             f"rowid = {self.rowid()}", "rowid = rowid + 1", f"{number} = (SELECT count(*) FROM c WHERE {self.condition('c')})", f"{number} = (SELECT max(rowid) FROM k) % {9 * self.width}",
         ])  # fmt: skip
-        return Step(f"UPDATE {words}{table} SET {change} WHERE {where}")
+        return Step(f"UPDATE {words}{table} SET {change} WHERE {where}{self.returning()}")
 
     def change_list(self):
         return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more", "ANALYZE", "ANALYZE"]))
@@ -325,6 +353,20 @@ class History:
         file = pathlib.Path(tempfile.gettempdir(), f"bqlite-history-{self.seed}.sql")
         file.write_text("\n".join(self.log))
         check(False, f"{what}. The history with seed {self.seed} is in {file}", *details)
+
+    def count(self, transaction, step):
+        """Counts what a step with RETURNING or ON CONFLICT did."""
+        if " RETURNING " not in step.sql:
+            return
+        shown = [line.split("|")[1] for line in step.rows if line.startswith("new|")]
+        # An INSERT gives each new row a token, and writes it at the start of the row.
+        given = re.findall(r"(?:\(|INSERT INTO k\(token, x, y\) SELECT )(\d+), ", step.sql) if step.sql.startswith("INSERT") else shown
+        self.seen["RETURNING shows a row"] += bool(shown)
+        self.seen["RETURNING has a query"] += bool(shown) and "SELECT" in step.sql.split(" RETURNING ")[1]
+        self.seen["a statement without BEGIN has RETURNING"] += bool(shown) and transaction.kind == "alone"
+        self.seen["RETURNING shows nothing, because the statement fails"] += bool(step.error)
+        self.seen["DO UPDATE changes a row"] += "DO UPDATE" in step.sql and not set(shown) <= set(given)
+        self.seen["DO NOTHING skips a row"] += "DO NOTHING" in step.sql and "DO UPDATE" not in step.sql and " OR " not in step.sql and not step.error and len(shown) < len(given)
 
     def say(self, session, text):
         if session != self.now:
@@ -406,14 +448,17 @@ class History:
         step.take(self.say(transaction.session, step.text()))
         refused = any(reason in step.error for reason in NOT_NOW)
         # As in sqlite3, the first statement takes the snapshot. If an INSERT was refused, that is the question for its tokens.
-        if not transaction.twin and (not refused or step.tokens):
+        if not transaction.twin and (not refused or step.asks):
             transaction.begin(self.serial, self.last)
         if refused:
+            if step.rows:
+                self.fail("a refused statement shows rows", step.sql, step.rows)
             self.seen["statements refused because of a lock or an old snapshot"] += 1
             return
         if different := transaction.run_first(step):
             self.fail(f"session {transaction.session} did not see its snapshot, commit {transaction.snapshot}", different)
         transaction.steps.append(step)
+        self.count(transaction, step)
         if transaction.kind == "alone":
             self.commit(transaction)
         elif "The whole transaction was rolled back" in step.error:
@@ -595,10 +640,10 @@ class ParallelHistory(History):
         return plan
 
     def random_step(self, in_transaction):
-        """If a statement runs alone, somebody else can change its rows before the question for their rowids. So it has no tokens."""
+        """If a statement runs alone, somebody else can change its rows before the question for their rowids. So only RETURNING can tell them."""
         while True:
             step = self.rng.choice([self.generator.select, self.generator.change, self.generator.change])()
-            if in_transaction or not step.tokens:
+            if in_transaction or not step.asks:
                 return step
 
     def write_with_sqlite3(self, process):
@@ -644,7 +689,7 @@ class ParallelHistory(History):
         for step in plan:
             control = step if isinstance(step, str) else ""
             answer, statuses = [], []
-            while len(statuses) < (1 if control or not step.tokens else 2):
+            while len(statuses) < (1 if control or not step.asks else 2):
                 if (line := next(lines, None)) is None:
                     self.fail(f"session {session} stopped at this step, or its status is unknown", step, *answer)
                 if found := STATUS.fullmatch(line):
@@ -662,6 +707,8 @@ class ParallelHistory(History):
                 # Everybody waits for the lock. Only a transaction that read something and wants to write now is refused.
                 if control or not transaction or transaction.kind != "BEGIN" or not transaction.steps:
                     self.fail(f"session {session} was refused, but it could wait", step.sql, step.error)
+                if step.rows:
+                    self.fail("a refused statement shows rows", step.sql, step.rows)
                 self.seen["refused because it read something before"] += 1
 
             if control.startswith("BEGIN"):
@@ -680,10 +727,12 @@ class ParallelHistory(History):
             elif not transaction:
                 transaction = Transaction(session, "alone")
                 transaction.steps.append(step)
+                self.count(transaction, step)
                 self.finish_in_file(transaction, "committed")
                 transaction = None
             elif not refused:
                 transaction.steps.append(step)
+                self.count(transaction, step)
                 if "The whole transaction was rolled back" in step.error:
                     self.finish_in_file(transaction, "ended by OR ROLLBACK")
                     transaction = None
@@ -796,7 +845,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
-    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits", "the log started again beside an open concurrent transaction")
+    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits", "the log started again beside an open concurrent transaction", *KINDS)
     for what in ("syncs that statements without BEGIN shared", "syncs that they shared with concurrent transactions"):
         check(seen[f"threads, {what}"] > counts[ParallelHistory] / 20, f"there are hardly any {what}", seen)
     check(seen["threads, refused because it read something before"], "no transaction of a thread was refused", seen)

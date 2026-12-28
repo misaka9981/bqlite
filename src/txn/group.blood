@@ -38,8 +38,8 @@ namespace bqlite
 //     Nobody writes other frames there before it ended, because it has the turn.
 //   - So it may tell nobody what it saw before that is safe. This is also true if it fails, or changes no row: "UPDATE t ... WHERE
 //     id = 5" that finds nothing is only right if the DELETE before it survives. Such a statement appends nothing, but it waits for
-//     the commits before it. It never needs a sync of its own. The rows of a RETURNING would have to wait here too: the shell may
-//     print them only after `Pager.commit`, and must throw them away if that fails.
+//     the commits before it. It never needs a sync of its own. The rows of a RETURNING wait here too: `Shell.run_statement`
+//     prints them only after `Pager.commit`, and throws them away if that fails.
 //
 // The group stands in line with the other writers: see turns.blood.
 

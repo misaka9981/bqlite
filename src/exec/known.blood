@@ -52,6 +52,7 @@ pub struct PlainInsert {
 
 /// `None` if the statement needs a plan. That is also the case if it is wrong, so `plan_change` finds the words for the error.
 fn Known.plain_insert(mut known: Known, insert: Insert, now: std.time.DateTime) -> Option<PlainInsert> fails { Refused } {
+    if !insert.conflicts.is_empty() || !insert.returning.is_empty() { return .None }
     let .Some(rows) = plain_rows(insert) else { return .None }
     let .Some(at) = known.ready_insert(insert, now)? else { return .None }
     let width = known.inserts[at].targets.len()

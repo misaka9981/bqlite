@@ -1,6 +1,7 @@
 """Gives the same random SQL to bqlite and sqlite3. Exits with 1 at the first difference.
 
-Each file has a table with random columns, and then queries and changes on it. Both programs must print the same bytes
+Each file has a table with random columns, and then queries and changes on it. Many changes have RETURNING, and many INSERTs
+have ON CONFLICT clauses. Both programs must print the same bytes
 and refuse the same statements. At the end, each one must read the same rows from the file of the other.
 
 Most tables have random indexes. Then sqlite3 gets NOT INDEXED after each table, so its answers come from the table alone.
@@ -39,6 +40,9 @@ FUNCTIONS = """coalesce:2 coalesce:3 concat:2 concat_ws:3 glob:2 hex:1 ifnull:2 
 COLUMNS = ["a", "b", "c", "d"]
 DUMP = "SELECT rowid, typeof(a), a, typeof(b), b, typeof(c), c, typeof(d), d, quote(a), quote(b), quote(c), quote(d) FROM t"
 
+# What the changes must do sometimes. See `kinds_of`.
+KINDS = ("INSERT shows a row", "UPDATE shows a row", "DELETE shows a row", "a query in RETURNING", "DO NOTHING skips a row", "DO UPDATE changes a row", "DO UPDATE changes a row with the key of an index", "DO UPDATE skips a row")
+
 
 class Writer:
     """Writes random SQL for one table."""
@@ -52,6 +56,9 @@ class Writer:
         # An UPDATE that takes the rows in another order can break a unique index at another row, or not at all.
         self.table = "t NOT INDEXED" if self.indexes else "t"
         self.values = [*COLUMNS, *COLUMNS, "rowid", *(["id"] if self.has_key else []), *LITERALS]
+        # What ON CONFLICT can name.
+        unique = [text.split(" ON t")[1] for text in self.indexes if "UNIQUE" in text]
+        self.targets = [*unique, *unique, *unique, "(id)" if self.has_key else "(rowid)", "(rowid)", ""]
 
     def literal(self):
         kind = self.rng.random()
@@ -203,25 +210,57 @@ class Writer:
             text += f" LIMIT {self.rng.choice([0, 1, 3, 10, -1, repr('2'), 2.0])}" + self.rng.choice(["", " OFFSET 2", " OFFSET -1"])
         return text
 
+    def returning(self):
+        if self.rng.random() < 0.5:
+            return ""
+        result = lambda: self.rng.choice([
+            "*", "rowid", f"t.{self.rng.choice(COLUMNS)} AS x", f"typeof({self.rng.choice(COLUMNS)})",
+            self.without_errors(lambda: self.expression(2)), self.without_errors(lambda: self.expression(3)),
+            f"(SELECT count(*) FROM {self.table} WHERE {self.simple_condition()})", "(SELECT count(*) FROM t AS o NOT INDEXED WHERE o.rowid <= t.rowid)",
+        ])  # fmt: skip
+        return f" RETURNING {', '.join(result() for _ in range(self.rng.randint(1, 3)))}"
+
+    def on_conflict(self):
+        """Perhaps some ON CONFLICT clauses. Only the last one can have no target."""
+        targets = self.rng.sample(self.targets, self.rng.choice([0, 1, 1, 2]))
+        return "".join(f" ON CONFLICT {target}{self.outcome()}" for target in sorted(targets, key=lambda target: target == ""))
+
+    def outcome(self):
+        if self.rng.random() < 0.25:
+            return " DO NOTHING"
+        values = self.values
+        self.values = [*COLUMNS, *(f"excluded.{name}" for name in [*COLUMNS, "rowid"]), *values[9:]]
+        new = lambda name: self.rng.choice([f"excluded.{name}", f"typeof(excluded.{self.rng.choice(COLUMNS)})", self.without_errors(lambda: self.expression(2))])
+        changes = [f"{name} = {new(name)}" for name in self.rng.sample(COLUMNS, self.rng.randint(1, 2))]
+        where = f" WHERE {self.without_errors(lambda: self.expression(2))}" if self.rng.random() < 0.4 else ""
+        self.values = values
+        return f" DO UPDATE SET {', '.join(changes)}{where}"
+
     def insert(self):
         columns = [name for name in self.rng.sample(COLUMNS, self.rng.randint(1, 4))]
         if self.rng.random() < 0.3:
             columns.append(self.rng.choice(["rowid", "id" if self.has_key else "_rowid_"]))
         # sqlite3 looks for a random free rowid after the largest one, and bqlite refuses. So the largest one is not here.
         rowids = ["NULL", str(self.rng.randint(-5, 200)), "NULL", str(self.rng.randint(200, 300)), "'12'", "3.0", "1e3", "2.5", "'x'", "X'31'"]
+        if clauses := self.on_conflict():
+            # Often a rowid that is there already. After a wrong rowid, sqlite3 would keep the rows before it, if no rule can end in ABORT.
+            # And if a column were not given, `excluded` of sqlite3 has its default with the type of the column, but not in the first row.
+            columns = [*COLUMNS, "rowid"]
+            rowids = ["NULL", "'12'", "3.0", *(str(self.rng.randint(1, 40)) for _ in range(6))]
         value = lambda name: self.literal() if name in COLUMNS else self.rng.choice(rowids)
         if self.rng.random() < 0.05:
-            return "INSERT INTO t DEFAULT VALUES"
+            return f"INSERT INTO t DEFAULT VALUES{self.returning()}"
         if self.rng.random() < 0.05:
-            return f"INSERT INTO t({', '.join(COLUMNS)}) SELECT d, c, b, a FROM {self.table} WHERE rowid < 20 ORDER BY rowid LIMIT 5"
-        return f"INSERT INTO t({', '.join(columns)}) VALUES " + ", ".join(f"({', '.join(map(value, columns))})" for _ in range(self.rng.randint(1, 4)))
+            return f"INSERT INTO t({', '.join(COLUMNS)}) SELECT d, c, b, a FROM {self.table} WHERE rowid < 20 ORDER BY rowid LIMIT 5{clauses}{self.returning()}"
+        rows = ", ".join(f"({', '.join(map(value, columns))})" for _ in range(self.rng.randint(1, 4)))
+        return f"INSERT INTO t({', '.join(columns)}) VALUES {rows}{clauses}{self.returning()}"
 
     def update(self):
         names = self.rng.sample(COLUMNS, self.rng.randint(1, 2))
         changes = [f"{name} = {self.without_errors(lambda: self.expression(2))}" for name in names]
         if self.rng.random() < 0.3:
             changes.append(self.rng.choice(["rowid = rowid + 1000", "rowid = rowid - 1", "rowid = 7", "rowid = -rowid"]))
-        return f"UPDATE {self.table} SET {', '.join(changes)}{self.without_errors(self.where)}"
+        return f"UPDATE {self.table} SET {', '.join(changes)}{self.without_errors(self.where)}{self.returning()}"
 
     def statements(self):
         # Most statements share a transaction, because each commit waits for the disk.
@@ -243,9 +282,9 @@ class Writer:
             elif kind < 0.92:
                 yield from [self.update(), DUMP]
             elif kind < 0.94:
-                yield from [f"DELETE FROM {self.table} WHERE rowid = {self.rng.randint(1, 40)}", DUMP]
+                yield from [f"DELETE FROM {self.table} WHERE rowid = {self.rng.randint(1, 40)}{self.returning()}", DUMP]
             elif kind < 0.95:
-                yield from [f"DELETE FROM {self.table}{self.without_errors(self.where)}", DUMP]
+                yield from [f"DELETE FROM {self.table}{self.without_errors(self.where)}{self.returning()}", DUMP]
             elif kind < 0.952:
                 yield from ["ROLLBACK", "BEGIN"]
             else:
@@ -278,6 +317,21 @@ def same_look(printed):
     text = re.sub(r"-?\d\.\d+e\+1[5-8]\b", lambda found: str(int(float(found[0]))), printed.decode())
     text = re.sub(r"(?<![\w.])(-?\d+)\.0(?![\d.e])", r"\1", text)
     return re.sub(r"(?<![\w.])-0(?![\w.])", "0", text).split("\n")
+
+
+def kinds_of(sql, printed, before, after):
+    """What a change with RETURNING or ON CONFLICT did. `before` and `after` are what `DUMP` printed."""
+    if printed:
+        yield from [f"{sql[:6]} shows a row", *(["a query in RETURNING"] if "(SELECT count" in sql.split(" RETURNING ")[1] else [])]
+    clauses = sql.split(" RETURNING ")[0].split(" ON CONFLICT ")[1:]
+    before, after = ({line.split(b"|")[0]: line for line in dump.splitlines()} for dump in (before, after))
+    changed = any(line != after.get(rowid) for rowid, line in before.items())
+    if len(clauses) == 1 and before == after:
+        yield "DO NOTHING skips a row" if "DO NOTHING" in clauses[0] else "DO UPDATE skips a row"
+    if clauses and changed:
+        yield "DO UPDATE changes a row"
+        if len(clauses) == 1 and not clauses[0].startswith(("DO", " DO", "(rowid)", "(id)")):
+            yield "DO UPDATE changes a row with the key of an index"
 
 
 def plans(db, queries):
@@ -333,13 +387,21 @@ def compare_answers(ours, theirs, seed, statements, answers, any_order, given):
         a, b = one[number], other[number]
         if any_order and sql.startswith("SELECT") and "ORDER BY" not in sql:
             a, b = sorted(a.split(b"\n")), sorted(b.split(b"\n"))
-        if "lower(rtrim(" in sql:
+        if sql.startswith("SELECT") and "lower(rtrim(" in sql:
             a, b = (same_look(x if isinstance(x, bytes) else b"\n".join(x)) for x in (a, b))
             if "ORDER BY" not in sql:
                 a, b = sorted(a), sorted(b)
+        if a != b and re.match("(INSERT|UPDATE) .* RETURNING ", sql) and same_look(a) == same_look(b):
+            # After RETURNING, sqlite3 shows the 5.0 of a REAL column as 5, if the column is in a CASE or a function.
+            counts["a real number that sqlite3 shows as an integer"] += 1
+            a = b
         same = a == b and (reason is None) == (wanted is None)
         check(same, f"seed {seed}, statement {number}", *[text for text in given if text.startswith(("CREATE", "ANALYZE"))], sql, f"bqlite:  {one[number][-1500:]} {reason}", f"sqlite3: {other[number][-1500:]} {wanted}")
         counts["refused by both"] += reason is not None
+        if statements[number + 1 : number + 2] == [DUMP] and sql != DUMP and reason is None and re.search(" RETURNING | ON CONFLICT ", sql):
+            before = max((i for i in range(number) if statements[i] == DUMP), default=None)
+            if before and "ROLLBACK" not in statements[before:number]:
+                counts.update(kinds_of(sql, a, one[before], one[number + 1]))
         counts["printed bytes"] += len(one[number])
     # Each program reads the file of the other.
     rows = other[-2]
@@ -376,9 +438,12 @@ def main():
         jobs = [(compare_reals, folder, seed, 2000) for seed in range(rounds // 25)] + [(compare, folder, seed) for seed in range(rounds)]
         counts = sum(programs.run_together(jobs), collections.Counter())
     check(counts["not compared"] < counts["statements"] / 50, "too many queries are not compared", counts)
+    check(counts["a real number that sqlite3 shows as an integer"] < counts["INSERT shows a row"] / 50, "too many rows only look the same", counts)
     check(counts["search in an index"] > counts["queries with indexes there"] / 10, "too few queries use an index", counts)
     for what in ("search with IN in an index", "all entries of an index in order", "the index is enough", "backward in an index", "ORDER BY without a sort", "GROUP BY without a sort", "min or max from one entry"):
         check(counts[what] > counts["queries with indexes there"] / 400, f"too few queries: {what}", counts)
+    for what in KINDS:
+        check(counts[what] > rounds / 10, f"this hardly ever happens: {what}", counts)
     for what, count in counts.items():
         print(f"  {what}: {count:,}")
     print(f"compare_sql: bqlite and sqlite3 give the same answers for {rounds} random tables ({time.monotonic() - started:.0f} s)")

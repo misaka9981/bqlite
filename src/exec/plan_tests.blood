@@ -18,7 +18,12 @@ priv fn run_again(mut db: Pager, mut known: Known, sql: str, joins: TestJoins) -
     let work: Work = match move plan_statement(mut db, mut known, typed, whole_second(std.time.Timestamp { ns: 1000000000000000001 }), joins)? {
         .Print(plan) => { let row: Vec<Value> = []; while plan.next(mut row, mut db)? { push_line(mut printed, row, "NULL") }; .Print(plan) }
         .Insert(insert) => { if run_plain_insert(mut db, mut known, insert)? is .Some(reason) { fail Refused { reason } }; .Insert(insert) }
-        .Change(change) => { if run_change(mut db, mut change)? is .Some(reason) { fail Refused { reason } }; .Change(change) }
+        .Change(change) => {
+            let returned: Vec<Vec<Value>> = []
+            if run_change(mut db, mut change, mut returned)? is .Some(reason) { fail Refused { reason } }
+            for row in returned { push_line(mut printed, row, "NULL") }
+            .Change(change)
+        }
         .Explain(text) => { printed.push_str(text); .Explain(text) }
     }
     known.keep(typed.shape, work)

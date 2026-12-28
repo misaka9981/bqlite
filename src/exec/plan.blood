@@ -40,7 +40,11 @@ pub fn Plan.analyzed_tree(mut plan: Plan, mut pager: Pager) -> str needs { std.s
 
 /// What EXPLAIN shows. The queries inside expressions come after the operators. After a run, `real` adds what they really did.
 pub fn Plan.tree(mut plan: Plan, mut pager: Pager, indent: str, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let text = plan.top.tree(mut pager, mut plan.queries, indent, real)?
+    "${plan.top.tree(mut pager, mut plan.queries, indent, real)?}${plan.tree_of_queries(mut pager, real)?}"
+}
+
+fn Plan.tree_of_queries(mut plan: Plan, mut pager: Pager, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let text = ""
     for i in 0..plan.queries.len() {
         if std.mem.take(mut plan.queries[i].plan) is .Some(inner) {
             let when = if plan.queries[i].correlated { "runs again for each outer row" } else { "runs once" }

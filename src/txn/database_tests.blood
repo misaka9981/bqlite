@@ -101,6 +101,13 @@ test "a commit in between is a conflict only if it touches something that was re
         ("INSERT INTO people(name) VALUES ('Dan')", "INSERT INTO people(name) VALUES ('Eve')", ""),
         ("INSERT INTO people(id) VALUES (20)", "INSERT INTO people(id) VALUES (20)", "had read row 20"),
         ("INSERT INTO people(name) VALUES ('Dan')", "INSERT INTO people(id) VALUES (10)", "had read row 10"),
+        // What an INSERT finds under a taken key is read, and so is what a query in RETURNING reads. The changed row itself is not more than that.
+        ("INSERT INTO people VALUES (5, 'Dan', 1) ON CONFLICT DO NOTHING", "DELETE FROM people WHERE id = 5", "had read row 5"),
+        ("INSERT INTO people VALUES (5, 'Dan', 1) ON CONFLICT (id) DO UPDATE SET age = age + 1", "UPDATE people SET age = 7 WHERE id = 5", "had read row 5"),
+        ("INSERT INTO people VALUES (5, 'Dan', 1) ON CONFLICT (id) DO UPDATE SET age = (SELECT max(id) FROM people)", "INSERT INTO people VALUES (10, 'Eve', 1)", "all rows from 9 on"),
+        ("INSERT INTO people(name) VALUES ('Dan') RETURNING *", "INSERT INTO people(name) VALUES ('Eve')", ""),
+        ("INSERT INTO notes VALUES (1) RETURNING (SELECT count(*) FROM people NOT INDEXED)", "INSERT INTO people(name) VALUES ('Eve')", "had read all rows of people"),
+        ("UPDATE people SET name = 'x' WHERE id = 1 RETURNING id, (SELECT name FROM people WHERE id = 5)", "UPDATE people SET name = 'y' WHERE id = 5", "had read row 5"),
         // Every statement reads the list of tables.
         ("SELECT 1", "CREATE TABLE more(x)", "read the list of tables"),
         ("CREATE TABLE more(x)", "INSERT INTO people(name) VALUES ('Eve')", "creates or drops a table"),

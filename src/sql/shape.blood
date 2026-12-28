@@ -52,8 +52,8 @@ struct Taker { literals: Vec<Value> }
 /// on a literal, or if this is not sure. So this lists what may have such a plan, and everything else is planned each time:
 ///
 ///   SELECT columns FROM one table WHERE ...
-///   UPDATE one table SET column = value, ... WHERE ...
-///   DELETE FROM one table WHERE ...
+///   UPDATE one table SET column = value, ... WHERE ... RETURNING columns
+///   DELETE FROM one table WHERE ... RETURNING columns
 ///
 /// WHERE is `column = value`, or several of them with AND. How many rows this finds is estimated without looking at the value. A range
 /// is not here: `id < 5` finds few rows, and `id < 5000000` finds many. LIMIT is not here for the same reason, and `ORDER BY 1`
@@ -70,23 +70,26 @@ fn Taker.statement(mut taker: Taker, statement: Statement) -> Option<Statement> 
         .Select(Select { first: .Query(query), rest, order_by, limit: .None }) if rest.is_empty() && order_by.is_empty() => {
             if query.distinct || !query.group_by.is_empty() || query.having.is_some() { return .None }
             let .Some(From { first: .Table { .. }, joins }) = query.from else { return .None }
-            if !joins.is_empty() || !(query.columns.view_of().all { column => column is .All | .AllOf(_) | .One { value: .Column { .. }, .. } }) { return .None }
+            if !joins.is_empty() || !are_plain(query.columns) { return .None }
             let where = taker.condition(query.where)?
             .Some(.Select(Select { first: .Query(Query { where, ..query.clone() }), rest: [], order_by: [], limit: .None }))
         }
-        .Update(update) => {
+        .Update(update) if are_plain(update.returning) => {
             let set: Vec<Assignment> = []
             for change in update.set { set.push(Assignment { column: change.column.clone(), value: taker.value(change.value)? }) }
             let where = taker.condition(update.where)?
             .Some(.Update(Update { set, where, ..update.clone() }))
         }
-        .Delete(delete) => {
+        .Delete(delete) if are_plain(delete.returning) => {
             let where = taker.condition(delete.where)?
             .Some(.Delete(Delete { where, ..delete.clone() }))
         }
         _ => .None,
     }
 }
+
+/// Whether the result has only columns of the table, and no expressions.
+fn are_plain(columns: Vec<ResultColumn>) -> bool { columns.view_of().all { column => column is .All | .AllOf(_) | .One { value: .Column { .. }, .. } } }
 
 /// `Some(None)` is a statement without WHERE.
 fn Taker.condition(mut taker: Taker, where: Option<Expr>) -> Option<Option<Expr>> {

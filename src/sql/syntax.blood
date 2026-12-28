@@ -208,7 +208,23 @@ pub struct Insert {
     pub columns: Vec<Name>,
     /// `None` is `DEFAULT VALUES`. `VALUES (...)` is a query too.
     pub rows: Option<Select>,
+    pub conflicts: Vec<ConflictClause>,
+    /// What to show of each row that the statement changed. Empty without RETURNING. The same is in `Update` and `Delete`.
+    pub returning: Vec<ResultColumn>,
 }
+
+/// `ON CONFLICT ... DO ...` after an INSERT, also called UPSERT. It says what to do if a row has a unique key of the new one already.
+pub struct ConflictClause {
+    /// The columns of the key. Empty if the clause is for every key.
+    pub target: Vec<Expr>,
+    /// The WHERE of the index with this key, if it has one.
+    pub where: Option<Expr>,
+    /// `None` is `DO NOTHING`.
+    pub update: Option<ConflictUpdate>,
+}
+
+/// `DO UPDATE SET ... WHERE ...`. It changes the row that is there already.
+pub struct ConflictUpdate { pub set: Vec<Assignment>, pub where: Option<Expr> }
 
 pub struct Update {
     pub on_conflict: Option<OnConflict>,
@@ -217,11 +233,12 @@ pub struct Update {
     pub indexing: Indexing,
     pub set: Vec<Assignment>,
     pub where: Option<Expr>,
+    pub returning: Vec<ResultColumn>,
 }
 
 pub struct Assignment { pub column: Name, pub value: Expr }
 
-pub struct Delete { pub table: Name, pub alias: Option<Name>, pub indexing: Indexing, pub where: Option<Expr> }
+pub struct Delete { pub table: Name, pub alias: Option<Name>, pub indexing: Indexing, pub where: Option<Expr>, pub returning: Vec<ResultColumn> }
 
 /// What to do with a row that breaks a constraint.
 @derive(Copy, Eq)
@@ -467,10 +484,10 @@ impl Show for Statement {
             .Insert(i) => {
                 let columns = if i.columns.is_empty() { "" } else { "(${commas(i.columns)})" }
                 let rows = if i.rows is .Some(select) { "$select" } else { "DEFAULT VALUES" }
-                "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}$columns $rows"
+                "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}$columns $rows${std.text.join([" $clause" for clause in i.conflicts], "")}${returning(i.returning)}"
             }
-            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)}${u.indexing} SET ${commas(u.set)}${after(" WHERE ", u.where)}",
-            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${d.indexing}${after(" WHERE ", d.where)}",
+            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)}${u.indexing} SET ${commas(u.set)}${after(" WHERE ", u.where)}${returning(u.returning)}",
+            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${d.indexing}${after(" WHERE ", d.where)}${returning(d.returning)}",
             .CreateTable(t) => "$t",
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
@@ -495,6 +512,19 @@ impl Show for Statement {
             .ExplainAnalyze(select) => "EXPLAIN ANALYZE $select",
         })
     }
+}
+
+fn returning(columns: Vec<ResultColumn>) -> str { if columns.is_empty() { "" } else { " RETURNING ${commas(columns)}" } }
+
+impl Show for ConflictClause {
+    fn show(x: Self, mut s: str) {
+        let target = if x.target.is_empty() { "" } else { " (${commas(x.target)})" }
+        s.push("ON CONFLICT$target${after(" WHERE ", x.where)} DO ${if x.update is .Some(update) { "UPDATE $update" } else { "NOTHING" }}")
+    }
+}
+
+impl Show for ConflictUpdate {
+    fn show(x: Self, mut s: str) { s.push("SET ${commas(x.set)}${after(" WHERE ", x.where)}") }
 }
 
 impl Show for Assignment {
