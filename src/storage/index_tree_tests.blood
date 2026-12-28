@@ -88,6 +88,8 @@ priv fn random_index(page_size: u32, reserved: u8, move order: Vec<KeyPart>, see
                 assert !tree.delete(mut db, gone)?
             } else { break }
             if step % 16 != 0 && expected.len() > 3 { continue }
+            // Entries can still wait here.
+            assert tree.count(mut db)? == expected.len()
             most_levels = std.num.max(most_levels, check_index(mut db, tree, expected)?.levels)
             // From a place next to a key, in both directions. The key can have the first value only, and can be missing.
             let key = random_key(mut rng, page_size.to_u64())
@@ -212,6 +214,8 @@ priv fn try_on_index(bytes: std.bytes.Bytes, what: u64) -> str needs { std.sys.F
         match what {
             0 => { let _ = entries_from(mut db, IndexTree { root: 3, order: [PLAIN] }, [], .Before, .Forward)? }
             1 => { let _ = entries_from(mut db, IndexTree { root: 3, order: [PLAIN] }, [], .After, .Backward)? }
+            // As in sqlite3, this does not look at the order of the entries.
+            5 => { let _ = IndexTree { root: 3, order: [PLAIN] }.count(mut db)? }
             2 => { let _ = run(mut db, "DELETE FROM t WHERE rowid % 3")? }
             3 => { let _ = run(mut db, "INSERT INTO t SELECT a || 'x' FROM t")? }
             _ => { let _ = run(mut db, "DROP INDEX i")? }
@@ -227,7 +231,7 @@ priv fn try_on_index(bytes: std.bytes.Bytes, what: u64) -> str needs { std.sys.F
 test "a damaged index is refused" {
     provide { std.sys.MemFs } {
         let good = make_index_file()?
-        for what in 0..5 { assert try_on_index(good, what)? == "worked" }
+        for what in 0..6 { assert try_on_index(good, what)? == "worked" }
         let root = page_of(good, 3)?
         let first = root.child(0)
         let middle = page_of(good, first)?
@@ -243,13 +247,25 @@ test "a damaged index is refused" {
             bytes.put_u32_be(at, value)
             // Backwards, a page that comes twice is not always noticed, but the scan ends.
             if reason == "not in order" { let _ = try_on_index(bytes, 1)? }
-            for what in if reason == "not in order" { 0..1 } else { 0..2 } {
+            // To count the entries, it does not matter how long one says that it is.
+            let refusing: Vec<u64> = if reason == "not in order" { [0] } else if at == root_first + 4 { [0, 1] } else { [0, 1, 5] }
+            for what in refusing {
                 let answer = try_on_index(bytes, what)?
                 if !answer.contains(reason) { dbg("at $at, value $value: $answer") }
                 assert answer.contains(reason)
             }
             for what in 2..5 { let _ = try_on_index(bytes, what)? }
         }
+        // Pages whose children are all the same page. With each one more, there are ten times as many ways down.
+        let bytes = good.clone()
+        for i in 1..12 {
+            let (from, next) = (place(middle.child(i)), middle.child(if i == 11 { 0 } else { i + 1 }))
+            bytes.copy_from_slice(from, middle.bytes, 0, 512)
+            for at in 0..middle.len() { bytes.put_u32_be(from + middle.cell(at)?.from, next) }
+            bytes.put_u32_be(from + 8, next)
+        }
+        bytes.put_u32_be(root_first, middle.child(1))
+        assert try_on_index(bytes, 5)?.contains("repeat")
         // An index without an entry for a row, as another program with an error could leave it.
         let bytes = good.clone()
         let lowest = page_of(good, leaf)?

@@ -45,6 +45,13 @@ test "functions give what SQLite gives" {
         ("min(3, 1.5, 2)", "1.5"), ("max(1, 'a', 2)", "'a'"), ("max(1, NULL)", "NULL"), ("abs(-5)", "5"), ("abs('-5.5')", "5.5"), ("sign(-2)", "-1"), ("round(2.5)", "3.0"),
         ("typeof(1.0)", "'real'"), ("hex('ab')", "'6162'"), ("unhex('6162')", "X'6162'"), ("quote('it''s')", "'''it''''s'''"), ("char(65, 21271)", "'A北'"), ("nullif(1, 1)", "NULL"),
         ("'Hello' LIKE 'h%O'", "1"), ("'a_b' LIKE 'a!_b' ESCAPE '!'", "1"), ("'Hello' GLOB 'H*[l-p]'", "1"), ("'É' LIKE 'é'", "0"),
+        // `_` is one character and not one byte. After `%`, it can start only where a character starts.
+        ("'北京' LIKE '__'", "1"), ("'北京' LIKE '_'", "0"), ("'é' LIKE '%__'", "0"), ("'aé' LIKE '%_é'", "1"), ("'a%b' LIKE 'a京%b' ESCAPE '京'", "1"), ("'axb' LIKE 'a京%b' ESCAPE '京'", "0"), ("'%x' LIKE '%%X' ESCAPE '%'", "1"),
+        ("'a' LIKE 'a!' ESCAPE '!'", "0"), ("'a' LIKE '%!' ESCAPE '!'", "0"), ("'' LIKE '%'", "1"), ("'' LIKE '_'", "0"), ("'abcabd' LIKE '%AB_'", "1"), ("'aXbXc' LIKE 'a%x_'", "1"), ("12.0 LIKE '1_.%'", "1"), ("X'4142' LIKE 'a_'", "1"),
+        ("'😀' LIKE '_'", "1"), ("'😀b' LIKE '_b'", "1"), ("'x😀y' LIKE '%_y'", "1"), ("'😀' LIKE '__'", "0"),
+        ("'a' LIKE NULL", "NULL"), ("'a' LIKE 'a' ESCAPE NULL", "NULL"),
+        // With a new try for each `%`, this would take longer than anybody can wait.
+        ("(SELECT '${"a".repeat(3000)}' LIKE '${"%a".repeat(40)}%b')", "0"),
         ("abs(-9223372036854775808)", "error: integer overflow: the absolute value of -9223372036854775808 does not fit in 64 bits"), ("'a' LIKE 'a' ESCAPE 'xx'", "error: the text after ESCAPE must be one character"),
     ])? }
 }

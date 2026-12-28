@@ -66,7 +66,7 @@ test "ranks have the order of the values, and equal values have the same hash" {
             for a in values {
                 for b in values {
                     let (one, other) = (Vec.filled(1, a.clone()), Vec.filled(1, b.clone()))
-                    let (wanted, rank, other_rank) = (compare_keys(one, other, [part]), rank_of(a, part), rank_of(b, part))
+                    let (wanted, rank, other_rank) = (compare_keys(one, other, [part]), rank_in(a, part), rank_in(b, part))
                     match wanted {
                         .Less => { assert rank <= other_rank; if rank != other_rank { different += 1 } }
                         .Equal => { assert rank == other_rank && hash_of(one, [part]) == hash_of(other, [part]) }

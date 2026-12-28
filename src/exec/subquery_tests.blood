@@ -75,7 +75,7 @@ test "EXPLAIN shows the queries inside a query" {
             "(SELECT 1 FROM pets WHERE (owner = id)) runs again for each outer row:", "`-- project 1", "    `-- filter (owner = id)", "        `-- scan pets: all rows",
         ]
         assert steps(mut db, "SELECT city, count(*) FROM pets GROUP BY city UNION SELECT 1, 2")? == [
-            "distinct", "`-- the rows of both inputs", "    |-- project city, count(*)", "    |   `-- group by city: compute count(*)", "    |       `-- sort by city", "    |           `-- scan pets: all rows",
+            "distinct", "`-- the rows of both inputs", "    |-- project city, count(*)", "    |   `-- group by city: compute count(*). Keep all groups in memory, and sort by city at the end", "    |       `-- scan pets: all rows",
             "    `-- project 1, 2", "        `-- 1 row without a table",
         ]
     }

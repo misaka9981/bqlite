@@ -13,6 +13,10 @@ test "aggregate functions skip NULL" {
             // The NULLs are one group.
             ("g, count(*), sum(x) FROM t GROUP BY g", "NULL|2|4 1|2|5 2|1|7.5"),
             ("count(*) FROM t GROUP BY y ORDER BY y", "1 1 2 1"),
+            ("column1, count(*) FROM (VALUES (1), ('ab'), (1.0), ('ba'), (NULL), (2), (NULL)) GROUP BY 1", "NULL|2 1|2 2|1 ab|1 ba|1"),
+            // Only count(*) alone is the number of rows in the pages.
+            ("count(*), g FROM t", "5|1"),
+            ("count(NULL), count(1) FROM t", "0|5"),
             // GROUP BY takes an alias or a column number.
             ("g + 1 AS n, count(*) FROM t GROUP BY n HAVING n > 1", "2|2 3|1"),
             ("g + 1, count(*) FROM t GROUP BY 1 HAVING count(x) = 1", "2|2 3|1"),
@@ -24,8 +28,14 @@ test "aggregate functions skip NULL" {
             ("count(*), sum(x), total(x), max(x), group_concat(x) FROM t WHERE 0", "0|NULL|0.0|NULL|NULL"),
             ("count(*) FROM t WHERE 0 GROUP BY g", ""),
             ("sum(9223372036854775807), sum(1.5) FROM t WHERE g = 2", "9223372036854775807|1.5"),
+            // A text that is an integer counts as one, and any other text makes the sum a real.
+            ("sum(column1), sum(column1 || '.5'), sum(column1 || 'x') FROM (VALUES ('5'), ('6'))", "11|12.0|11.0"),
+            ("g, count(*), sum(s) FROM (SELECT 1 AS g, '5' AS s UNION ALL SELECT 1, 6 UNION ALL SELECT 2, 'x') GROUP BY g", "1|2|11 2|1|0.0"),
+            // The second group has no result, but nobody asks for it.
+            ("column1, sum(abs(column2)) FROM (VALUES (2, -9223372036854775808), (1, -7), (1, 3)) GROUP BY 1 LIMIT 1", "1|10"),
         ])?
         for (query, part) in [
+            ("column1, sum(abs(column2)) FROM (VALUES (2, -9223372036854775808), (1, -7), (1, 3)) GROUP BY 1", "integer overflow"),
             ("sum(9223372036854775807) FROM t", "integer overflow"), ("count(*) FROM t WHERE count(*) > 1", "misuse"), ("sum(count(*)) FROM t", "misuse"), ("g FROM t GROUP BY count(*)", "misuse"),
             ("g FROM t GROUP BY 2", "2"), ("g FROM t HAVING g > 1", "HAVING"), ("count(DISTINCT g, x) FROM t", "count"),
         ] { assert why_not(mut db, "SELECT $query")?.contains(part) }

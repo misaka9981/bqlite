@@ -34,9 +34,8 @@ enum Kind {
     Join { optional: bool, places: Places },
     /// Reads each input once. One of them stays in memory.
     HashJoin(HashJoin),
-    /// Makes one row from each group of rows. The input is sorted by the keys, so a group ends when they change.
-    /// With `first_only`, the first value that is not NULL is the result of the only call.
-    Group { keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, first_only: bool },
+    /// Makes one row from each group of rows. See group.blood.
+    Group(Grouping),
     /// The rows of both inputs, one input after the other.
     Append { second_first: bool },
     /// The rows of the first input that are in the second one, or those that are not.
@@ -48,26 +47,23 @@ enum Kind {
     Limit { count: Formula, offset: Option<Formula> },
 }
 
-@derive(Copy)
-pub struct SortKey {
-    /// The value at this position of the row, without the outer rows.
-    pub position: u64,
-    pub collation: Collation,
-    pub descending: bool,
-    pub nulls_first: bool,
-}
-
 /// What changes while a query runs. Each kind uses only a part of it.
 struct State {
     /// How many rows the operator gave so far.
     count: u64,
+    /// The rows that the steps below gave last: see `Operator.next`. A join has two.
+    input: Vec<Value>,
+    partner: Vec<Value>,
     /// Where a scan of a table or of an index is.
     in_table: Option<TableScan>,
     in_index: Option<IndexScan>,
     /// The keys of the rows that Distinct let through, or that Lookup looks for.
     seen: Set<Vec<u8>>,
-    /// All rows of the input, for the operators that need them at once.
-    kept: Option<Vec<Vec<Value>>>,
+    /// All rows of the input, and the order in which they go up.
+    kept: Blocks<Value>,
+    order: Vec<Ranked>,
+    /// The groups of a GROUP BY that gets its rows in any order.
+    groups: Option<GroupTable>,
     /// The row that a join or a group is working on.
     current: Option<Vec<Value>>,
     /// Whether the current row of a join found a partner.
@@ -75,13 +71,18 @@ struct State {
     /// The input that a hash join keeps in memory, and which of its rows found a partner.
     table: Option<HashTable>,
     partners: Vec<bool>,
-    /// Whether the other input of a hash join has no more rows.
+    /// Whether the input of a sort, or the other input of a hash join, has no more rows.
     ended: bool,
     /// The values of LIMIT and OFFSET.
     bounds: Option<(u64, u64)>,
 }
 
-fn State.new() -> State { State { count: 0, in_table: .None, in_index: .None, seen: Set.new(), kept: .None, current: .None, matched: false, table: .None, partners: [], ended: false, bounds: .None } }
+fn State.new() -> State {
+    State {
+        count: 0, input: [], partner: [], in_table: .None, in_index: .None, seen: Set.new(), kept: Blocks.new<Value>(0), order: [], groups: .None, current: .None,
+        matched: false, table: .None, partners: [], ended: false, bounds: .None,
+    }
+}
 
 fn operator(move label: str, first: u64, move kind: Kind, move inputs: Vec<Operator>, estimate: Estimate) -> Operator { Operator { label, estimate, first, kind, inputs, state: State.new(), running: false, starts: 0, rows: 0 } }
 
@@ -93,82 +94,93 @@ fn Operator.restart(mut op: Operator) {
     for input in mut op.inputs { input.restart() }
 }
 
-/// The next row, or `None` after the last one. `outer` holds the values of the outer rows.
-fn Operator.next(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Puts the next row into `row`. Returns false after the last one. `outer` holds the values of the outer rows.
+///
+/// What was in `row` before means nothing, but its memory is used again. So a step gives the same `row` down each time, and a million rows
+/// need the memory of one. A step that keeps a row takes the values out of it.
+fn Operator.next(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !op.running {
         op.running = true
         op.starts += 1
     }
-    let row = op.next_row(mut pager, mut queries, outer)?
-    if row.is_some() { op.rows += 1 }
-    row
+    let found = op.next_row(mut row, mut pager, mut queries, outer)?
+    if found { op.rows += 1 }
+    found
 }
 
-fn Operator.next_row(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Operator.next_row(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     match op.kind {
         .Values(rows) => {
-            if op.state.count == rows.len() { return .None }
+            if op.state.count == rows.len() { return false }
             op.state.count += 1
-            .Some([f.value(Here { outer, row: [] }, mut pager, mut queries)? for f in rows[op.state.count - 1]])
+            row.clear()
+            for f in rows[op.state.count - 1] { row.push(f.value(Here { outer, row: [] }, mut pager, mut queries)?) }
+            true
         }
-        .Scan { table, access } => next_scanned(table, access, mut op.state, mut pager, mut queries, outer)?,
-        .Filter(conditions) => loop {
-            let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            if all_true(conditions, Here { outer, row, first: op.first }, mut pager, mut queries)? { return .Some(row) }
-        },
+        .Scan { table, access } => next_scanned(table, access, mut op.state, mut row, mut pager, mut queries, outer)?,
+        .Filter(conditions) => {
+            while op.inputs[0].next(mut row, mut pager, mut queries, outer)? {
+                if all_true(conditions, Here { outer, row, first: op.first }, mut pager, mut queries)? { return true }
+            }
+            false
+        }
         .Project(formulas) => {
-            let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            .Some([f.value(Here { outer, row, first: op.first }, mut pager, mut queries)? for f in formulas])
+            if !op.inputs[0].next(mut op.state.input, mut pager, mut queries, outer)? { return false }
+            row.clear()
+            for f in formulas { row.push(f.value(Here { outer, row: op.state.input, first: op.first }, mut pager, mut queries)?) }
+            true
         }
         .Extend(formulas) => {
-            let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            let more = [f.value(Here { outer, row, first: op.first }, mut pager, mut queries)? for f in formulas]
-            for v in move more { row.push(move v) }
-            .Some(row)
+            if !op.inputs[0].next(mut row, mut pager, mut queries, outer)? { return false }
+            for f in formulas { row.push(f.value(Here { outer, row, first: op.first }, mut pager, mut queries)?) }
+            true
         }
-        .Join { optional, places } => next_joined(optional, places, op.first, mut op.inputs, mut op.state, mut pager, mut queries, outer)?,
-        .HashJoin(join) => next_hash_joined(join, op.first, mut op.inputs, mut op.state, mut pager, mut queries, outer)?,
-        .Group { keys, calls, width, first_only } => next_group(keys, calls, width, first_only, op.first, mut op.inputs[0], mut op.state, mut pager, mut queries, outer)?,
+        .Join { optional, places } => next_joined(optional, places, op.first, mut op.inputs, mut op.state, mut row, mut pager, mut queries, outer)?,
+        .HashJoin(join) => next_hash_joined(join, op.first, mut op.inputs, mut op.state, mut row, mut pager, mut queries, outer)?,
+        .Group(group) => if group.order.is_empty() {
+            group.next_in_order(op.first, mut op.inputs[0], mut op.state, mut row, mut pager, mut queries, outer)?
+        } else {
+            group.next_from_table(op.first, mut op.inputs[0], mut op.state, mut row, mut pager, mut queries, outer)?
+        },
         .Append { second_first } => {
             // `count` is the number of inputs that ended.
             while op.state.count < 2 {
                 let i = if second_first { 1 - op.state.count } else { op.state.count }
-                if op.inputs[i].next(mut pager, mut queries, outer)? is .Some(row) { return .Some(row) }
+                if op.inputs[i].next(mut row, mut pager, mut queries, outer)? { return true }
                 op.state.count += 1
             }
-            .None
+            false
         }
         .Lookup { wanted, collations } => {
             if op.state.count == 0 {
                 op.state.count = 1
-                while op.inputs[1].next(mut pager, mut queries, outer)? is .Some(row) { let _ = op.state.seen.insert(row_key(row, collations)) }
+                while op.inputs[1].next(mut op.state.partner, mut pager, mut queries, outer)? { let _ = op.state.seen.insert(row_key(op.state.partner, collations)) }
             }
-            while op.inputs[0].next(mut pager, mut queries, outer)? is .Some(row) {
-                if op.state.seen.contains(row_key(row, collations)) == wanted { return .Some(row) }
+            while op.inputs[0].next(mut row, mut pager, mut queries, outer)? {
+                if op.state.seen.contains(row_key(row, collations)) == wanted { return true }
             }
-            .None
+            false
         }
         .Distinct(collations) => {
-            while op.inputs[0].next(mut pager, mut queries, outer)? is .Some(row) {
-                if op.state.seen.insert(row_key(row, collations)) { return .Some(row) }
+            while op.inputs[0].next(mut row, mut pager, mut queries, outer)? {
+                if op.state.seen.insert(row_key(row, collations)) { return true }
             }
-            .None
+            false
         }
         .Sort { keys, width } => {
-            if op.state.kept.is_none() {
-                let rows = all_rows_of(mut op.inputs[0], mut pager, mut queries, outer)?
-                // Rows with equal keys stay in the order in which they came.
-                rows.sort_by { a, b => compare_rows(a, b, keys) }
-                // The next row is the last one, so that `pop` can take it.
-                rows.reverse()
-                op.state.kept = .Some(rows)
+            if !op.state.ended {
+                op.state.ended = true
+                while op.inputs[0].next(mut row, mut pager, mut queries, outer)? { op.state.kept.add_row(mut row) }
+                op.state.order = op.state.kept.sorted(keys)
             }
-            let rows = std.mem.take(mut op.state.kept) ?? []
-            let next: Option<Vec<Value>> = try { .Some(rows.pop()?) } catch { std.NotFound { .. } => .None }
-            op.state.kept = .Some(rows)
-            let .Some(row) = next else { return .None }
-            row.truncate(width)
-            .Some(row)
+            if op.state.count == op.state.order.len() { return false }
+            let next = op.state.order[op.state.count].row
+            op.state.count += 1
+            row.clear()
+            let values = op.state.kept.row_mut(next)
+            // The other values were only for the order.
+            for i in 0..width { row.push(std.mem.replace(mut values[i], .Unread)) }
+            true
         }
         .Limit { count, offset } => {
             if op.state.bounds.is_none() {
@@ -179,13 +191,13 @@ fn Operator.next_row(mut op: Operator, mut pager: Pager, mut queries: Vec<Subque
             }
             let (most, skip) = op.state.bounds ?? (0, 0)
             // This stops before it asks for one row too many.
-            if most == 0 || op.state.count >= skip.saturating_add(most) { return .None }
+            if most == 0 || op.state.count >= skip.saturating_add(most) { return false }
             while op.state.count < skip {
-                if op.inputs[0].next(mut pager, mut queries, outer)?.is_none() { return .None }
+                if !op.inputs[0].next(mut row, mut pager, mut queries, outer)? { return false }
                 op.state.count += 1
             }
             op.state.count += 1
-            op.inputs[0].next(mut pager, mut queries, outer)?
+            op.inputs[0].next(mut row, mut pager, mut queries, outer)?
         }
     }
 }
@@ -195,33 +207,11 @@ fn all_true(conditions: Vec<Formula>, here: Here, mut pager: Pager, mut queries:
     true
 }
 
-fn all_rows_of(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Vec<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let rows: Vec<Vec<Value>> = []
-    while op.next(mut pager, mut queries, outer)? is .Some(row) { rows.push(row) }
-    rows
-}
-
 /// The same bytes for rows whose first values are equal.
 fn row_key(row: Vec<Value>, collations: Vec<Collation>) -> Vec<u8> {
     let key = std.bytes.Bytes.new()
     for i in 0..collations.len() { push_key(mut key, row[i], collations[i]) }
     key.into_vec()
-}
-
-fn compare_rows(a: Vec<Value>, b: Vec<Value>, keys: Vec<SortKey>) -> Ordering {
-    for key in keys {
-        let x = a[key.position]
-        let y = b[key.position]
-        let order: Ordering = if x is .Null || y is .Null {
-            let nulls = compare_values(x, y, .Binary)
-            if key.nulls_first { nulls } else { nulls.reverse() }
-        } else {
-            let order = compare_values(x, y, key.collation)
-            if key.descending { order.reverse() } else { order }
-        }
-        if order != .Equal { return order }
-    }
-    .Equal
 }
 
 fn limit_value(limit: Formula, mut pager: Pager, mut queries: Vec<Subquery>) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

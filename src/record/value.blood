@@ -1,6 +1,6 @@
 namespace bqlite
 
-/// One value in a row. SQLite has exactly these five kinds.
+/// One value in a row. SQLite has exactly the first five kinds.
 @derive(Eq)
 pub enum Value {
     Null,
@@ -9,7 +9,13 @@ pub enum Value {
     Text(str),
     /// Bytes with no meaning to the database.
     Blob(Vec<u8>),
+    /// A place in a row that a scan did not fill, because no expression of the query uses this column. If one does, this is a
+    /// mistake of the planner. Then the program stops at once. With NULL here, it would give a wrong answer.
+    Unread,
 }
+
+/// A row that a scan can fill.
+fn unread(count: u64) -> Vec<Value> { Vec.filled<Value>(count, .Unread) }
 
 /// Prints a value as SQL, so the text '1' and the number 1 look different.
 impl Show for Value {
@@ -27,6 +33,7 @@ impl Show for Value {
                 for b in bytes { s.push_hex_u64_upper(b.to_u64(), 2) }
                 s.push("'")
             }
+            .Unread => s.push("(a value that was not read)"),
         }
     }
 }

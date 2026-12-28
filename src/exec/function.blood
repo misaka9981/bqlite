@@ -68,11 +68,10 @@ pub fn function_named(name: str, arguments: u64) -> Function fails { Refused } {
 /// Runs a function. Coalesce is not here, because it does not need all its arguments.
 fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fails { Refused } {
     // A wrong text after ESCAPE is an error, even if the rest is NULL.
-    let escape: Option<u32> = .None
+    let escape = ""
     if function == .Like && args.len() == 3 && !(args[2] is .Null) {
-        let chars = characters(text_of(args[2])?)
-        if chars.len() != 1 { fail Refused { reason: "the text after ESCAPE must be one character" } }
-        escape = .Some(chars[0])
+        escape = text_of(args[2])?
+        if std.text.char_count(escape) != 1 { fail Refused { reason: "the text after ESCAPE must be one character" } }
     }
     // Most functions of NULL are NULL.
     let takes_null = match function { .Char | .Concat | .ConcatWs | .Hex | .Nullif | .Quote | .Replace | .Typeof | .Zeroblob => true, _ => false }
@@ -96,14 +95,14 @@ fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fai
         .Coalesce => .Null,
         .Concat => concat("", args)?,
         .ConcatWs => if args[0] is .Null { .Null } else { concat(text_of(args[0])?, args.view_of()[1..])? },
-        .Glob => .Integer(if matches(text_of(args[1])?, glob_parts(text_of(args[0])?), false) { 1 } else { 0 }),
+        .Glob => .Integer(if matches(text_of(args[1])?, glob_parts(text_of(args[0])?)) { 1 } else { 0 }),
         .Hex => .Text(std.text.ascii_upper_str(std.enc.hex_str(bytes_of(args[0])))),
         .Instr => instr(args[0], args[1]),
         .Length => .Integer(match args[0] {
             .Text(text) => std.text.char_count(up_to_zero(text)).to_i64(),
             _ => bytes_of(args[0]).len().to_i64(),
         }),
-        .Like => .Integer(if matches(text_of(args[1])?, like_parts(text_of(args[0])?, escape), true) { 1 } else { 0 }),
+        .Like => truth_value(is_like(text_of(args[1])?, text_of(args[0])?, escape)),
         .Lower => .Text(std.text.ascii_lower_str(text_of(args[0])?)),
         .Upper => .Text(std.text.ascii_upper_str(text_of(args[0])?)),
         .Max | .Min => {
@@ -147,7 +146,7 @@ fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fai
             while function != .Ltrim && to > from && gone.contains(chars[to - 1]) { to -= 1 }
             .Text(text_from(chars.view_of()[from..to]))
         }
-        .Typeof => .Text(match args[0] { .Null => "null", .Integer(_) => "integer", .Real(_) => "real", .Text(_) => "text", .Blob(_) => "blob" }),
+        .Typeof => .Text(match args[0] { .Null => "null", .Integer(_) => "integer", .Real(_) => "real", .Text(_) => "text", .Blob(_) => "blob", .Unread => { assert false; "" } }),
         .Unhex => {
             let ignored = if args.len() == 2 { text_of(args[1])? } else { "" }
             unhex(up_to_zero(text_of(args[0])?), up_to_zero(ignored))
@@ -234,7 +233,55 @@ fn unhex(text: str, ignored: str) -> Value {
 
 // --- LIKE and GLOB ---
 
-/// One piece of a pattern.
+/// Whether a text matches a pattern of LIKE. `%` stands for any text and `_` for any one character, but after `escape`, both stand for
+/// themselves. Only A to Z equal a to z, as in SQLite.
+///
+/// This compares bytes, because in UTF-8 no character has the bytes of another one inside. After a mismatch, only the last `%` can take
+/// one more character: if an earlier one took more, the later one would only have less to choose from.
+fn is_like(text: str, pattern: str, escape: str) -> bool { bytes_are_like(up_to_zero(text), up_to_zero(pattern), escape) }
+
+fn bytes_are_like(text: [u8], pattern: [u8], escape: [u8]) -> bool {
+    let (at, next): (u64, u64) = (0, 0)
+    // What is left of the text and of the pattern after the last `%`.
+    let retry: Option<(u64, u64)> = .None
+    loop {
+        if next < pattern.len() {
+            let escaped = !escape.is_empty() && std.bytes.starts_with(pattern[next..], escape)
+            if escaped { next += escape.len() }
+            // Nothing stands after the escape character, so nothing matches.
+            if next == pattern.len() { return false }
+            let wanted = pattern[next]
+            next += 1
+            if wanted == '%' && !escaped {
+                if next == pattern.len() { return true }
+                at = next_start(text, at, pattern[next..], escape)
+                retry = .Some((at, next))
+                continue
+            }
+            if at < text.len() {
+                if wanted == '_' && !escaped { at += character_size(text[at]); continue }
+                if std.text.ascii_lower(text[at]) == std.text.ascii_lower(wanted) { at += 1; continue }
+            }
+        } else if at == text.len() { return true }
+        let .Some((from, rest)) = retry else { return false }
+        if from == text.len() { return false }
+        at = next_start(text, from + character_size(text[from]), pattern[rest..], escape)
+        next = rest
+        retry = .Some((at, rest))
+    }
+}
+
+/// The first place from `at` on where the text can go on with the pattern. Most texts have only a few of them.
+fn next_start(text: [u8], at: u64, pattern: [u8], escape: [u8]) -> u64 {
+    let first = pattern[0]
+    if first == '%' || first == '_' || !escape.is_empty() && first == escape[0] { return at }
+    std.bytes.find_byte2(text, at, text.len(), std.text.ascii_lower(first), std.text.ascii_upper(first))
+}
+
+/// How many bytes a character of UTF-8 has that starts with this one.
+fn character_size(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 } }
+
+/// One piece of a pattern of GLOB.
 enum Part {
     /// This character.
     One(u32),
@@ -246,22 +293,6 @@ enum Part {
     Set { ranges: Vec<(u32, u32)>, inside: bool },
     /// The pattern is broken here, so nothing matches.
     Never,
-}
-
-fn like_parts(pattern: str, escape: Option<u32>) -> Vec<Part> {
-    let chars = characters(up_to_zero(pattern))
-    let parts: Vec<Part> = []
-    let i: u64 = 0
-    while i < chars.len() {
-        if escape == .Some(chars[i]) {
-            i += 1
-            parts.push(if i < chars.len() { .One(chars[i]) } else { .Never })
-        } else {
-            parts.push(if chars[i] == 37 { .Many } else if chars[i] == 95 { .Any } else { .One(chars[i]) })
-        }
-        i += 1
-    }
-    parts
 }
 
 fn glob_parts(pattern: str) -> Vec<Part> {
@@ -300,9 +331,8 @@ fn glob_parts(pattern: str) -> Vec<Part> {
     parts
 }
 
-/// Whether the whole text matches. After a mismatch, only the last `Many` can take one more character:
-/// if an earlier one took more, the later one would only have less to choose from.
-fn matches(text: str, parts: Vec<Part>, ignore_case: bool) -> bool {
+/// Whether the whole text matches a pattern of GLOB. After a mismatch, only the last `Many` can take one more character: see `is_like`.
+fn matches(text: str, parts: Vec<Part>) -> bool {
     let chars = characters(up_to_zero(text))
     let (at, part): (u64, u64) = (0, 0)
     let retry: Option<(u64, u64)> = .None
@@ -313,7 +343,7 @@ fn matches(text: str, parts: Vec<Part>, ignore_case: bool) -> bool {
             continue
         }
         if part == parts.len() && at == chars.len() { return true }
-        if part < parts.len() && at < chars.len() && parts[part].takes(chars[at], ignore_case) {
+        if part < parts.len() && at < chars.len() && parts[part].takes(chars[at]) {
             at += 1
             part += 1
             continue
@@ -326,9 +356,9 @@ fn matches(text: str, parts: Vec<Part>, ignore_case: bool) -> bool {
     }
 }
 
-fn Part.takes(part: Part, c: u32, ignore_case: bool) -> bool {
+fn Part.takes(part: Part, c: u32) -> bool {
     match part {
-        .One(wanted) => c == wanted || ignore_case && lower(c) == lower(wanted),
+        .One(wanted) => c == wanted,
         .Any => true,
         .Set { ranges, inside } => {
             for range in ranges { if c >= range.0 && c <= range.1 { return inside } }
@@ -337,6 +367,3 @@ fn Part.takes(part: Part, c: u32, ignore_case: bool) -> bool {
         .Many | .Never => false,
     }
 }
-
-/// Only A to Z have a lower case here, as in SQLite.
-fn lower(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }

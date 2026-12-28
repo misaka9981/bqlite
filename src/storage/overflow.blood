@@ -77,6 +77,14 @@ pub fn Pager.read_overflow(mut p: Pager, cell: Cell) -> Overflow needs { std.sys
     rest
 }
 
+/// The record of a cell, with the part that is in overflow pages.
+fn Pager.whole_record(mut p: Pager, page: Page, cell: Cell) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let record = std.bytes.Bytes.new()
+    record.push_bytes(page.record(cell))
+    record.push_bytes(p.read_overflow(cell)?.bytes)
+    record
+}
+
 /// Gives back the overflow pages of a record. The whole chain is checked before the first page changes.
 pub fn Pager.free_overflow(mut p: Pager, cell: Cell) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     for number in p.read_overflow(cell)?.pages { p.free_page(number)? }

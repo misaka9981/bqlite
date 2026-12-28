@@ -86,6 +86,7 @@ pub fn encode_record(values: [Value]) -> std.bytes.Bytes {
                 push_varint(mut codes, 13 + 2 * text.len())
                 body.push_str(text)
             }
+            .Unread => assert false,
         }
     }
     let record = std.bytes.Bytes.new()
@@ -126,6 +127,34 @@ fn size_of(code: u64, left: u64) -> u64 fails { Refused } {
     let size = if code < 10 { SIZES[code] } else { (code - 12) / 2 }
     if size > left { fail Refused { reason: "the file is damaged: a value is longer than its row" } }
     size
+}
+
+/// Reads from a record only the values at the positions `wanted`, from the smallest to the largest, and puts them into `row` at the
+/// same positions. The rest of `row` stays as it is. The record is checked as `decode_record` does it, also the values that nobody
+/// wants. Returns how many values the record has.
+pub fn decode_wanted(record: [u8], wanted: [u64], mut row: Vec<Value>) -> u64 fails { Refused } {
+    let header = header_of(record)?
+    let (at, from) = (header.next, header.value)
+    let i: u64 = 0
+    let next: u64 = 0
+    while at < header.value {
+        let code = read_varint(record[..header.value], at)?
+        let bytes = record[from..from + size_of(code.value, record.len() - from)?]
+        if next < wanted.len() && wanted[next] == i {
+            if code.value >= 12 && code.value % 2 == 1 && row[i] is .Text(_) {
+                // The memory of the text before is used again.
+                let .Text(text) = std.mem.replace(mut row[i], .Null) else { continue }
+                text.clear()
+                try { std.text.push_utf8(mut text, bytes)? } catch { std.Malformed { .. } => fail not_utf8() }
+                row[i] = .Text(text)
+            } else { row[i] = decode_value(code.value, bytes)? }
+            next += 1
+        } else if code.value >= 12 && code.value % 2 == 1 { check_utf8(bytes)? }
+        at = code.next
+        from += bytes.len()
+        i += 1
+    }
+    i
 }
 
 fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {

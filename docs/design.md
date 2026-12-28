@@ -490,6 +490,7 @@ The goal: 100,000 INSERTs into a table with two indexes take at most as long as 
 | 12b | The prepared table is kept until the schema changes. Keys are compared with the bytes in the page. The tokenizer reads bytes | Each INSERT parses the CREATE statements again, and its own text three times |
 | 12c | New index entries wait in memory, and go into the index in order | Random entries touch a random page each. In order, one page takes many entries at once |
 | 12d | A query decodes only the columns that it needs, sorts small numbers instead of rows, and counts by page | Every scan makes a value of every column |
+| 12e | Short statements: finds by rowid or index, and changes of one row | Each one is planned from nothing |
 
 ### 12a: pages and splits
 
@@ -543,3 +544,22 @@ The goal: 100,000 INSERTs into a table with two indexes take at most as long as 
 - **Undo has two halves.** The pages go back as before. Of a batch that still waits, the old entries stay. If the statement already put the batch into the pages, its old entries wait again.
 - **Measured,** in ms, middle of 5 runs, with block 12b and sqlite3: 100,000 INSERTs with two indexes 205, before 453, sqlite3 235. With a UNIQUE index 230, 527, and 240. With 500 rows per INSERT 145, 384, and 293. With random rowids 313, 555, and 261, because there the table itself splits its pages.
 - **Not covered:** if a search in the same index follows each INSERT, nothing is gained. A million rows with a UNIQUE index take 1.3 times as long as in sqlite3. In a damaged index that is already out of order, a batch can put entries in other places than single inserts do.
+
+### 12d: scans, groups, and sorting
+
+| File | Owns |
+|---|---|
+| `src/exec/access.blood` | `Access.uses` says which columns of a table the query needs |
+| `src/exec/scan.blood` | Fills only these columns of a row, and counts rows by page |
+| `src/exec/group.blood` | The table of groups in memory |
+| `src/exec/sort.blood` | Rows in blocks of memory, and their order |
+| `src/record/compare.blood` | `rank_of`: a number that sorts most values without a look at them. Sorting and index batches use it |
+
+- **A column that was not read is not NULL.** It is `Value.Unread`, and a formula that uses it stops the program. So a mistake of the planner cannot give a wrong answer.
+- **The whole record is still checked,** also the values that nobody wants.
+- **One row goes through all steps.** `Operator.next` fills the row that the step above gives it. A step that keeps a row takes the values out of it.
+- **Groups are found by the bytes of their keys,** in any order of the rows, and only the groups are sorted. sqlite3 sorts all rows. The order of the answer is the same. A group whose result fails stops the query only when it is its turn.
+- **`count(*)` alone adds up the cells of the pages.** As in sqlite3, it does not notice a record that is damaged inside. A concurrent transaction writes down that it read the whole table.
+- **LIKE compares bytes.** In UTF-8, no character has the bytes of another one inside.
+- **Measured,** in ms, middle of 3 runs, with block 12c and sqlite3: `count(*)` of a million rows 10, 106, and 8. Their sum 69, 146, and 35. 10 groups 86, 649, and 179. 100,003 groups 106, 1347, and 174. ORDER BY of 200,000 rows 63, 97, and 63. LIKE 89, 278, and 47. A join without an index 84, 182, and 40.
+- **Not covered:** the planner still prices a group in memory as a sort of all rows. With a million groups of one row, the table takes 503 MB, and the sort before took 377.

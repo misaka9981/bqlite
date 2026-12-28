@@ -42,7 +42,7 @@ struct JoinKey {
 
 /// The rows of the kept input. Those with the same key are a chain.
 struct HashTable {
-    rows: Vec<Vec<Value>>,
+    rows: Blocks<Value>,
     /// For each row, the next one with the same key.
     next: Vec<u64>,
     chains: Map<Vec<u8>, Chain>,
@@ -57,32 +57,35 @@ struct Chain { first: u64, last: u64 }
 /// Behind the last row of a chain.
 const NO_ROW: u64 = std.u64.MAX
 
-fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let places = join.places
     let (kept, other, kept_at, other_at) = if join.keeps_left { (0u64, 1u64, places.left, places.right) } else { (1u64, 0u64, places.right, places.left) }
     let (all_kept, all_others) = if join.keeps_left { (join.all_left, join.all_right) } else { (join.all_right, join.all_left) }
+    let bytes = std.bytes.Bytes.new()
     // `count` is the next kept row to look at. While the other input gives rows, it is a partner of the current one.
     while !state.ended {
-        let .Some(row) = std.mem.take(mut state.current) else {
-            let next = inputs[other].next(mut pager, mut queries, outer)?
+        let .Some(joined) = std.mem.take(mut state.current) else {
+            let found = inputs[other].next(mut state.input, mut pager, mut queries, outer)?
             // If there is nothing to join, the other input is not even read.
-            if next.is_none() && !all_kept { return .None }
+            if !found && !all_kept { return false }
             if state.partners.is_empty() {
                 join.prepare(mut inputs[kept], mut state, mut pager, mut queries, outer)?
-                if state.partners.is_empty() && !all_others { return .None }
+                if state.partners.is_empty() && !all_others { return false }
             }
-            let .Some(values) = next else {
+            if !found {
                 state.ended = true
                 state.count = 0
                 break
             }
             state.count = NO_ROW
-            if state.table is .Some(table) && join.key(!join.keeps_left, Here { outer, row: values, first: inputs[other].first }, mut pager, mut queries)? is .Some(key) {
-                if table.chains.get_view(key) is .Some(chain) { state.count = chain.first }
+            if state.table is .Some(table) && join.push_key(mut bytes, !join.keeps_left, Here { outer, row: state.input, first: inputs[other].first }, mut pager, mut queries)? {
+                if table.chains.index_of_slice_opt(bytes.view_of()) is .Some(chain) { state.count = table.chains.values_view()[chain].first }
             }
-            let row = nulls(places.width)
-            put(mut row, other_at, move values)
-            state.current = .Some(row)
+            if state.count == NO_ROW && !all_others { continue }
+            row.clear()
+            for _ in 0..places.width { row.push(.Null) }
+            put(mut row, other_at, mut state.input)
+            state.current = .Some(std.mem.take(mut row))
             state.matched = false
             continue
         }
@@ -90,35 +93,39 @@ fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut s
         while state.count != NO_ROW {
             let i = state.count
             state.count = table.next[i]
-            for at in 0..table.rows[i].len() {
+            let values = table.rows.row(i)
+            for at in 0..values.len() {
                 // A left input can have room for the right one in the middle. The values there are those of the other row.
                 if join.keeps_left && kept_at + at >= places.right && kept_at + at < places.right_end { continue }
-                row[kept_at + at] = table.rows[i][at].clone()
+                joined[kept_at + at] = values[at].clone()
             }
-            if !all_true(join.on, Here { outer, row, first }, mut pager, mut queries)? { continue }
+            if !all_true(join.on, Here { outer, row: joined, first }, mut pager, mut queries)? { continue }
             state.matched = true
             state.partners[i] = true
             // Most rows have one partner, and then the row need not be copied.
-            if state.count != NO_ROW { state.current = .Some(row.clone()) }
-            return .Some(row)
+            if state.count != NO_ROW { state.current = .Some(joined.clone()) }
+            row = joined
+            return true
         }
         if all_others && !state.matched {
             // Takes away the last partner that did not fit. Before an outer join are all tables on its left.
-            for at in if join.keeps_left { 0..places.right } else { places.right..places.width } { row[at] = .Null }
-            return .Some(row)
+            for at in if join.keeps_left { 0..places.right } else { places.right..places.width } { joined[at] = .Null }
+            row = joined
+            return true
         }
     }
-    let .Some(table) = state.table else { return .None }
+    let .Some(table) = state.table else { return false }
     // What is left are the kept rows without a partner. If they do not count, this point is not reached.
     while state.count < table.rows.len() {
         let i = state.count
         state.count += 1
         if state.partners[i] { continue }
-        let row = nulls(places.width)
-        put(mut row, kept_at, table.rows[i].clone())
-        return .Some(row)
+        row = nulls(places.width)
+        let values = table.rows.row(i)
+        for at in 0..values.len() { row[kept_at + at] = values[at].clone() }
+        return true
     }
-    .None
+    false
 }
 
 /// Reads the kept input into memory, unless this happened before and nothing changed.
@@ -137,33 +144,35 @@ fn HashJoin.prepare(join: HashJoin, mut input: Operator, mut state: State, mut p
 }
 
 fn HashJoin.table_of(join: HashJoin, mut input: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> HashTable needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let table = HashTable { rows: [], next: [], chains: Map.new(), outer: [outer[at].clone() for at in join.outer], changes: pager.pages_changed }
+    let table = HashTable { rows: Blocks.new<Value>(0), next: [], chains: Map.new(), outer: [outer[at].clone() for at in join.outer], changes: pager.pages_changed }
     let first = input.first
-    while input.next(mut pager, mut queries, outer)? is .Some(row) {
-        let i = table.rows.len()
-        if join.key(join.keeps_left, Here { outer, row, first }, mut pager, mut queries)? is .Some(key) {
-            let chain = table.chains.ensure(key, Chain { first: i, last: i })
+    let row: Vec<Value> = []
+    let bytes = std.bytes.Bytes.new()
+    while input.next(mut row, mut pager, mut queries, outer)? {
+        let i = table.next.len()
+        if join.push_key(mut bytes, join.keeps_left, Here { outer, row, first }, mut pager, mut queries)? {
+            let chain = table.chains.ensure(bytes.view_of().to_vec(), Chain { first: i, last: i })
             let last = table.chains.values_view()[chain].last
             if last != i { table.next[last] = i }
             table.chains.with_value_mut(chain) { mut chain => chain.last = i }
         } else if !(if join.keeps_left { join.all_left } else { join.all_right }) {
             continue
         }
-        table.rows.push(row)
+        table.rows.add_row(mut row)
         table.next.push(NO_ROW)
     }
     table
 }
 
-/// The same bytes for rows that are partners. `None` if NULL means that the row has none.
-fn HashJoin.key(join: HashJoin, of_left: bool, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let key = std.bytes.Bytes.new()
+/// Makes `key` the same bytes for rows that are partners. Returns false if NULL means that the row has none.
+fn HashJoin.push_key(join: HashJoin, mut key: std.bytes.Bytes, of_left: bool, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    key.clear()
     for part in join.keys {
         let v = part.rule.converted(if of_left { part.left.value(here, mut pager, mut queries)? } else { part.right.value(here, mut pager, mut queries)? })
-        if v is .Null && !part.finds_null { return .None }
+        if v is .Null && !part.finds_null { return false }
         push_key(mut key, v, part.rule.collation)
     }
-    .Some(key.into_vec())
+    true
 }
 
 /// Whether two values are the same in every respect. For `=`, 0.0 and -0.0 are equal, but quote() shows which one it is.

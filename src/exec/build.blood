@@ -66,12 +66,18 @@ fn Operator.hash_join(move left: Operator, move right: Operator, first: u64, mov
     operator(text, first, .HashJoin(join), [left, right], estimate)
 }
 
-/// With `first_only`, the rows are in the order that the only call, a min or max, needs.
-fn Operator.group(move input: Operator, move keys: Vec<GroupKey>, move calls: Vec<Aggregate>, width: u64, first_only: bool, group_by: Vec<Expr>, results: str) -> Operator {
+fn Operator.group(move input: Operator, move grouping: Grouping, group_by: Vec<Expr>, results: str) -> Operator {
+    let work = input.estimate
+    let text = if grouping.first_only { "stop at the first value that is not NULL" } else if group_by.is_empty() { "all rows are one group" } else { "group by ${commas(group_by)}" }
+    if !results.is_empty() { text.push(": compute $results") }
+    if !grouping.order.is_empty() {
+        // The planner counts this as a sort of all rows. It is less work if there are few groups, but nobody knows their number.
+        work = work.with_work(work.rows.log2() * COMPARE_COST)
+        text.push(". Keep all groups in memory, and sort by ${commas(group_by)} at the end")
+    }
     // PostgreSQL also takes a tenth of the rows, if it does not know the number of groups.
-    let estimate = input.estimate.with_work(ROW_COST).with_rows(if keys.is_empty() { 1.0 } else { input.estimate.rows / 10.0 })
-    let groups = if first_only { "stop at the first value that is not NULL" } else if group_by.is_empty() { "all rows are one group" } else { "group by ${commas(group_by)}" }
-    input.then(if results.is_empty() { groups } else { "$groups: compute $results" }, .Group { keys, calls, width, first_only }, estimate)
+    let estimate = work.with_work(ROW_COST).with_rows(if grouping.keys.is_empty() { 1.0 } else { work.rows / 10.0 })
+    input.then(text, .Group(grouping), estimate)
 }
 
 /// UNION and its relatives. How many rows are in both inputs is not known, so the estimates are the largest possible numbers.

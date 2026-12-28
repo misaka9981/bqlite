@@ -153,7 +153,7 @@ fn TypeRule.broken_by(rule: TypeRule, v: Value, mut pager: Pager) -> Option<str>
             let name = domain.name.text
             if v is .Null && domain.not_null { return .Some("the domain $name does not allow NULL") }
             let base = affinity_of(domain.base)
-            let fits = match v { .Null => true, .Integer(_) => base == .Integer || base == .Numeric, .Real(_) => base == .Real || base == .Numeric, .Text(_) => base == .Text, .Blob(_) => base == .Blob }
+            let fits = match v { .Null => true, .Integer(_) => base == .Integer || base == .Numeric, .Real(_) => base == .Real || base == .Numeric, .Text(_) => base == .Text, .Blob(_) => base == .Blob, .Unread => { assert false; false } }
             if !fits { return .Some("$v does not have the type ${domain.base} of the domain $name") }
             for check in rule.checks {
                 if check.truth(Row { rowid: 0, values: [v.clone()] }, mut pager)? == .Some(false) { return .Some("$v breaks the rule of the domain $name: CHECK (${check.name})") }
@@ -178,6 +178,7 @@ fn Schema.check_types(schema: Schema, values: Vec<Value>) fails { Refused } {
             .Real(_) => ("REAL", column.affinity == .Real),
             .Text(_) => ("TEXT", column.affinity == .Text),
             .Blob(_) => ("BLOB", column.affinity == .Blob),
+            .Unread => { assert false; ("", false) }
         }
         // As in SQLite, this always ends the whole statement, even after OR IGNORE.
         if !fits { fail Refused { reason: "cannot store $found value in $wanted column ${schema.name}.${column.name}" } }

@@ -8,7 +8,8 @@ pub fn run_change(mut pager: Pager, move change: ChangePlan) -> Option<str> need
     // The rows are collected before the first change. A scan that runs while its table changes could miss a row,
     // or find one twice.
     let rows: Vec<Vec<Value>> = []
-    while change.source.next(mut pager)? is .Some(row) { rows.push(row) }
+    let row: Vec<Value> = []
+    while change.source.next(mut row, mut pager)? { rows.push(std.mem.take(mut row)) }
     // They change in the order of the table, so an index can not decide whether `SET id = id - 1` meets a row that is still there.
     if change.kind is .Update(_) | .Delete { rows.sort_by { a, b => last_integer(a).cmp(last_integer(b)) } }
     pager.start_writing()?

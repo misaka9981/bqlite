@@ -28,7 +28,6 @@ pub struct Cursor {
 }
 
 /// A cursor for the rows with rowids `from` to `to`, both included. Backward, it starts with the largest one.
-/// This is the only way to read rows: one row is a range where both ends are the same.
 pub fn Tree.rows(t: Tree, mut p: Pager, from: i64, to: i64, direction: Direction) -> Cursor needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let path = t.path_to(mut p, if direction == .Forward { from } else { to })?
     let last = path.len() - 1
@@ -40,16 +39,25 @@ pub fn Tree.rows(t: Tree, mut p: Pager, from: i64, to: i64, direction: Direction
 
 /// The next row, or `None` after the last one.
 pub fn Cursor.next(mut c: Cursor, mut p: Pager) -> Option<RawRow> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(cell) = c.next_cell(mut p)? else { return .None }
+    .Some(RawRow { rowid: cell.rowid, record: p.whole_record(c.page(), cell)? })
+}
+
+/// The same, but the record stays in the page of the cursor: see `Cursor.page`.
+fn Cursor.next_cell(mut c: Cursor, mut p: Pager) -> Option<Cell> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let found = c.step(mut p)?
     if p.concurrent && c.from <= c.to {
         // Up to this row, or everything if there is no other one.
-        let (from, to) = if found is .Some(row) { if c.direction == .Forward { (c.from, row.rowid) } else { (row.rowid, c.to) } } else { (c.from, c.to) }
+        let (from, to) = if found is .Some(cell) { if c.direction == .Forward { (c.from, cell.rowid) } else { (cell.rowid, c.to) } } else { (c.from, c.to) }
         p.reads.add(c.tree.with_keys(), before_row(from), after_row(to))
     }
     found
 }
 
-fn Cursor.step(mut c: Cursor, mut p: Pager) -> Option<RawRow> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The page with the row that `next_cell` found.
+fn Cursor.page(c: Cursor) -> view Page { c.way.pages[c.way.pages.len() - 1] }
+
+fn Cursor.step(mut c: Cursor, mut p: Pager) -> Option<Cell> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let backward = c.direction == .Backward
     while !c.way.steps.is_empty() {
         let last = c.way.steps.len() - 1
@@ -65,14 +73,17 @@ fn Cursor.step(mut c: Cursor, mut p: Pager) -> Option<RawRow> needs { std.sys.Fs
         c.way.steps[last].at = if backward { i } else { i + 1 }
         if leaf {
             if last + 1 != c.levels { fail damaged("the leaf pages of a table are not all on one level") }
-            let record = std.bytes.Bytes.new()
-            record.push_bytes(c.way.pages[last].record(cell))
-            record.push_bytes(p.read_overflow(cell)?.bytes)
-            return .Some(RawRow { rowid: cell.rowid, record })
+            return .Some(cell)
         }
         c.way.go_down(mut p, c.direction)?
     }
     .None
+}
+
+/// How many rows the table has.
+fn Tree.count(t: Tree, mut p: Pager) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if p.concurrent { p.reads.add(t.with_keys(), before_row(std.i64.MIN), after_row(std.i64.MAX)) }
+    count_cells(mut p, t.root, false)?
 }
 
 /// The largest rowid in the table, or `None` if it has no rows.
@@ -83,14 +94,16 @@ pub fn Tree.largest_rowid(t: Tree, mut p: Pager) -> Option<i64> needs { std.sys.
     .Some(leaf.cell(leaf.len() - 1)?.rowid)
 }
 
-/// Whether the table has a row with this rowid.
-pub fn Tree.has(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The page and the cell of the row with this rowid. `None` if the table does not have it.
+fn Tree.find(t: Tree, mut p: Pager, rowid: i64) -> Option<(u32, Cell)> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     // Its place counts as read even if it is empty, as with a cursor.
     if p.concurrent { p.reads.add(t.with_keys(), before_row(rowid), after_row(rowid)) }
     let path = t.path_near_last(mut p, rowid)?
     let place = path[path.len() - 1]
     let leaf = p.tree_page(place.number)?
-    place.at < leaf.len() && leaf.cell(place.at)?.rowid == rowid
+    if place.at == leaf.len() { return .None }
+    let cell = leaf.cell(place.at)?
+    if cell.rowid == rowid { .Some((place.number, cell)) } else { .None }
 }
 
 /// Adds a row at its place in rowid order. Returns false, and changes nothing, if the table has the rowid already.

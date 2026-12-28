@@ -1,6 +1,14 @@
 namespace bqlite
 
 // GROUP BY and the aggregate functions: one row from many.
+//
+// There are two ways to do it. If an index gives the rows in the order of the keys, a group ends when the keys change, so only one
+// group is in memory. Otherwise each group has a place in a table in memory. The rows come in any order, each one is counted in its
+// group, and only the groups are sorted at the end:
+//
+//   row (Rome, 7)   ->   key "Rome"   ->   group 2   ->   its row and its tallies: count 41, sum 230
+//
+// Both ways give the same groups in the same order.
 
 @derive(Copy)
 pub struct GroupKey { pub position: u64, pub collation: Collation }
@@ -32,44 +40,136 @@ pub fn aggregate_named(name: str, arguments: u64) -> AggregateFunction fails { R
     function
 }
 
-/// The next group. Its row is a row of the group, and then the result of each call.
-/// So a column that is not in GROUP BY has the value of this row: the first one, or the one with the result of min or max.
-fn next_group(keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, first_only: bool, at: u64, mut input: Operator, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let first = std.mem.take(mut state.current)
-    if first.is_none() && state.count == 0 { first = input.next(mut pager, mut queries, outer)? }
-    let tallies = [Tally.new() for _ in calls]
-    let .Some(chosen) = first else {
+/// How to make groups. The row of a group is one of its rows, and then the result of each call. So a column that is not in GROUP BY has
+/// the value of this row: the first one, or the one with the result of min or max.
+struct Grouping {
+    keys: Vec<GroupKey>,
+    calls: Vec<Aggregate>,
+    /// How many values a row has before the results.
+    width: u64,
+    /// The first value that is not NULL is the result of the only call.
+    first_only: bool,
+    /// The positions of the values that a table with all groups must keep. The other values of a row are not used.
+    kept: Vec<u64>,
+    /// The order of the groups, with positions in `kept`. Empty if the rows come in this order already. Then there is no table.
+    order: Vec<SortKey>,
+}
+
+/// The next group of rows that come in the order of the keys. Without keys, all rows are one group.
+fn Grouping.next_in_order(group: Grouping, first: u64, mut input: Operator, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let chosen = std.mem.take(mut state.current)
+    if state.count == 0 {
+        if group.only_counts() && input.count_rows(mut pager)? is .Some(count) {
+            state.count = 1
+            row = unread(group.width)
+            for _ in group.calls { row.push(.Integer(count.to_i64())) }
+            return true
+        }
+        if input.next(mut state.input, mut pager, mut queries, outer)? { chosen = .Some(std.mem.take(mut state.input)) }
+    }
+    let tallies = [Tally.new(call) for call in group.calls]
+    let .Some(best) = chosen else {
         // Without GROUP BY there is always one group, even an empty one.
-        if !keys.is_empty() || state.count > 0 { return .None }
+        if !group.keys.is_empty() || state.count > 0 { return false }
         state.count = 1
-        return .Some(with_results(nulls(width), calls, tallies)?)
+        row = nulls(group.width)
+        push_results(mut row, group.calls, tallies)?
+        return true
     }
     state.count += 1
-    let _ = add_row(mut tallies, calls, Here { outer, row: chosen, first: at }, mut pager, mut queries)?
-    while !(first_only && tallies[0].count > 0) && input.next(mut pager, mut queries, outer)? is .Some(row) {
-        for key in keys {
-            if compare_values(chosen[key.position], row[key.position], key.collation) != .Equal {
-                state.current = .Some(row)
-                return .Some(with_results(chosen, calls, tallies)?)
-            }
+    let _ = add_row(mut tallies.slice_mut(0, tallies.len()), group.calls, Here { outer, row: best, first }, mut pager, mut queries)?
+    while !(group.first_only && tallies[0].count > 0) && input.next(mut state.input, mut pager, mut queries, outer)? {
+        if !(group.keys.view_of().all { key => compare_values(best[key.position], state.input[key.position], key.collation) == .Equal }) {
+            state.current = .Some(std.mem.take(mut state.input))
+            break
         }
-        if add_row(mut tallies, calls, Here { outer, row, first: at }, mut pager, mut queries)? { chosen = row }
+        if add_row(mut tallies.slice_mut(0, tallies.len()), group.calls, Here { outer, row: state.input, first }, mut pager, mut queries)? { std.mem.swap(mut best, mut state.input) }
     }
-    .Some(with_results(chosen, calls, tallies)?)
+    row = best
+    push_results(mut row, group.calls, tallies)?
+    true
 }
 
-fn with_results(move row: Vec<Value>, calls: Vec<Aggregate>, tallies: Vec<Tally>) -> Vec<Value> fails { Refused } {
-    for i in 0..calls.len() { row.push(tallies[i].result(calls[i].function)?) }
-    row
+/// Whether the number of rows is all that matters.
+fn Grouping.only_counts(group: Grouping) -> bool { group.keys.is_empty() && (group.calls.view_of().all { call => call.function == .Count && call.arguments.is_empty() }) }
+
+/// All groups of rows that come in any order.
+struct GroupTable {
+    /// The number of each group, by its keys as bytes.
+    numbers: Map<Vec<u8>, u64>,
+    /// For each group, the `kept` values of its row, and a tally for each call.
+    rows: Blocks<Value>,
+    tallies: Blocks<Tally>,
+    /// Why a group has no result. This stops the query, but only when it is the turn of this group.
+    failed: Map<u64, str>,
 }
+
+/// The next group of rows that come in any order.
+fn Grouping.next_from_table(group: Grouping, first: u64, mut input: Operator, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let table = std.mem.take(mut state.groups) ?? {
+        let table = group.table_of(first, mut input, mut state.input, mut pager, mut queries, outer)?
+        state.order = table.rows.sorted(group.order)
+        table
+    }
+    let found = state.count < state.order.len()
+    if found {
+        let number = state.order[state.count].row
+        state.count += 1
+        if table.failed.get_view(number) is .Some(reason) { fail Refused { reason: reason.to_owned() } }
+        row.clear()
+        for _ in 0..group.width { row.push(.Unread) }
+        let values = table.rows.row_mut(number)
+        for i in 0..group.kept.len() { row[group.kept[i]] = std.mem.replace(mut values[i], .Unread) }
+        if !group.calls.is_empty() { push_results(mut row, group.calls, table.tallies.row(number))? }
+    }
+    state.groups = .Some(table)
+    found
+}
+
+fn Grouping.table_of(group: Grouping, first: u64, mut input: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> GroupTable needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let table = GroupTable { numbers: Map.new(), rows: Blocks.new<Value>(group.kept.len()), tallies: Blocks.new<Tally>(group.calls.len()), failed: Map.new() }
+    let bytes = std.bytes.Bytes.new()
+    while input.next(mut row, mut pager, mut queries, outer)? {
+        bytes.clear()
+        for key in group.keys { push_key(mut bytes, row[key.position], key.collation) }
+        let place = table.numbers.index_of_slice_opt(bytes.view_of())
+        let number = if place is .Some(i) { table.numbers.values_view()[i] } else { table.numbers.len() }
+        if place.is_none() {
+            table.numbers.insert(bytes.view_of().to_vec(), number)
+            for call in group.calls { table.tallies.push(Tally.new(call)) }
+        } else if !table.failed.is_empty() && table.failed.contains(number) { continue }
+        // Without a call there are no tallies.
+        let taken = !group.calls.is_empty() && try { add_row(mut table.tallies.row_mut(number), group.calls, Here { outer, row, first }, mut pager, mut queries)? } catch {
+            Refused { reason } => { table.failed.insert(number, reason); false }
+            e => fail e,
+        }
+        if place.is_none() {
+            for at in group.kept { table.rows.push(std.mem.replace(mut row[at], .Unread)) }
+        } else if taken {
+            let values = table.rows.row_mut(number)
+            for i in 0..group.kept.len() { values[i] = std.mem.replace(mut row[group.kept[i]], .Unread) }
+        }
+    }
+    // Nobody looks for a group any more.
+    table.numbers = Map.new()
+    table
+}
+
+fn push_results(mut row: Vec<Value>, calls: Vec<Aggregate>, tallies: [Tally]) fails { Refused } { for i in 0..calls.len() { row.push(tallies[i].result(calls[i].function)?) } }
 
 /// Counts a row in all calls. Returns whether the last min or max of the query took its value.
-fn add_row(mut tallies: Vec<Tally>, calls: Vec<Aggregate>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn add_row(mut tallies: [Tally], calls: Vec<Aggregate>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let taken = false
     for i in 0..calls.len() {
-        let values = [argument.value(here, mut pager, mut queries)? for argument in calls[i].arguments]
-        let is_new = tallies[i].add(calls[i], values)
-        if calls[i].function == .Min || calls[i].function == .Max { taken = is_new }
+        let call = calls[i]
+        // count(*) has no argument and counts every row.
+        if call.arguments.is_empty() { tallies[i].count += 1; continue }
+        let is_new = if call.arguments[0] is .Column(at) && call.arguments.len() == 1 { tallies[i].add(call, here.at(at), .None) } else {
+            let v = call.arguments[0].value(here, mut pager, mut queries)?
+            let separator: Option<Value> = if call.arguments.len() == 2 { .Some(call.arguments[1].value(here, mut pager, mut queries)?) } else { .None }
+            tallies[i].add(call, v, separator)
+        }
+        if call.function == .Min || call.function == .Max { taken = is_new }
     }
     taken
 }
@@ -88,28 +188,35 @@ struct Tally {
     too_large: bool,
     /// The smallest or the largest value.
     best: Value,
-    text: std.bytes.Bytes,
-    /// The keys of the values, for DISTINCT.
-    seen: Set<Vec<u8>>,
+    /// One item if the call needs it. There can be a million tallies, so the others stay small.
+    collected: Vec<Collected>,
 }
 
-fn Tally.new() -> Tally { Tally { count: 0, integer: 0, real: 0.0, lost: 0.0, is_real: false, too_large: false, best: .Null, text: std.bytes.Bytes.new(), seen: Set.new() } }
+struct Collected {
+    /// The keys of the values, for DISTINCT.
+    seen: Set<Vec<u8>>,
+    /// For string_agg.
+    text: std.bytes.Bytes,
+}
 
-/// Returns whether min or max has no better value than this one. Until the first value, that is true for NULL too.
-fn Tally.add(mut t: Tally, call: Aggregate, values: Vec<Value>) -> bool {
-    // count(*) has no argument and counts every row.
-    if values.is_empty() { t.count += 1; return false }
-    let v = values[0]
+fn Tally.new(call: Aggregate) -> Tally {
+    let collected: Vec<Collected> = if call.distinct || call.function == .GroupConcat { [Collected { seen: Set.new(), text: std.bytes.Bytes.new() }] } else { [] }
+    Tally { count: 0, integer: 0, real: 0.0, lost: 0.0, is_real: false, too_large: false, best: .Null, collected }
+}
+
+/// Counts the argument of the call. Returns whether min or max has no better value than this one. Until the first value, that is
+/// true for NULL too.
+fn Tally.add(mut t: Tally, call: Aggregate, v: Value, separator: Option<Value>) -> bool {
     if v is .Null { return t.count == 0 }
     if call.distinct {
         let key = std.bytes.Bytes.new()
         push_key(mut key, v, call.collation)
-        if !t.seen.insert(key.into_vec()) { return false }
+        if !t.collected[0].seen.insert(key.into_vec()) { return false }
     }
     t.count += 1
     match call.function {
         .Count => {}
-        .Sum | .Total | .Avg => t.add_number(v),
+        .Sum | .Total | .Avg => if v is .Text(_) { t.add_number(number_if_whole(v.clone())) } else { t.add_number(v) },
         .Min | .Max => {
             let order = compare_values(v, t.best, call.collation)
             if t.count > 1 && order != (if call.function == .Min { Ordering.Less } else { Ordering.Greater }) { return false }
@@ -117,15 +224,15 @@ fn Tally.add(mut t: Tally, call: Aggregate, values: Vec<Value>) -> bool {
             return true
         }
         .GroupConcat => {
-            if t.count > 1 { if values.len() == 2 { t.text.push_bytes(bytes_of(values[1])) } else { t.text.push_byte(',') } }
-            t.text.push_bytes(bytes_of(v))
+            if t.count > 1 { if separator is .Some(s) { t.collected[0].text.push_bytes(bytes_of(s)) } else { t.collected[0].text.push_byte(',') } }
+            t.collected[0].text.push_bytes(bytes_of(v))
         }
     }
     false
 }
 
 fn Tally.add_number(mut t: Tally, v: Value) {
-    if number_if_whole(v.clone()) is .Integer(n) {
+    if v is .Integer(n) {
         if !t.is_real {
             let sum: Option<i64> = try { .Some(t.integer.checked_add(n)?) } catch { std.Overflow { .. } => .None }
             if sum is .Some(sum) { t.integer = sum; return }
@@ -179,7 +286,7 @@ fn Tally.result(t: Tally, function: AggregateFunction) -> Value fails { Refused 
             if t.is_real { real_or_null(real) } else { .Integer(t.integer) }
         }
         .Avg => real_or_null(real / t.count.to_f64()),
-        .GroupConcat => text_value(t.text.clone())?,
+        .GroupConcat => text_value(t.collected[0].text.clone())?,
     }
 }
 

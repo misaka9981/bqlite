@@ -60,6 +60,7 @@ fn Range.narrow(mut range: Range, op: BinaryOp, move v: Value) {
         .Null => { from = 1; to = 0 }
         // Every text and every blob is larger than every number.
         .Text(_) | .Blob(_) => if op != .Less && op != .LessOrEqual { from = 1; to = 0 },
+        .Unread => assert false,
     }
     range.from = std.num.max(range.from, from)
     range.to = std.num.min(range.to, to)

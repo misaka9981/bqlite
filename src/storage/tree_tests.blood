@@ -131,6 +131,7 @@ priv fn random_tree(page_size: u32, reserved: u8, seed: u64, mut images: Vec<Tre
             } else { break }
             if step % 16 == 0 || expected.len() < 3 {
                 assert rows_between(mut db, tree, std.i64.MIN, std.i64.MAX)? == expected
+                assert tree.count(mut db)? == expected.len()
                 most_levels = std.num.max(most_levels, check_file(mut db, [LIST, tree])?)
                 // A part of the table, with ends that may lie between two rows.
                 let from = rng.below(5000).to_i64() - 1000
@@ -614,7 +615,7 @@ test "a table that gets the pages of another one does not see its rows" {
         assert tree.largest_rowid(mut db)? == .Some(100)
         db.write_page(tree.root, move empty)
         assert tree.largest_rowid(mut db)?.is_none()
-        assert !tree.has(mut db, 100)?
+        assert tree.find(mut db, 100)?.is_none()
         assert tree.insert(mut db, 100, [1, 2])?
         assert [row.rowid for row in rows_between(mut db, tree, std.i64.MIN, std.i64.MAX)?] == [100]
     }

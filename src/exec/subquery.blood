@@ -62,7 +62,7 @@ fn answer_of(number: u64, wanted: Option<Value>, here: Here, mut pager: Pager, m
 
 /// The values before position `end` in one list. A condition can run before all tables have a row. It uses only the values that
 /// are there already, and the others are NULL here.
-fn Here.all(here: Here, end: u64) -> Vec<Value> { [if i >= here.first && i - here.first < here.row.len() || i < here.outer.len() { here.at(i) } else { .Null } for i in 0..end] }
+fn Here.all(here: Here, end: u64) -> Vec<Value> { [if i >= here.first && i - here.first < here.row.len() || i < here.outer.len() { here.place(i).to_owned() } else { .Null } for i in 0..end] }
 
 /// The values that a query after IN gives, without NULL. Equal ones come only once.
 fn list_of(number: u64, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<Value> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -71,13 +71,14 @@ fn list_of(number: u64, outer: [Value], mut pager: Pager, mut queries: Vec<Subqu
 }
 
 fn run_query(mut plan: Operator, question: Question, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Answer needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let row: Vec<Value> = []
     match question {
-        .Value => .One(if plan.next(mut pager, mut queries, outer)? is .Some(row) { row[0].clone() } else { .Null }),
-        .Exists => .One(.Integer(if plan.next(mut pager, mut queries, outer)?.is_some() { 1 } else { 0 })),
+        .Value => .One(if plan.next(mut row, mut pager, mut queries, outer)? { row[0].clone() } else { .Null }),
+        .Exists => .One(.Integer(if plan.next(mut row, mut pager, mut queries, outer)? { 1 } else { 0 })),
         .In(rule) => {
             let values: Map<Vec<u8>, Value> = Map.new()
             let has_null = false
-            while plan.next(mut pager, mut queries, outer)? is .Some(row) {
+            while plan.next(mut row, mut pager, mut queries, outer)? {
                 if row[0] is .Null { has_null = true } else { values.insert(key_for(rule, row[0]), row[0].clone()) }
             }
             .Many { values, has_null }

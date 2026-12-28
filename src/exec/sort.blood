@@ -1,0 +1,89 @@
+namespace bqlite
+
+// Rows in memory, and how they are sorted.
+
+/// Many rows with `width` values each. They lie one after another in blocks. So a row needs no memory of its own, and a list that gets
+/// longer does not move.
+struct Blocks<T> { width: u64, blocks: Vec<Vec<T>> }
+
+const ROWS_IN_BLOCK: u64 = 1024
+
+fn Blocks.new<T>(width: u64) -> Blocks<T> { Blocks { width, blocks: [] } }
+
+/// Adds the next value of the last row, or the first one of a new row.
+fn Blocks.push<T>(mut rows: Blocks<T>, move item: T) {
+    let size = ROWS_IN_BLOCK * rows.width
+    if rows.blocks.is_empty() || rows.blocks[rows.blocks.len() - 1].len() == size {
+        // A small list needs no whole block.
+        rows.blocks.push(if rows.blocks.is_empty() { [] } else { Vec.with_capacity<T>(size) })
+    }
+    let last = rows.blocks.len() - 1
+    rows.blocks[last].push(move item)
+}
+
+/// How many rows there are.
+fn Blocks.len<T>(rows: Blocks<T>) -> u64 {
+    if rows.blocks.is_empty() { return 0 }
+    let last = rows.blocks.len() - 1
+    last * ROWS_IN_BLOCK + rows.blocks[last].len() / rows.width
+}
+
+fn Blocks.row<T>(rows: Blocks<T>, i: u64) -> [T] {
+    let from = i % ROWS_IN_BLOCK * rows.width
+    rows.blocks[i / ROWS_IN_BLOCK].view_of()[from..from + rows.width]
+}
+
+/// The same row, to change it.
+fn Blocks.row_mut<T>(mut rows: Blocks<T>, i: u64) -> [T] {
+    let from = i % ROWS_IN_BLOCK * rows.width
+    rows.blocks[i / ROWS_IN_BLOCK].slice_mut(from, from + rows.width)
+}
+
+/// Moves the values of a row into the list. The first row says how many there are.
+fn Blocks.add_row(mut rows: Blocks<Value>, mut row: Vec<Value>) {
+    if rows.blocks.is_empty() { rows.width = row.len() }
+    for i in 0..row.len() { rows.push(std.mem.replace(mut row[i], .Unread)) }
+}
+
+@derive(Copy)
+pub struct SortKey {
+    /// The value at this position of the row, without the outer rows.
+    pub position: u64,
+    pub collation: Collation,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// A row and its rank. A row with a smaller rank comes first, and if two ranks are equal, the values decide. So most
+/// comparisons do not look at the rows.
+@derive(Copy)
+struct Ranked { rank: u64, row: u64 }
+
+/// The numbers of the rows in the order of the keys. Rows with equal keys stay in the order in which they came.
+fn Blocks.sorted(rows: Blocks<Value>, keys: Vec<SortKey>) -> Vec<Ranked> {
+    let items = [Ranked { rank: keys[0].rank_of(rows.row(i)[keys[0].position]), row: i } for i in 0..rows.len()]
+    items.sort_by { a, b => if a.rank != b.rank { a.rank.cmp(b.rank) } else { compare_rows(rows.row(a.row), rows.row(b.row), keys) } }
+    items
+}
+
+fn SortKey.rank_of(key: SortKey, v: Value) -> u64 {
+    if v is .Null { return if key.nulls_first { 0 } else { std.u64.MAX } }
+    let rank = rank_of(v, key.collation)
+    if key.descending { std.u64.MAX - rank } else { rank }
+}
+
+fn compare_rows(a: [Value], b: [Value], keys: Vec<SortKey>) -> Ordering {
+    for key in keys {
+        let x = a[key.position]
+        let y = b[key.position]
+        let order: Ordering = if x is .Null || y is .Null {
+            let nulls = compare_values(x, y, .Binary)
+            if key.nulls_first { nulls } else { nulls.reverse() }
+        } else {
+            let order = compare_values(x, y, key.collation)
+            if key.descending { order.reverse() } else { order }
+        }
+        if order != .Equal { return order }
+    }
+    .Equal
+}

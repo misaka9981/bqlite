@@ -154,6 +154,18 @@ class Writer:
         text += f" ORDER BY {', '.join(term + direction() for term in [*terms, 'rowid'])}"
         return text + self.rng.choice(["", " LIMIT 3", " LIMIT 5 OFFSET 2"])
 
+    def like(self):
+        """Texts and patterns whose parts almost fit."""
+        parts = ["a", "A", "b", "ab", " ", "é", "É", "北", "京", "😀", "1", ".", "%", "%", "%", "_", "_", "!", "!%", "!_", "北%"]
+        text = lambda most: "".join(self.rng.choice(parts) for _ in range(self.rng.randint(0, most)))
+        tests = []
+        for _ in range(6):
+            value = self.rng.choice([*COLUMNS, self.literal(), f"'{text(8)}'", f"'{text(8)}'", f"'{text(8)}'", f"{self.rng.choice(COLUMNS)} || '{text(3)}'"])
+            tests.append(f"{value} {self.rng.choice(['LIKE', 'LIKE', 'LIKE', 'NOT LIKE', 'GLOB'])} '{text(6)}'")
+            if "GLOB" not in tests[-1] and self.rng.random() < 0.5:
+                tests[-1] += f" ESCAPE {self.rng.choice(['NULL', *map(repr, '!!%_a北')])}"
+        return f"SELECT {', '.join(tests)} FROM {self.table}"
+
     def where(self):
         kind = self.rng.random()
         if self.indexes and kind < 0.15:
@@ -168,6 +180,8 @@ class Writer:
         return f" WHERE {self.expression(self.rng.randint(1, 5))}"
 
     def select(self):
+        if self.rng.random() < 0.05:
+            return self.like()
         if self.indexes and self.rng.random() < 0.6:
             return self.search()
         # Of equal values that look different, DISTINCT keeps the one that comes first, and an index can change which one that is.

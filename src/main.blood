@@ -565,18 +565,19 @@ fn Statement.reads_tables(statement: Statement) -> bool {
 /// Prints the rows while it reads them, so that a long table does not fill the memory.
 fn Shell.print_rows(mut shell: Shell, move plan: Plan) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let lines = std.bytes.Bytes.new()
+    let row: Vec<Value> = []
     loop {
-        let row = try { plan.next(mut shell.session.pager)? } catch {
+        let found = try { plan.next(mut row, mut shell.session.pager)? } catch {
             // The rows before the damaged one are good.
             e => { shell.print(lines.view_of())?; fail e }
         }
-        if row is .Some(row) { push_line(mut lines, row, shell.null_text) }
+        if found { push_line(mut lines, row, shell.null_text) }
         // One write for many short rows is faster than one for each.
-        if row.is_none() || lines.len() > 65536 {
+        if !found || lines.len() > 65536 {
             shell.print(lines.view_of())?
             lines = std.bytes.Bytes.new()
         }
-        if row.is_none() { return }
+        if !found { return }
     }
 }
 

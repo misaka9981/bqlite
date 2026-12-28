@@ -18,17 +18,18 @@ pub fn plan_select(catalog: Catalog, select: Select, now: std.time.DateTime) -> 
     p.finish(query.plan, [column.labels.clone() for column in query.parts[0]])
 }
 
-/// The next row, or `None` after the last one.
-pub fn Plan.next(mut plan: Plan, mut pager: Pager) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let .Some(row) = plan.top.next(mut pager, mut plan.queries, [])? else { return .None }
+/// Puts the next row into `row`. Returns false after the last one. See `Operator.next`.
+pub fn Plan.next(mut plan: Plan, mut row: Vec<Value>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !plan.top.next(mut row, mut pager, mut plan.queries, [])? { return false }
     for i in 0..plan.shown.len() { if plan.shown[i] is .Some(labels) { row[i] = labels.label_of(row[i], mut pager)? } }
-    .Some(row)
+    true
 }
 
 /// What EXPLAIN ANALYZE shows: it runs the query, and puts what really happened next to the estimates.
 pub fn Plan.analyzed_tree(mut plan: Plan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let (used, read) = (pager.pages_used, pager.pages_read)
-    while plan.next(mut pager)?.is_some() {}
+    let row: Vec<Value> = []
+    while plan.next(mut row, mut pager)? {}
     let pages = "pages used: ${pager.pages_used - used}, read from the file: ${pager.pages_read - read}\n"
     "${plan.tree(mut pager, "", true)?}$pages"
 }
@@ -292,7 +293,9 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
         if groups.sort_as(order.keys) { sorted = true }
         // If no other column is used, the smallest or largest value is all that matters.
         if p.scopes[top].used.len() == used_by_calls { groups.find_best(p.scopes[top].first) }
-        p.group(move steps, move groups, query.group_by)?.filter(having)
+        // The steps after the groups use the keys and what was bound last: HAVING, the result columns, and ORDER BY.
+        let after = p.scopes[top].used.view_of()[used_by_calls..].to_vec()
+        p.group(move steps, move groups, query.group_by, after)?.filter(having)
     } else {
         let (rows, in_order) = p.join_steps(move steps, order)?
         if in_order { sorted = true }
@@ -400,14 +403,23 @@ fn Groups.find_best(mut groups: Groups, first: u64) {
     groups.order = RowOrder { keys: [SortKey { position: at, collation: call.collation, descending: largest, nulls_first: !largest }], first_only: true, limit: .Some(1.0) }
 }
 
-/// The groups of the joined rows.
-fn Planner.group(p: Planner, move steps: Vec<JoinStep>, move groups: Groups, group_by: Vec<Expr>) -> Operator fails { Refused } {
+/// The groups of the joined rows. `used` has the positions of the values that the steps after this one use.
+fn Planner.group(p: Planner, move steps: Vec<JoinStep>, move groups: Groups, group_by: Vec<Expr>, used: Vec<u64>) -> Operator fails { Refused } {
     let Groups { keys, more, aggregates, width, label, order } = move groups
     let first = p.scopes[p.scopes.len() - 1].first
     let (plan, in_order) = p.join_steps(move steps, order)?
     if !more.is_empty() { plan = plan.extend(move more, commas(group_by)) }
-    if !keys.is_empty() && !in_order { plan = plan.sort([SortKey { position: key.position - first, ..key } for key in order.keys], width, commas(group_by)) }
-    plan.group(keys, aggregates, width, order.first_only && in_order, group_by, label)
+    let grouping = Grouping { keys, calls: aggregates, width, first_only: order.first_only && in_order, kept: [], order: [] }
+    if !grouping.keys.is_empty() && !in_order {
+        grouping.kept = [at for at in 0..width if used.contains(first + at) || (grouping.keys.view_of().any { key => key.position == at })]
+        for key in order.keys {
+            let place = grouping.kept.find_index { at => first + at == key.position }
+            // The rows are sorted by the keys of the groups, and all of them are kept.
+            assert place.is_some()
+            grouping.order.push(SortKey { position: place ?? 0, ..key })
+        }
+    }
+    plan.group(move grouping, group_by, label)
 }
 
 /// Collects the calls of aggregate functions in an expression. Those inside a query belong to that query.
@@ -441,6 +453,7 @@ fn Expr.push_aggregates(expr: Expr, mut calls: Vec<Expr>) {
 pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, indexing: Indexing, where: Option<Expr>) -> Operator fails { Refused } {
     p.scopes.push(Scope.new(0))
     let steps = p.steps_of(.Some(From { first: .Table { name: table.clone(), alias: alias.clone(), indexing: indexing.clone() }, joins: [] }), where)?
+    p.scopes[0].used.push(p.end() - 1)
     p.join_steps(move steps, RowOrder.any())?.0
 }
 

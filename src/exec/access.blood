@@ -42,7 +42,10 @@ struct Access {
     direction: Direction,
     /// Whether the rows come in the order that the query wants.
     in_order: bool,
-    /// Whether the index has all values that the query needs, so that the table is not read.
+    /// The positions of the columns that the query uses, from the smallest to the largest. The position after the last column is the
+    /// rowid. The scan reads only these values, and the others stay `Unread`.
+    uses: Vec<u64>,
+    /// Whether the index has all of them, so that the table is not read.
     covers: bool,
     /// The rows that this way finds, and how many of them fulfil all conditions. `TableSource.priced` sets both.
     estimate: Estimate,
@@ -80,6 +83,7 @@ fn TableSource.accesses(source: TableSource, first: u64, conditions: Vec<Conditi
     let limits = column_limits(schema, first, conditions)
     let rowid = first + schema.columns.len()
     let last = KeyColumn { at: rowid, part: KeyPart { collation: .Binary, descending: false } }
+    let uses = [at - first for at in first..rowid + 1 if used.contains(at)]
     let found = if source.forced.is_some() { [] } else { [access_by(.None, [last], schema, first, limits, order)] }
     for (index, where) in source.indexes {
         // An index with a WHERE has only some of the rows. The query must want no others.
@@ -87,9 +91,10 @@ fn TableSource.accesses(source: TableSource, first: u64, conditions: Vec<Conditi
         let parts = [KeyColumn { at: index.position(i, schema, first), part: index.tree.order[i] } for i in 0..index.columns.len()]
         parts.push(last)
         let access = access_by(.Some(index.clone()), parts, schema, first, limits, order)
-        access.covers = used.view_of().all { at => at < first || at > rowid || (parts.view_of().any { part => part.at == at }) }
+        access.covers = uses.view_of().all { at => parts.view_of().any { part => part.at == first + at } }
         if !access.equal.is_empty() || !access.range.is_empty() || access.in_order || access.covers || !where.is_empty() || source.forced.is_some() { found.push(access) }
     }
+    for access in mut found { access.uses = uses.clone() }
     found
 }
 
@@ -99,7 +104,7 @@ fn Index.position(index: Index, i: u64, schema: Schema, first: u64) -> u64 { if 
 /// This way to read the table, with all limits that it can use.
 fn access_by(move index: Option<Index>, parts: Vec<KeyColumn>, schema: Schema, first: u64, limits: Vec<ColumnLimit>, order: RowOrder) -> Access {
     let rowid = first + schema.columns.len()
-    let access = Access { index, parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, covers: false, estimate: Estimate.new(1.0, 0.0), left: 1.0 }
+    let access = Access { index, parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, uses: [], covers: false, estimate: Estimate.new(1.0, 0.0), left: 1.0 }
     for part in parts {
         // Another collation has another order, so the rows with equal texts would not stand together. Rowids have no texts.
         let fitting = [limit.clone() for limit in limits if limit.at == part.at && (part.at == rowid || limit.rule.collation == part.part.collation)]

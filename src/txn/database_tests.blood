@@ -92,6 +92,11 @@ test "a commit in between is a conflict only if it touches something that was re
         ("SELECT count(*) FROM people WHERE age > 40", "DELETE FROM people WHERE age = 40", ""),
         ("SELECT count(*) FROM people WHERE age > 40", "UPDATE people SET name = 'x' WHERE id = 9", ""),
         ("SELECT count(*), max(name) FROM people", "DELETE FROM people WHERE id = 9", "deleted row 9 of people, and this transaction had read all rows of people"),
+        // To count the rows, nothing is read but how many there are. That is an answer about all of them, also about the empty places.
+        ("SELECT count(*) FROM people NOT INDEXED", "INSERT INTO people(name) VALUES ('Dan')", "had read all rows of people"),
+        ("SELECT count(*) FROM people NOT INDEXED", "DELETE FROM people WHERE id = 1", "deleted row 1 of people, and this transaction had read all rows of people"),
+        ("SELECT count(*) FROM people INDEXED BY by_age", "INSERT INTO people(name) VALUES ('Dan')", "had read all entries of the index by_age"),
+        ("SELECT count(*) FROM people INDEXED BY by_age", "UPDATE people SET name = 'x' WHERE id = 9", ""),
         // Two new rows without a rowid get different ones. The same given rowid is a conflict.
         ("INSERT INTO people(name) VALUES ('Dan')", "INSERT INTO people(name) VALUES ('Eve')", ""),
         ("INSERT INTO people(id) VALUES (20)", "INSERT INTO people(id) VALUES (20)", "had read row 20"),

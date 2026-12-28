@@ -128,6 +128,9 @@ pub fn Page.cell(page: Page, i: u64) -> Cell fails { Refused } {
 /// How many overflow pages the record of the cell has.
 pub fn Cell.overflow_pages(cell: Cell, usable: u64) -> u64 { (cell.size - (cell.record_end - cell.record) + usable - 5) / (usable - 4) }
 
+/// Whether the page has the whole record, so that it needs no overflow page.
+pub fn Cell.is_whole(cell: Cell) -> bool { cell.record_end - cell.record == cell.size }
+
 /// The record of a cell that `cell` returned, or the first part of a long one.
 pub fn Page.record(page: Page, cell: Cell) -> [u8] { page.bytes.view_range(cell.record, cell.record_end) }
 

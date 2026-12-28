@@ -79,7 +79,7 @@ fn Batch.add(mut batch: Batch, entry: Vec<Value>) {
     batch.highest = std.num.max(batch.highest, rowid)
     let from = batch.records.len()
     batch.records.push_bytes(encode_record(entry))
-    batch.items.push(Item { rank: rank_of(entry[0], part_of(batch.tree.order, 0)), from, to: batch.records.len() })
+    batch.items.push(Item { rank: rank_in(entry[0], part_of(batch.tree.order, 0)), from, to: batch.records.len() })
 }
 
 fn Waiting.is_full(w: Waiting) -> bool {
@@ -159,37 +159,10 @@ fn hash_of(key: [Value], order: [KeyPart]) -> u64 {
     std.hash.wyhash(bytes, 0)
 }
 
-// --- The order of a batch ---
-
-/// A number that sorts most entries without a look at their records. An entry with a smaller rank comes first. If two ranks are equal,
-/// the records decide.
-///
-///   rank: | 2 bits: NULL, number, text, or blob | the first 62 bits of the value |
-fn rank_of(v: Value, part: KeyPart) -> u64 {
-    let start: u64 = match v {
-        .Null => 0,
-        // A large integer can become the same number as the next one, but never a larger one.
-        .Integer(n) => rank_of_real(n.to_f64()),
-        .Real(r) => rank_of_real(r),
-        .Text(text) => first_bytes(match part.collation { .Binary => text, .NoCase => std.text.ascii_lower_str(text), .Rtrim => text[..end_without_spaces(text)] }),
-        .Blob(bytes) => first_bytes(bytes),
-    }
-    let rank = rank(v) << 62 | start >> 2
+/// Where an entry stands, as far as its first value says it.
+fn rank_in(v: Value, part: KeyPart) -> u64 {
+    let rank = rank_of(v, part.collation)
     if part.descending { std.u64.MAX - rank } else { rank }
-}
-
-/// The bits of a real, changed so that they have the order of the numbers.
-fn rank_of_real(r: f64) -> u64 {
-    // -0.0 equals 0.0, but it has other bits.
-    let bits = (if r == 0.0 { 0.0 } else { r }).to_bits()
-    if bits >> 63 == 1 { std.u64.MAX - bits } else { bits | 1 << 63 }
-}
-
-fn first_bytes(bytes: [u8]) -> u64 {
-    if bytes.len() >= 8 { return std.bytes.load_u64_be(bytes, 0) }
-    let found: u64 = 0
-    for i in 0..8 { found = found << 8 | if i < bytes.len() { bytes[i].to_u64() } else { 0 } }
-    found
 }
 
 // --- Into the pages ---

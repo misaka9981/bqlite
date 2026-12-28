@@ -208,7 +208,7 @@ fn Writer.children(w: Writer, mut pager: Pager, key: ForeignKey, parent: Row) ->
     let rows = table.rows(mut pager, from, to, .Forward)?
     while rows.next(mut pager, table.schema)? is .Some(row) {
         let matches = true
-        for i in 0..key.columns.len() { matches = matches && truth_of(compare(.Equal, wanted[i].clone(), row.values[key.columns[i]].clone(), key.rules[i])) == .Some(true) }
+        for i in 0..key.columns.len() { matches = matches && truth_of(compare(.Equal, wanted[i], row.values[key.columns[i]], key.rules[i])) == .Some(true) }
         if matches { found.push(row.rowid) }
     }
     found

@@ -18,7 +18,11 @@ pub struct Row {
 }
 
 /// Reads the rows of a table one at a time, in rowid order or backward.
-pub struct Rows { cursor: Cursor }
+pub struct Rows {
+    cursor: Cursor,
+    /// The positions of the values that the caller uses, from the smallest to the largest. See `Schema.read_record`.
+    wanted: Vec<u64>,
+}
 
 /// One row of the list on page 1. Tables, indexes, triggers, and views are all listed there.
 pub struct Listed {
@@ -215,33 +219,68 @@ fn Catalog.stored_schema(catalog: Catalog, sql: str) -> Schema fails { Refused }
 
 /// The rows with rowids `from` to `to`, both included.
 pub fn Table.rows(table: Table, mut pager: Pager, from: i64, to: i64, direction: Direction) -> Rows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    Rows { cursor: table.tree.rows(mut pager, from, to, direction)? }
+    Rows { cursor: table.tree.rows(mut pager, from, to, direction)?, wanted: table.schema.all_columns() }
 }
+
+fn Schema.all_columns(schema: Schema) -> Vec<u64> { [i for i in 0..schema.columns.len()] }
 
 /// The next row, or `None` after the last one. Its values are as the schema of the table says.
 pub fn Rows.next(mut rows: Rows, mut pager: Pager, schema: Schema) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let .Some(raw) = rows.cursor.next(mut pager)? else { return .None }
-    let values = decode_record(raw.record)?
-    values.truncate(schema.columns.len())
-    // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest has the default value.
-    while values.len() < schema.columns.len() {
-        let column = schema.columns[values.len()]
-        let .Some(value) = column.plain_default() else { fail Refused { reason: "bqlite cannot compute the default value of ${schema.name}.${column.name}" } }
-        values.push(value)
+    let values = unread(schema.columns.len())
+    let .Some(rowid) = rows.read_next(mut pager, schema, mut values)? else { return .None }
+    .Some(Row { rowid, values })
+}
+
+/// Reads the wanted values of the next row into `values`, and returns its rowid. `None` after the last row.
+fn Rows.read_next(mut rows: Rows, mut pager: Pager, schema: Schema, mut values: Vec<Value>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(cell) = rows.cursor.next_cell(mut pager)? else { return .None }
+    let page = rows.cursor.page()
+    if cell.is_whole() {
+        schema.read_record(cell.rowid, page.record(cell), rows.wanted, mut values)?
+    } else {
+        schema.read_record(cell.rowid, pager.whole_record(page, cell)?, rows.wanted, mut values)?
     }
-    for i in 0..values.len() { values[i] = schema.columns[i].loaded(std.mem.replace(mut values[i], .Null)) }
-    if schema.rowid_column is .Some(i) { values[i] = .Integer(raw.rowid) }
-    .Some(Row { rowid: raw.rowid, values })
+    .Some(cell.rowid)
 }
 
 /// The row with this rowid.
 pub fn Table.find_row(table: Table, mut pager: Pager, rowid: i64) -> Option<Row> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let rows = table.rows(mut pager, rowid, rowid, .Forward)?
-    rows.next(mut pager, table.schema)?
+    let values = unread(table.schema.columns.len())
+    if table.read_row(mut pager, rowid, table.schema.all_columns(), mut values)? { .Some(Row { rowid, values }) } else { .None }
+}
+
+/// Reads the wanted values of the row with this rowid into `values`. Returns false if there is no such row.
+fn Table.read_row(table: Table, mut pager: Pager, rowid: i64, wanted: [u64], mut values: Vec<Value>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some((number, cell)) = table.tree.find(mut pager, rowid)? else { return false }
+    let page = pager.tree_page(number)?
+    if cell.is_whole() {
+        table.schema.read_record(rowid, page.record(cell), wanted, mut values)?
+    } else {
+        // Reading the other pages of the row can push this one out of the memory.
+        let copy = page.to_owned()
+        table.schema.read_record(rowid, pager.whole_record(copy, cell)?, wanted, mut values)?
+    }
+    true
+}
+
+/// Puts the values of a row that the caller wants into `values`, as the schema of the table says. `wanted` has their positions, from the
+/// smallest to the largest. The position after the last column is the rowid. A row that is damaged somewhere else is refused too.
+fn Schema.read_record(schema: Schema, rowid: i64, record: [u8], wanted: [u64], mut values: Vec<Value>) fails { Refused } {
+    let count = schema.columns.len()
+    let stored = decode_wanted(record, wanted, mut values)?
+    // `ALTER TABLE ADD COLUMN` in sqlite3 does not touch old rows, so they are short. The rest has the default value.
+    for i in stored..count {
+        let .Some(value) = schema.columns[i].plain_default() else { fail Refused { reason: "bqlite cannot compute the default value of ${schema.name}.${schema.columns[i].name}" } }
+        if (wanted.any { at => at == i }) { values[i] = value }
+    }
+    for at in wanted {
+        if at == count || schema.rowid_column == .Some(at) { values[at] = .Integer(rowid); continue }
+        if values[at] is .Integer(n) && schema.columns[at].affinity == .Real { values[at] = .Real(n.to_f64()) }
+    }
 }
 
 /// Whether there is a row with this rowid. This does not read the row.
-pub fn Table.has_row(table: Table, mut pager: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } { table.tree.has(mut pager, rowid)? }
+pub fn Table.has_row(table: Table, mut pager: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } { table.tree.find(mut pager, rowid)?.is_some() }
 
 /// The rowid for a new row that does not say which one it wants.
 pub fn Table.next_rowid(table: Table, mut pager: Pager) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

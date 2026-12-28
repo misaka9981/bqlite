@@ -64,7 +64,7 @@ fn compare_texts(x: [u8], y: [u8], collation: Collation) -> Ordering {
 }
 
 fn rank(v: Value) -> u64 {
-    match v { .Null => 0, .Integer(_) | .Real(_) => 1, .Text(_) => 2, .Blob(_) => 3 }
+    match v { .Null => 0, .Integer(_) | .Real(_) => 1, .Text(_) => 2, .Blob(_) => 3, .Unread => { assert false; 4 } }
 }
 
 fn compare_reals(x: f64, y: f64) -> Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } }
@@ -82,6 +82,36 @@ fn end_without_spaces(text: [u8]) -> u64 {
     let end = text.len()
     while end > 0 && text[end - 1] == ' ' { end -= 1 }
     end
+}
+
+/// A number that sorts most values without a look at the values themselves. A value with a smaller rank comes first. If two ranks are
+/// equal, the values decide.
+///
+///   rank: | 2 bits: NULL, number, text, or blob | the first 62 bits of the value |
+pub fn rank_of(v: Value, collation: Collation) -> u64 {
+    let start: u64 = match v {
+        .Null | .Unread => 0,
+        // A large integer can become the same number as the next one, but never a larger one.
+        .Integer(n) => rank_of_real(n.to_f64()),
+        .Real(r) => rank_of_real(r),
+        .Text(text) => first_bytes(match collation { .Binary => text, .NoCase => std.text.ascii_lower_str(text), .Rtrim => text[..end_without_spaces(text)] }),
+        .Blob(bytes) => first_bytes(bytes),
+    }
+    rank(v) << 62 | start >> 2
+}
+
+/// The bits of a real, changed so that they have the order of the numbers.
+fn rank_of_real(r: f64) -> u64 {
+    // -0.0 equals 0.0, but it has other bits.
+    let bits = (if r == 0.0 { 0.0 } else { r }).to_bits()
+    if bits >> 63 == 1 { std.u64.MAX - bits } else { bits | 1 << 63 }
+}
+
+fn first_bytes(bytes: [u8]) -> u64 {
+    if bytes.len() >= 8 { return std.bytes.load_u64_be(bytes, 0) }
+    let found: u64 = 0
+    for i in 0..8 { found = found << 8 | if i < bytes.len() { bytes[i].to_u64() } else { 0 } }
+    found
 }
 
 /// Appends bytes that are the same for two values if the values are equal, and only then. For a set of values that were seen.
@@ -109,6 +139,7 @@ pub fn push_key(mut key: std.bytes.Bytes, v: Value, collation: Collation) {
             push_varint(mut key, bytes.len())
             key.push_bytes(bytes)
         }
+        .Unread => assert false,
     }
 }
 

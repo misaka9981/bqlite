@@ -13,7 +13,7 @@ priv fn run_again(mut db: Pager, mut known: Known, sql: str, joins: TestJoins) -
     let .Some(statement) = parse(sql)? else { return [] }
     let printed = std.bytes.Bytes.new()
     match plan_statement(mut db, mut known, statement, whole_second(std.time.Timestamp { ns: 1000000000000000001 }), joins)? {
-        .Print(plan) => { while plan.next(mut db)? is .Some(row) { push_line(mut printed, row, "NULL") } }
+        .Print(plan) => { let row: Vec<Value> = []; while plan.next(mut row, mut db)? { push_line(mut printed, row, "NULL") } }
         .Insert(insert) => if run_plain_insert(mut db, mut known, insert)? is .Some(reason) { fail Refused { reason } },
         .Change(change) => if run_change(mut db, move change)? is .Some(reason) { fail Refused { reason } },
         .Explain(text) => printed.push_str(text),

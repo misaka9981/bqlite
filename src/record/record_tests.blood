@@ -72,6 +72,35 @@ test "the header size counts its own bytes" {
     }
 }
 
+/// Reading some values must find the same damage as reading all of them.
+test "decode_wanted reads what decode_record reads, and refuses the same records" {
+    let refused: u64 = 0
+    for seed in 0..3000 {
+        let rng = std.rand.seeded(seed)
+        let values: Vec<Value> = [match rng.below(6) {
+            0 => .Null,
+            1 => .Integer(rng.next().cast_signed() >> rng.below(64).to_i64()),
+            2 => .Real(rng.below(9).to_f64() / 4.0),
+            3 => .Blob(std.rand.stream_bytes(rng.next(), rng.below(5))),
+            4 => .Text("é".repeat(rng.below(70))),
+            _ => .Text("ab".repeat(rng.below(5))),
+        } for _ in 0..rng.below(6)]
+        let record = encode_record(values).into_vec()
+        if seed % 2 == 1 { for _ in 0..1 + rng.below(2) { record[rng.below(record.len())] = rng.below(256).to_u8() } }
+        let wanted = [at for at in 0..8u64 if rng.below(2) == 0]
+        // The texts that are there already must not show through.
+        let row = [if rng.below(2) == 0 { Value.Unread } else { Value.Text("old") } for _ in 0..8]
+        let before = row.clone()
+        let all: Option<Vec<Value>> = try { .Some(decode_record(record)?) } catch { Refused { .. } => .None }
+        let count: Option<u64> = try { .Some(decode_wanted(record, wanted, mut row)?) } catch { Refused { .. } => .None }
+        assert count.is_some() == all.is_some()
+        let .Some(all) = all else { refused += 1; continue }
+        assert count == .Some(all.len())
+        for at in 0..8u64 { assert row[at] == if wanted.contains(at) && at < all.len() { all[at] } else { before[at] } }
+    }
+    assert refused > 500
+}
+
 test "a damaged record is refused" {
     let good = encode_record([.Integer(300), .Text("北京")])
     for len in 0..good.len() { assert refuses(good.view_of()[..len]) }
