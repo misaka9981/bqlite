@@ -11,11 +11,15 @@ pub struct Bound {
     /// From the word COLLATE. It wins over the collation of a column.
     chosen: Option<Collation>,
     declared: Option<Collation>,
+    /// The enum, if the value is the number of one of its labels. See enums.blood.
+    labels: Option<EnumType>,
+    /// The position in the SQL text, if this is a text in quotes. It can still become a label.
+    literal: Option<u64>,
 }
 
 /// A formula without affinity and collation, like most formulas.
 fn plain(move formula: Formula, parts: [Bound]) -> Bound {
-    let bound = Bound { formula, affinity: .None, chosen: .None, declared: .None }
+    let bound = Bound { formula, affinity: .None, chosen: .None, declared: .None, labels: .None, literal: .None }
     // A COLLATE inside counts for the whole expression. The leftmost one wins.
     for part in parts { if bound.chosen.is_none() { bound.chosen = part.chosen } }
     bound
@@ -39,48 +43,65 @@ pub fn Planner.bind_all(mut p: Planner, exprs: Vec<Expr>) -> Vec<Bound> fails { 
 /// Finds the meaning of an expression in the current scope.
 pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
     match expr {
-        .Literal(value) => plain(.Constant(value.clone()), []),
+        .Literal { value, at } => Bound { literal: at, ..plain(.Constant(value.clone()), []) },
         // -0.0 is a number of its own, and not 0 - 0.0.
-        .Unary { op: .Negate, operand: .Literal(.Real(r)) } => plain(.Constant(.Real(-r)), []),
+        .Unary { op: .Negate, operand: .Literal { value: .Real(r), .. } } => plain(.Constant(.Real(-r)), []),
         .Column { table, name } => p.bind_name(table, name)?,
         .Collate { value, collation } => {
             let bound = p.bind(value)?
+            no_enum(bound, expr)?
             bound.chosen = .Some(collation_named(collation.text)?)
             bound
         }
         .Unary { op, operand } => {
-            let inner = p.bind(operand)?
+            let inner = if op == .Not { p.bind_truth(operand)? } else { p.bind(operand)? }
+            no_enum(inner, expr)?
             let declared: Option<Collation> = if op == .Plus { inner.declared } else { .None }
             let bound = plain(.Unary { op, operand: inner.formula.clone() }, [inner])
             bound.declared = declared
             bound
         }
         .Binary { op: .Is, left, right } if p.is_truth(right).is_some() => {
-            let value = p.bind(left)?
+            let value = p.bind_truth(left)?
             plain(.IsTruth { value: value.formula.clone(), truth: p.is_truth(right) == .Some(true) }, [value])
         }
         .Binary { op, left, right } => {
-            let (a, b) = (p.bind(left)?, p.bind(right)?)
-            let (left, right) = (a.formula.clone(), b.formula.clone())
-            plain(match op {
-                .Is | .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => .Compare { op, left, right, rule: rule_for(a, b) },
-                _ => .Binary { op, left, right },
-            }, [a, b])
+            let sides: Vec<Bound> = if op == .And || op == .Or { [p.bind_truth(left)?, p.bind_truth(right)?] } else { [p.bind(left)?, p.bind(right)?] }
+            let compares = op.compares()
+            if compares {
+                let _ = p.same_type(mut sides, expr)?
+            } else if op == .Concat {
+                sides = [sides[0].with_label(), sides[1].with_label()]
+            } else {
+                for side in sides { no_enum(side, expr)? }
+            }
+            let (left, right) = (sides[0].formula.clone(), sides[1].formula.clone())
+            plain(if compares { .Compare { op, left, right, rule: rule_for(sides[0], sides[1]) } } else { .Binary { op, left, right } }, sides)
         }
         // SQLite turns these two into function calls with the pattern first.
         .Like { value, pattern, escape } => {
             let arguments: Vec<Bound> = [p.bind(pattern)?, p.bind(value)?]
             if escape is .Some(escape) { arguments.push(p.bind(escape)?) }
+            for argument in arguments { no_enum(argument, expr)? }
             call_of(.Like, arguments)
         }
-        .Glob { value, pattern } => call_of(.Glob, [p.bind(pattern)?, p.bind(value)?]),
+        .Glob { value, pattern } => {
+            let arguments: Vec<Bound> = [p.bind(pattern)?, p.bind(value)?]
+            for argument in arguments { no_enum(argument, expr)? }
+            call_of(.Glob, arguments)
+        }
         .Between { value, low, high } => {
-            let (v, a, b) = (p.bind(value)?, p.bind(low)?, p.bind(high)?)
-            plain(.Between { value: v.formula.clone(), low: a.formula.clone(), high: b.formula.clone(), low_rule: rule_for(v, a), high_rule: rule_for(v, b) }, [v, a, b])
+            let parts: Vec<Bound> = [p.bind(value)?, p.bind(low)?, p.bind(high)?]
+            let _ = p.same_type(mut parts, expr)?
+            let (low_rule, high_rule) = (rule_for(parts[0], parts[1]), rule_for(parts[0], parts[2]))
+            plain(.Between { value: parts[0].formula.clone(), low: parts[1].formula.clone(), high: parts[2].formula.clone(), low_rule, high_rule }, parts)
         }
         .InList { value, list } => {
-            let v = p.bind(value)?
-            let items = p.bind_all(list)?
+            let items: Vec<Bound> = [p.bind(value)?]
+            for item in p.bind_all(list)? { items.push(item.clone()) }
+            let _ = p.same_type(mut items, expr)?
+            let v = items[0].clone()
+            items = items.view_of()[1..].to_vec()
             // As in SQLite, `x IN (5)` is `x = 5`, so the collation of the one constant counts. Else only the left side decides.
             if items.len() == 1 && items[0].formula.is_constant() {
                 items[0].affinity = .None
@@ -92,27 +113,40 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             bound
         }
         .Case { base, branches, otherwise } => {
-            let parts: Vec<Bound> = []
-            if base is .Some(e) { parts.push(p.bind(e)?) }
-            let ready: Vec<CaseBranch> = []
+            // With a base, it is compared with each `when`, so it comes last here. The results are of one type too.
+            let (whens, results): (Vec<Bound>, Vec<Bound>) = ([], [])
             for branch in branches {
-                let (when, then) = (p.bind(branch.when)?, p.bind(branch.then)?)
-                let rule = if base.is_some() { rule_for(parts[0], when) } else { Rule { affinity: .Blob, collation: .Binary } }
-                ready.push(CaseBranch { when: when.formula.clone(), rule, then: then.formula.clone() })
-                parts.push(when)
-                parts.push(then)
+                whens.push(if base.is_some() { p.bind(branch.when)? } else { p.bind_truth(branch.when)? })
+                results.push(p.bind(branch.then)?)
             }
-            let last: Option<Formula> = .None
-            if otherwise is .Some(e) {
-                parts.push(p.bind(e)?)
-                last = .Some(parts[parts.len() - 1].formula.clone())
+            if otherwise is .Some(e) { results.push(p.bind(e)?) }
+            if base is .Some(e) {
+                whens.push(p.bind(e)?)
+                let _ = p.same_type(mut whens, expr)?
             }
-            let first: Option<Formula> = if base.is_some() { .Some(parts[0].formula.clone()) } else { .None }
-            plain(.Case { base: first, branches: ready, otherwise: last }, parts)
+            let labels = p.same_type(mut results, expr)?
+
+            let count = branches.len()
+            let parts: Vec<Bound> = []
+            if base.is_some() { parts.push(whens[count].clone()) }
+            let ready: Vec<CaseBranch> = []
+            for i in 0..count {
+                let rule = if base.is_some() { rule_for(whens[count], whens[i]) } else { Rule { affinity: .Blob, collation: .Binary } }
+                ready.push(CaseBranch { when: whens[i].formula.clone(), rule, then: results[i].formula.clone() })
+                parts.push(whens[i].clone())
+                parts.push(results[i].clone())
+            }
+            if otherwise.is_some() { parts.push(results[count].clone()) }
+            let first: Option<Formula> = if base.is_some() { .Some(whens[count].formula.clone()) } else { .None }
+            let last: Option<Formula> = if otherwise.is_some() { .Some(results[count].formula.clone()) } else { .None }
+            Bound { labels, ..plain(.Case { base: first, branches: ready, otherwise: last }, parts) }
         }
         .Cast { value, type_name } => {
             let inner = p.bind(value)?
+            if !p.as_sqlite3 && p.catalog.type_in(type_name)? is .Some((wanted, _)) { return p.cast_to(inner, wanted, expr)? }
             let affinity = affinity_of(type_name)
+            if affinity == .Text { inner = inner.with_label() }
+            no_enum(inner, expr)?
             let declared = inner.declared
             let bound = plain(.Cast { value: inner.formula.clone(), affinity }, [inner])
             bound.affinity = .Some(affinity)
@@ -132,14 +166,20 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
                 fail Refused { reason: "misuse of aggregate function $word(). It needs a group of rows, so it can stand only in the result columns, in HAVING, or in ORDER BY of the query that reads the rows" }
             }
             if distinct { fail Refused { reason: "DISTINCT is only for aggregate functions, and $word is not one" } }
+            // `iif(a, b, c, d, e)` is `CASE WHEN a THEN b WHEN c THEN d ELSE e END`.
+            if (word == "iif" || word == "if") && arguments.len() >= 2 {
+                let branches = [Branch { when: arguments[2 * i].clone(), then: arguments[2 * i + 1].clone() } for i in 0..arguments.len() / 2]
+                return p.bind(.Case { base: .None, branches, otherwise: if arguments.len() % 2 == 1 { .Some(arguments[arguments.len() - 1].clone()) } else { .None } })?
+            }
+            let function = function_named(word, arguments.len())?
             let bound = p.bind_all(arguments)?
-            if (word == "iif" || word == "if") && arguments.len() >= 2 { return condition_call(bound) }
-            call_of(function_named(word, arguments.len())?, bound)
+            let labels = p.enum_arguments(function, mut bound, expr)?
+            Bound { labels, ..call_of(function, bound) }
         }
         .Subquery(select) => {
             let (query, column) = p.one_column(select)?
             // As in SQLite, the value keeps the affinity of the column, but not its collation.
-            Bound { formula: p.subquery(move query, .Value, "$select"), affinity: column.affinity, chosen: .None, declared: .None }
+            Bound { affinity: column.affinity, labels: column.labels, ..plain(p.subquery(move query, .Value, "$select"), []) }
         }
         .Exists(select) => {
             let query = p.query(select)?
@@ -148,7 +188,10 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
         .InSelect { value, select } => {
             let v = p.bind(value)?
             let (query, column) = p.one_column(select)?
-            let rule = rule_for(v, column)
+            let sides: Vec<Bound> = [v, column]
+            let _ = p.same_type(mut sides, expr)?
+            v = sides[0].clone()
+            let rule = rule_for(v, sides[1])
             let .Subquery { number, correlated } = p.subquery(move query, .In(rule), "$select") else { return v }
             plain(.InSubquery { value: v.formula.clone(), number, correlated, rule }, [v])
         }
@@ -167,7 +210,8 @@ fn Planner.one_column(mut p: Planner, select: Select) -> (QueryPlan, Bound) fail
     // Of the parts of a UNION, SQLite takes the column of the last one here.
     let columns = query.parts[query.parts.len() - 1].clone()
     if columns.len() != 1 { fail Refused { reason: "a query inside an expression must have 1 column, but this one has ${columns.len()}" } }
-    (query, columns[0].clone())
+    // A text in quotes is a label only next to an enum, and not inside a query there.
+    (query, Bound { literal: .None, ..columns[0].clone() })
 }
 
 fn call_of(function: Function, arguments: Vec<Bound>) -> Bound {
@@ -177,14 +221,4 @@ fn call_of(function: Function, arguments: Vec<Bound>) -> Bound {
         if argument.chosen.is_some() || argument.declared.is_some() { collation = argument.collation(); break }
     }
     plain(.Call { function, arguments: [argument.formula.clone() for argument in arguments], collation }, arguments)
-}
-
-/// `iif(a, b, c, d, e)` is `CASE WHEN a THEN b WHEN c THEN d ELSE e END`.
-fn condition_call(arguments: Vec<Bound>) -> Bound {
-    let branches: Vec<CaseBranch> = []
-    for i in 0..arguments.len() / 2 {
-        branches.push(CaseBranch { when: arguments[2 * i].formula.clone(), rule: Rule { affinity: .Blob, collation: .Binary }, then: arguments[2 * i + 1].formula.clone() })
-    }
-    let otherwise: Option<Formula> = if arguments.len() % 2 == 1 { .Some(arguments[arguments.len() - 1].formula.clone()) } else { .None }
-    plain(.Case { base: .None, branches, otherwise }, arguments)
 }

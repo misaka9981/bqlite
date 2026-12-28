@@ -1,0 +1,194 @@
+namespace bqlite
+
+// CREATE TYPE, CREATE DOMAIN, ALTER TYPE, and DROP TYPE, and the CREATE statements of tables that use such types.
+//
+// sqlite3 checks every CHECK and the WHERE of every index, but it does not know the labels. With `CHECK (s <> 'small')` in
+// the file, it would compare a number with a text. So the file gets numbers:
+//
+//   CREATE TABLE shirts(s size DEFAULT 'small' CHECK (s <> 'large'))
+//   CREATE TABLE shirts(s size INTEGER DEFAULT 1 CONSTRAINT "s <> 'large'" CHECK (s <> 3))
+//
+// The name of the constraint keeps the text of the user for messages. Then the new text is read again as sqlite3 reads it.
+// If its formulas are not those that the user meant, the statement is refused.
+
+// --- The four statements ---
+
+fn Planner.plan_type_change(mut p: Planner, statement: Statement) -> ChangePlan fails { Refused } {
+    match statement {
+        .CreateEnum { name, labels } => {
+            p.catalog.check_new_type(name, "INTEGER")?
+            for i in 0..labels.len() { if labels.find_index({ label => label == labels[i] }) != .Some(i) { fail Refused { reason: "the label ${quoted(labels[i], "'")} is in the list twice" } } }
+            without_rows("create the type ${name.text}", .AddType([[.Text(name.text.clone()), .Integer(i.to_i64() + 1), .Text(labels[i].clone())] for i in 0..labels.len()]))
+        }
+        .CreateDomain(domain) => {
+            if !BASES.split(", ").contains(std.text.ascii_upper_str(domain.base)) {
+                fail Refused { reason: "a domain cannot have the base ${domain.base}. Use one of $BASES, and write other rules as a CHECK, such as CHECK (length(VALUE) <= 10)" }
+            }
+            p.catalog.check_new_type(domain.name, domain.base)?
+            let _ = p.domain_default(domain)?
+            let checks = p.domain_checks(domain)?
+            p.as_sqlite3 = true
+            let read_again = p.domain_checks(domain)?
+            for i in 0..checks.len() { if checks[i].condition != read_again[i].condition { fail Refused { reason: "a CHECK of a domain cannot use another type of the user: ${checks[i].name}" } } }
+            without_rows("create the domain ${domain.name.text}", .AddType([[.Text(domain.name.text.clone()), .Null, .Text(domain.sql.clone())]]))
+        }
+        .AddLabel { name, label, if_not_exists } => {
+            let labels = match p.catalog.find_type(name.text)? {
+                .Some(.Enum(labels)) => labels,
+                .Some(.Domain(_)) => fail Refused { reason: "${name.text} is a domain, and only an enum has labels" },
+                .None => fail no_type(name),
+            }
+            if labels.labels.contains(label) {
+                if if_not_exists { return without_rows("nothing to add", .Nothing) }
+                fail Refused { reason: "the type ${labels.name} has the label ${quoted(label, "'")} already" }
+            }
+            without_rows("add a label to the type ${labels.name}", .AddType([[.Text(labels.name.clone()), .Integer(labels.labels.len().to_i64() + 1), .Text(label.clone())]]))
+        }
+        .DropType { name, if_exists, only_domain } => {
+            let .Some(found) = p.catalog.find_type(name.text)? else {
+                if if_exists { return without_rows("nothing to drop", .Nothing) }
+                fail no_type(name)
+            }
+            if only_domain && found is .Enum(_) { fail Refused { reason: "${name.text} is an enum and not a domain. Use DROP TYPE" } }
+            if p.catalog.column_of_type(name.text, found.base())? is .Some(column) { fail Refused { reason: "cannot drop the type ${name.text}, because the column $column uses it. Drop that table first" } }
+            without_rows("drop the type ${name.text}", .DropType(name.text.clone()))
+        }
+        _ => fail Refused { reason: "this statement changes no type" },
+    }
+}
+
+fn no_type(name: Name) -> Refused { Refused { reason: "there is no type ${name.text}. CREATE TYPE and CREATE DOMAIN make one" } }
+
+// --- What the file gets ---
+
+/// Checks a new table, and returns the statement that means the same to bqlite and to sqlite3.
+/// The parent of a foreign key may come later.
+fn Planner.stored_table(mut p: Planner, create: CreateTable) -> CreateTable fails { Refused } {
+    let schema = schema_of(create)?
+    let _ = p.rules(schema, [])?
+    for rule in create.foreign_keys() { let _ = rule.columns_in(schema)? }
+    if p.catalog.types.is_empty() { return create.clone() }
+
+    // The positions in a stored text begin with its own first letter.
+    let first = parsed_table(create.sql)?
+    let bases: Vec<Edit> = []
+    for def in first.columns {
+        let known = p.catalog.type_in(def.type_name)?
+        if known is .Some((found, false)) { bases.push(Edit { from: def.type_end - def.type_name.len(), to: def.type_end, text: "${split_type(def.type_name).0} ${found.base()}" }) }
+        if known.is_none() && p.catalog.find_type(split_type(def.type_name).0)?.is_some() { fail Refused { reason: "the column ${def.name.text} has the type ${def.type_name}, but ${split_type(def.type_name).0} is a type of the user and stands alone" } }
+    }
+    let named = parsed_table(edited(create.sql, bases))?
+    let typed = p.catalog.schema_of(named)?
+    for i in 0..typed.columns.len() {
+        if typed.enum_of(i).is_some() && (named.columns[i].constraints.view_of().any { rule => rule is .Collate(_) }) { fail Refused { reason: "the column ${typed.columns[i].name} is an enum and has the order of its labels, so it cannot have a COLLATE" } }
+    }
+
+    for rule in named.foreign_keys() { p.check_key_types(typed, rule)? }
+
+    let (meant, numbers) = p.conditions_of(typed, false)?
+    let edits = [label_edit(named.sql, change) for change in numbers]
+    if (typed.checks.view_of().any { check => numbers.view_of().any { change => change.0 > check.from && change.0 < check.to } }) {
+        // Without a name, a CHECK has its text as a name. With a number in it, nobody would know it again. In SQLite, a name also
+        // counts for all rules after it in the same column, so if one CHECK gets a name, all others need one.
+        for check in typed.checks { if !check.has_name { edits.push(Edit { from: check.from, to: check.from, text: "CONSTRAINT ${quoted(check.name, "\"")} " }) } }
+    }
+    let stored = parsed_table(edited(named.sql, edits))?
+    let (found, _) = p.conditions_of(p.catalog.schema_of(stored)?, true)?
+    for i in 0..meant.len() { if meant[i].1 != found[i].1 { fail reads_another(meant[i].0) } }
+    stored.if_not_exists = create.if_not_exists
+    stored
+}
+
+/// Refuses a foreign key between an enum and something else, because equal numbers would not mean equal values. If the parent
+/// does not exist yet, `Writer.foreign_key` finds this out before the first row.
+fn Planner.check_key_types(p: Planner, child: Schema, rule: KeyRule) fails { Refused } {
+    let name = rule.references.table.text
+    let parent = if std.text.eq_ignore_ascii_case(name, child.name) { child.clone() } else if p.catalog.find(name)? is .Some(table) { table.schema } else { return }
+    let above: Vec<Option<u64>> = [parent.find_column(column.text) for column in rule.references.columns]
+    if above.is_empty() {
+        if parent.rowid_column.is_some() { above.push(parent.rowid_column) }
+        for unique in parent.uniques { if unique.is_primary { for column in unique.columns { above.push(.Some(column.at)) } } }
+    }
+    let below = rule.columns_in(child)?
+    for i in 0..std.num.min(below.len(), above.len()) {
+        if above[i] is .Some(at) && child.enum_of(below[i]) != parent.enum_of(at) { fail rule.mismatch() }
+    }
+}
+
+/// Does for CREATE INDEX what `stored_table` does for CREATE TABLE. Only the WHERE can have labels.
+fn Planner.stored_index(mut p: Planner, create: CreateIndex, schema: Schema) -> CreateIndex fails { Refused } {
+    if p.catalog.types.is_empty() { return create.clone() }
+    let first = parsed_index(create.sql)?
+    for part in first.columns {
+        if part.collation.is_some() && schema.find_column(part.column.text) is .Some(i) && schema.enum_of(i).is_some() { fail Refused { reason: "the column ${schema.columns[i].name} is an enum and has the order of its labels, so an index on it cannot have a COLLATE" } }
+    }
+    let .Some(where) = first.where else { return create.clone() }
+    let (meant, numbers) = p.condition_of(schema, where, false)?
+    let stored = parsed_index(edited(first.sql, [label_edit(first.sql, change) for change in numbers]))?
+    let .Some(again) = stored.where else { return create.clone() }
+    if p.condition_of(schema, again, true)?.0 != meant { fail reads_another("$where") }
+    stored.if_not_exists = create.if_not_exists
+    stored
+}
+
+/// Every DEFAULT and every CHECK of a table with its text, and the labels in them that became numbers.
+fn Planner.conditions_of(mut p: Planner, schema: Schema, as_sqlite3: bool) -> (Vec<(str, Formula)>, Vec<(u64, i64)>) fails { Refused } {
+    p.start_reading(as_sqlite3)
+    let found: Vec<(str, Formula)> = []
+    for i in 0..schema.columns.len() {
+        let .Some(value) = schema.columns[i].default else { continue }
+        let bound = p.bind(value)?
+        found.push(("DEFAULT $value", if as_sqlite3 { bound.formula.clone() } else { p.value_for(bound, schema, i)? }))
+    }
+    p.scopes[0].add_table(schema.name, schema)
+    for check in schema.checks { found.push((check.name.clone(), p.bind_truth(check.condition)?.formula.clone())) }
+    p.scopes = []
+    (found, p.numbers.clone())
+}
+
+/// The WHERE of an index in the same way.
+fn Planner.condition_of(mut p: Planner, schema: Schema, where: Expr, as_sqlite3: bool) -> (Formula, Vec<(u64, i64)>) fails { Refused } {
+    p.start_reading(as_sqlite3)
+    let now = std.mem.replace(mut p.now, .None)
+    p.scopes[0].add_table(schema.name, schema)
+    let formula = p.bind_truth(where)?.formula.clone()
+    p.now = now
+    p.scopes = []
+    (formula, p.numbers.clone())
+}
+
+fn Planner.start_reading(mut p: Planner, as_sqlite3: bool) {
+    p.scopes = [Scope.new(0)]
+    p.as_sqlite3 = as_sqlite3
+    p.numbers = []
+}
+
+fn reads_another(text: str) -> Refused {
+    Refused { reason: "$text: sqlite3 opens this file too, and it knows an enum only as numbers, so it would find something else here. Compare the column with labels in quotes, without CAST or a function that needs the label" }
+}
+
+struct Edit { from: u64, to: u64, text: str }
+
+/// Replaces a label in quotes by its number. The number may not grow together with a word next to it, as in `'small'AND`.
+fn label_edit(sql: str, change: (u64, i64)) -> Edit {
+    let token = next_token(sql, change.0)
+    let before = if change.0 > 0 && is_name_byte(sql.byte(change.0 - 1)) { " " } else { "" }
+    let after = if token.to < sql.len() && is_name_byte(sql.byte(token.to)) { " " } else { "" }
+    Edit { from: token.from, to: token.to, text: "$before${change.1}$after" }
+}
+
+/// The text after all changes. No two of them overlap.
+fn edited(sql: str, move edits: Vec<Edit>) -> str {
+    edits.sort_by { a, b => a.from.cmp(b.from) }
+    let result = ""
+    let done: u64 = 0
+    for edit in edits {
+        result.push("${sql[done..edit.from]}${edit.text}")
+        done = edit.to
+    }
+    "$result${sql[done..sql.len()]}"
+}
+
+fn parsed_table(sql: str) -> CreateTable fails { Refused } { if parse(sql)? is .Some(.CreateTable(create)) { create } else { fail Refused { reason: "this is not a CREATE TABLE: $sql" } } }
+
+fn parsed_index(sql: str) -> CreateIndex fails { Refused } { if parse(sql)? is .Some(.CreateIndex(create)) { create } else { fail Refused { reason: "this is not a CREATE INDEX: $sql" } } }

@@ -10,6 +10,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `NOT INDEXED` after a table forbids them, and `INDEXED BY name` forces one.
 - **Plans by cost:** for each table, bqlite estimates how many pages and rows the scan and each index would read, and takes the cheapest way. `ANALYZE` counts the rows and values, into the same table `sqlite_stat1` as `sqlite3`. `EXPLAIN` shows the steps with the estimated rows. `EXPLAIN ANALYZE` also runs the query, and shows the real rows next to them. Wrong or old numbers make a query slower, but never wrong.
 - **Joins:** bqlite chooses the order of the tables, up to 64 of them, and how to join each one: it searches an index for each row, or it reads both inputs once and keeps the smaller one in memory as a hash table. This table must fit in memory. A million rows with two values take about 390 MB. Nothing moves over an outer join, and `CROSS JOIN` keeps the order that you wrote, as in `sqlite3`.
+- **Your own types:** `CREATE TYPE ... AS ENUM` makes a type from a list of labels, and `CREATE DOMAIN` one from a base type and rules. See [below](#your-own-types).
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -51,6 +52,21 @@ COMMIT;  -- fails: to find Ann, this transaction read all rows, and session 2 in
 
 `parallel school.db a.sql b.sql` runs several files at the same time, each one in its own session and thread. When all are done, it prints a line `--- a.sql` and what this file printed, then the same for the next file. Errors are between the rows, where they happened. bqlite does not run a failed transaction again. To see answers at once, let a file write them into another one with `.output FILE`. In a session without a transaction, `.sessions` says which commit the last transaction saw, which one it made, and how many commits its sync saved.
 
+### Your own types
+
+```sql
+CREATE TYPE size AS ENUM ('small', 'medium', 'large');
+CREATE DOMAIN email AS TEXT CHECK (VALUE LIKE '%_@_%');
+CREATE TABLE shirts (id INTEGER PRIMARY KEY, s size, contact email);
+INSERT INTO shirts(s, contact) VALUES ('large', 'ann@home'), ('medium', 'bob@home'), ('small', NULL);
+SELECT * FROM shirts WHERE s > 'small' ORDER BY s;      -- medium comes before large
+INSERT INTO shirts(s) VALUES ('big');                   -- error: this is not a label of size
+INSERT INTO shirts(contact) VALUES ('nobody');          -- error: this breaks the rule of email
+ALTER TYPE size ADD VALUE 'huge';                       -- always the last label
+```
+
+The file has the number of the label, so an index on `s` has the order of the labels. `sqlite3` opens the file and shows these numbers, and the table `bqlite_types` says what they mean. It does not check the rules of a domain, and it can write a number without a label. Then bqlite says which row is wrong, and how to repair it. A value of an enum goes only with the same enum or a label in quotes. `CAST(s AS TEXT)` gives the label as a text.
+
 ## Test it
 
 ```sh
@@ -72,6 +88,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_indexes.py` | The same for indexes, each checked after every kind of change. It also prints how long a large index takes |
 | `tests/compare_statistics.py` | `ANALYZE` of both programs writes the same numbers, and each one uses those of the other. Random queries on 100,000 rows give the same rows with every index that can be forced. The plan that bqlite chooses seldom reads more than twice the pages of the best one, and the script prints the worst case |
+| `tests/compare_types.py` | Random statements on tables with enums and domains give the rows that `sqlite3` gives for plain numbers and texts, with and without indexes and with every kind of join. `sqlite3` finds the same rules in the files of bqlite, and changes them in the same way |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
@@ -81,6 +98,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_parallel.py` | `parallel` prints the same as `shell`. When it is killed, all answered commits are left, and `sqlite3` finds the file in order. `sqlite3` gets its turn next to 8 busy sessions |
 
 `tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_parallel.py 500` kills 500 times instead of 40.
+
+`python3 -I tests/postgres_types.py` compares enums and domains with PostgreSQL 18: about 14,000 random statements must give the same rows and the same refusals. It also has the list of all differences on purpose, with their reasons. It needs Docker, so `tools/test-all` does not run it, and it takes about 15 seconds.
 
 `python3 -I tests/measure_indexes.py` is not a check. It shows on a million rows how many pages and how much time an index saves, and when it is slower than reading the whole table. It takes about a minute.
 

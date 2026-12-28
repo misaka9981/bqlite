@@ -1,0 +1,224 @@
+namespace bqlite
+
+// The types that the user made. They are rows of an ordinary table, so sqlite3 can read them too:
+//
+//   type    number   text
+//   size    1        small                                  an enum has one row for each label
+//   size    2        medium
+//   size    3        large
+//   email   NULL     CREATE DOMAIN email AS TEXT CHECK (VALUE LIKE '%_@_%')
+//
+// A row of a table stores the number of a label. So everything that compares numbers, such as an index, a sort, or a join,
+// follows the order of the labels and knows nothing about enums. Only what writes a label or shows one needs this file.
+//
+// The stored CREATE TABLE names the type and then its base: `s size INTEGER`, `contact email TEXT`. sqlite3 does not know the
+// first word, but it takes several words for one type, and finds INT or TEXT in them. bqlite knows the column by both words.
+
+const TYPES: str = "bqlite_types"
+const TYPES_SQL: str = "CREATE TABLE bqlite_types(type TEXT, number INTEGER, text TEXT)"
+
+pub enum UserType {
+    Enum(EnumType),
+    Domain(CreateDomain),
+}
+
+/// Label number 1 is the first one.
+@derive(Eq)
+pub struct EnumType { pub name: str, pub labels: Vec<str> }
+
+/// What sqlite3 must read in the CREATE TABLE behind the name of the type.
+pub fn UserType.base(t: UserType) -> str { match t { .Enum(_) => "INTEGER", .Domain(domain) => domain.base.clone() } }
+
+/// The enum of the column at this position, if it has one.
+pub fn Schema.enum_of(schema: Schema, column: u64) -> Option<EnumType> {
+    for typed in schema.types { if typed.column == column && typed.user_type is .Enum(labels) { return .Some(labels.clone()) } }
+    .None
+}
+
+/// Whether the column, or its domain, has a DEFAULT.
+pub fn Schema.has_default(schema: Schema, column: u64) -> bool { schema.columns[column].default.is_some() || schema.types.view_of().any { typed => typed.column == column && typed.user_type is .Domain(domain) && domain.default.is_some() } }
+
+// --- Labels and numbers ---
+
+/// The number of a label. Upper and lower case differ, as in PostgreSQL.
+pub fn EnumType.number_of(t: EnumType, label: str) -> i64 fails { Refused } {
+    for i in 0..t.labels.len() { if t.labels[i] == label { return i.to_i64() + 1 } }
+    fail Refused { reason: "${quoted(label, "'")} is not a label of ${t.name}. The labels are ${t.list()}" }
+}
+
+/// The first labels, as SQL.
+fn EnumType.list(t: EnumType) -> str {
+    let shown = std.num.min(t.labels.len(), 10)
+    let more = if shown < t.labels.len() { ", and ${t.labels.len() - shown} more" } else { "" }
+    "${std.text.join([quoted(label, "'") for label in t.labels.view_of()[..shown]], ", ")}$more"
+}
+
+pub fn EnumType.has(t: EnumType, v: Value) -> bool { v is .Integer(n) && n >= 1 && n <= t.labels.len().to_i64() }
+
+/// The label with this number. NULL stays NULL. sqlite3 can write any number into the file, and even a text. Such a value is
+/// never shown as it is. The message says where it stands and how to repair it.
+pub fn EnumType.label_of(t: EnumType, v: Value, mut pager: Pager) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if v is .Null { return .Null }
+    if v is .Integer(n) && t.has(v) { return .Text(t.labels[n.to_u64() - 1].clone()) }
+    let wrong = "but the type ${t.name} has only the numbers 1 to ${t.labels.len()}"
+    let catalog = read_catalog(mut pager)?
+    for listed in catalog.list {
+        if !catalog.mentions(listed, t.name) { continue }
+        let table = try { catalog.open(listed.name)? } catch { Refused { .. } => continue }
+        for i in 0..table.schema.columns.len() {
+            if !(table.schema.enum_of(i) is .Some(labels) && labels == t) { continue }
+            let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+            while rows.next(mut pager, table.schema)? is .Some(row) {
+                if row.values[i] != v { continue }
+                let (name, column) = (as_name(table.schema.name), as_name(table.schema.columns[i].name))
+                fail Refused { reason: "row ${row.rowid} of $name has $v in the column $column, $wrong. bqlite did not write this. To repair the row, run: UPDATE $name SET $column = ${quoted(t.labels[0], "'")} WHERE rowid = ${row.rowid};" }
+            }
+        }
+    }
+    fail Refused { reason: "the query found $v, $wrong" }
+}
+
+/// A name as SQL, with quotes if it needs them.
+fn as_name(text: str) -> str {
+    let token = next_token(text, 0)
+    if token.kind == .Word && token.to == text.len() { text.clone() } else { quoted(text, "\"") }
+}
+
+// --- Finding a type ---
+
+/// Reads the types. A file without them costs nothing, because this runs only if the list of tables has their table.
+/// Unlike the numbers of ANALYZE, the types change the answer, so a concurrent transaction remembers that it read them.
+fn Catalog.read_types(mut catalog: Catalog, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let table = catalog.types_table()?
+    let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    let found: Vec<Vec<Value>> = []
+    while rows.next(mut pager, table.schema)? is .Some(row) { found.push(row.values.clone()) }
+    catalog.types = found
+}
+
+/// Refuses a table that somebody else made, or that has an index, which `Catalog.add_type` would not keep right.
+fn Catalog.types_table(catalog: Catalog) -> Table fails { Refused } {
+    let table = catalog.open(TYPES)?
+    if [column.name.clone() for column in table.schema.columns] != ["type", "number", "text"] || !table.indexes.is_empty() || table.schema.read_only.is_some() {
+        fail Refused { reason: "the table $TYPES must have the columns type, number, and text, and no index or trigger, because bqlite keeps its types there. Change it with sqlite3" }
+    }
+    table
+}
+
+pub fn Catalog.find_type(catalog: Catalog, name: str) -> Option<UserType> fails { Refused } {
+    let labels: Vec<(i64, str)> = []
+    let known = name.clone()
+    for row in catalog.types {
+        if row[0] is .Text(owner) && std.text.eq_ignore_ascii_case(owner, name) {
+            match (row[1], row[2]) {
+                (.Integer(number), .Text(label)) => { known = owner.clone(); labels.push((number, label.clone())) }
+                (.Null, .Text(sql)) => return if parse(sql)? is .Some(.CreateDomain(domain)) { .Some(.Domain(domain)) } else { fail damaged_type(name) },
+                _ => fail damaged_type(name),
+            }
+        }
+    }
+    if labels.is_empty() { return .None }
+    labels.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..labels.len() { if labels[i].0 != i.to_i64() + 1 { fail damaged_type(name) } }
+    .Some(.Enum(EnumType { name: known, labels: [label.1.clone() for label in labels] }))
+}
+
+fn damaged_type(name: str) -> Refused { Refused { reason: "the rows of the type $name in $TYPES are wrong. An enum needs a text for each number from 1 on. Repair them with sqlite3" } }
+
+/// The type that a column gets from these words, and whether they name its base too. In a new table the base may be missing.
+/// In a stored one, `s size` alone is a column that is older than the type, so it means what it means for sqlite3.
+fn Catalog.type_in(catalog: Catalog, type_name: str) -> Option<(UserType, bool)> fails { Refused } {
+    if catalog.types.is_empty() { return .None }
+    let (first, rest) = split_type(type_name)
+    let .Some(found) = catalog.find_type(first)? else { return .None }
+    if rest.is_empty() { return .Some((found, false)) }
+    if std.text.eq_ignore_ascii_case(rest, found.base()) { .Some((found, true)) } else { .None }
+}
+
+/// The first word of a type, and the others with one space between them. If the first word has quotes, sqlite3 reads only what
+/// is inside them, so there are no others: `"size" TEXT` means `size`.
+fn split_type(type_name: str) -> (str, str) {
+    let words: Vec<str> = []
+    let token = next_token(type_name, 0)
+    if token.kind == .QuotedName || token.kind == .Text { return (type_name[1..token.to - 1].clone(), "") }
+    while token.kind != .End {
+        words.push(type_name[token.from..token.to].clone())
+        token = next_token(type_name, token.to)
+    }
+    if words.is_empty() { ("", "") } else { (words[0].clone(), std.text.join(words.view_of()[1..].to_vec(), " ")) }
+}
+
+/// What a stored CREATE TABLE means, with the types of its columns.
+fn Catalog.schema_of(catalog: Catalog, create: CreateTable) -> Schema fails { Refused } {
+    let schema = schema_of(create)?
+    if catalog.types.is_empty() { return schema }
+    for i in 0..create.columns.len() { if catalog.type_in(create.columns[i].type_name)? is .Some((found, true)) { schema.types.push(ColumnType { column: i, user_type: found }) } }
+    schema
+}
+
+/// Whether the SQL of a table has this word somewhere. A quick answer that can be wrong only in one direction.
+fn Catalog.mentions(catalog: Catalog, listed: Listed, word: str) -> bool { listed.kind == "table" && std.text.ascii_lower_str(listed.sql).contains(std.text.ascii_lower_str(word)) }
+
+/// A column whose type has these words, such as `shirts.s`. `None` if there is none.
+fn Catalog.column_of_type(catalog: Catalog, name: str, base: str) -> Option<str> fails { Refused } {
+    for listed in catalog.list {
+        if !catalog.mentions(listed, name) { continue }
+        let statement = try { parse(listed.sql)? } catch { Refused { reason } => fail Refused { reason: "bqlite cannot read the table ${listed.name}, so it does not know whether a column there has the type $name: $reason" } }
+        let .Some(.CreateTable(create)) = statement else { continue }
+        for def in create.columns {
+            let (first, rest) = split_type(def.type_name)
+            if std.text.eq_ignore_ascii_case(first, name) && std.text.eq_ignore_ascii_case(rest, base) { return .Some("${listed.name}.${def.name.text}") }
+        }
+    }
+    .None
+}
+
+// --- Changing the types ---
+
+/// Words that are a type in SQL already.
+const KNOWN_TYPES: [str; 28] = [
+    "ANY", "BIGINT", "BLOB", "BOOLEAN", "CHAR", "CHARACTER", "CLOB", "DATE", "DATETIME", "DECIMAL", "DOUBLE", "FLOAT", "INT", "INT2", "INT8", "INTEGER", "MEDIUMINT",
+    "NCHAR", "NUMERIC", "NVARCHAR", "PRECISION", "REAL", "SMALLINT", "TEXT", "TIME", "TIMESTAMP", "TINYINT", "VARCHAR",
+]
+
+/// The types that a domain can have as its base.
+const BASES: str = "INTEGER, INT, REAL, TEXT, BLOB, NUMERIC"
+
+/// Refuses a name for a new type if somebody has it already, or if sqlite3 would misunderstand a column of this type.
+fn Catalog.check_new_type(catalog: Catalog, name: Name, base: str) fails { Refused } {
+    let text = name.text
+    if catalog.find_type(text)?.is_some() { fail Refused { reason: "the type $text exists already. Choose another name." } }
+    if (KNOWN_TYPES.any { word => std.text.eq_ignore_ascii_case(word, text) }) { fail Refused { reason: "$text is a type of SQL already. Choose another name." } }
+    // A stored type has no quotes, so that every program reads the same words.
+    let is_plain = try { parse("CREATE TABLE t(c $text $base)")? is .Some(.CreateTable(create)) && split_type(create.columns[0].type_name) == (text.clone(), base.clone()) && next_token(text, 0).kind == .Word } catch { Refused { .. } => false }
+    if !is_plain { fail Refused { reason: "the name of a type must be one word of letters, digits, and _, and no keyword of SQL. $text is not" } }
+    if affinity_of("$text $base") != affinity_of(base) {
+        fail Refused { reason: "a type over $base cannot have the name $text, because sqlite3 finds the type of a column by such letters as INT, CHAR, or BLOB, and in $text it would find another one than $base. Choose another name." }
+    }
+    if catalog.column_of_type(text, base)? is .Some(column) { fail Refused { reason: "the column $column has the type $text $base already, and its values would get another meaning. Choose another name." } }
+}
+
+/// Adds rows to the types, and the table for them if it is the first type.
+fn add_type(mut pager: Pager, rows: Vec<Vec<Value>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    if read_catalog(mut pager)?.find_listed("table", TYPES).is_none() {
+        add_to_list(mut pager, "table", TYPES, TYPES, new_tree(mut pager, false)?, .Text(TYPES_SQL.clone()))?
+        count_schema_change(mut pager)?
+    }
+    let table = read_catalog(mut pager)?.types_table()?
+    for values in rows {
+        let row = Row { rowid: table.next_rowid(mut pager)?, values: values.clone() }
+        pager.note_row_change(TYPES, .None, .Some(row.clone()))
+        let _ = table.insert(mut pager, row)?
+    }
+}
+
+fn drop_type(mut pager: Pager, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let table = read_catalog(mut pager)?.types_table()?
+    let old: Vec<Row> = []
+    let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    while rows.next(mut pager, table.schema)? is .Some(row) { if row.values[0] is .Text(owner) && std.text.eq_ignore_ascii_case(owner, name) { old.push(row) } }
+    for row in old {
+        pager.note_row_change(TYPES, .Some(row.clone()), .None)
+        let _ = table.delete(mut pager, row.rowid)?
+    }
+}

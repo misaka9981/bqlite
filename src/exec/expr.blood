@@ -23,6 +23,9 @@ pub enum Formula {
     Subquery { number: u64, correlated: bool },
     /// Whether the query with this number gives a row with this value.
     InSubquery { value: Formula, number: u64, correlated: bool, rule: Rule },
+    /// From the number of a label to its text, and back. See enums.blood.
+    Label { value: Formula, labels: EnumType },
+    Number { value: Formula, labels: EnumType },
 }
 
 /// The rule compares the base of the CASE with `when`.
@@ -126,6 +129,15 @@ pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries
             let v = value.value(here, mut pager, mut queries)?
             answer_of(number, .Some(v), here, mut pager, mut queries)?
         }
+        .Label { value, labels } => {
+            let v = value.value(here, mut pager, mut queries)?
+            labels.label_of(v, mut pager)?
+        }
+        .Number { value, labels } => match value.value(here, mut pager, mut queries)? {
+            .Null => .Null,
+            .Text(label) => .Integer(labels.number_of(label)?),
+            v => fail Refused { reason: "$v is not a label of ${labels.name}, because it is not a text" },
+        },
     }
 }
 
@@ -137,7 +149,7 @@ pub fn Formula.avoids(formula: Formula, from: u64, to: u64, may_ask: bool) -> bo
         .Column(i) => i < from || i >= to,
         .Unary { operand, .. } => operand.avoids(from, to, may_ask),
         .Binary { left, right, .. } | .Compare { left, right, .. } => left.avoids(from, to, may_ask) && right.avoids(from, to, may_ask),
-        .IsTruth { value, .. } | .Cast { value, .. } => value.avoids(from, to, may_ask),
+        .IsTruth { value, .. } | .Cast { value, .. } | .Label { value, .. } | .Number { value, .. } => value.avoids(from, to, may_ask),
         .Between { value, low, high, .. } => value.avoids(from, to, may_ask) && low.avoids(from, to, may_ask) && high.avoids(from, to, may_ask),
         .InList { value, list, .. } => value.avoids(from, to, may_ask) && list.view_of().all { f => f.avoids(from, to, may_ask) },
         .Case { base, branches, otherwise } => {

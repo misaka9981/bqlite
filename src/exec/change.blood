@@ -60,6 +60,8 @@ fn ChangePlan.run(mut change: ChangePlan, mut pager: Pager, rows: Vec<Vec<Value>
             change.writer.tables[0].table.drop(mut pager)?
         }
         .Analyze(analysis) => analysis.run(mut pager)?,
+        .AddType(added) => add_type(mut pager, added)?,
+        .DropType(name) => drop_type(mut pager, name)?,
     }
 }
 
@@ -78,7 +80,7 @@ pub struct ChangePlan {
 /// What EXPLAIN shows: the rules for each row, and where the rows come from.
 pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let event: RowEvent = match change.kind {
-        .Nothing | .Create(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) => return "${change.label}\n",
+        .Nothing | .Create(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) | .AddType(_) | .DropType(_) => return "${change.label}\n",
         .Insert(_) => .Insert,
         .Update(set) => .Update([assignment.0 for assignment in set]),
         .Delete | .Drop => .Delete,
@@ -103,6 +105,9 @@ enum ChangeKind {
     DropIndex(u64),
     Drop,
     Analyze(Analysis),
+    /// New rows for the table with the types.
+    AddType(Vec<Vec<Value>>),
+    DropType(str),
 }
 
 pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.DateTime) -> ChangePlan fails { Refused } {
@@ -113,18 +118,18 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
             let writer = p.writer(update.table.text, false)?
             let schema = writer.tables[0].table.schema.clone()
             let rows = p.rows_to_change(update.table, update.alias, update.indexing, update.where)?
-            let set = [(target(schema, assignment.column)?, p.bind(assignment.value)?.formula) for assignment in update.set]
-            ChangePlan { label: "update ${schema.name}", source: p.finish(rows), writer, chosen: update.on_conflict, kind: .Update(set) }
+            let set = [p.assignment(schema, assignment)? for assignment in update.set]
+            ChangePlan { label: "update ${schema.name}", source: p.finish(rows, []), writer, chosen: update.on_conflict, kind: .Update(set) }
         }
         .Delete(delete) => {
             let writer = p.writer(delete.table.text, false)?
             let rows = p.rows_to_change(delete.table, delete.alias, delete.indexing, delete.where)?
-            ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", source: p.finish(rows), writer, chosen: .None, kind: .Delete }
+            ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", source: p.finish(rows, []), writer, chosen: .None, kind: .Delete }
         }
         .CreateTable(create) => {
             // If the name is taken, `create_table` says so.
-            if p.catalog.taken_by(create.name.text)?.is_none() { p.check_new_table(create)? }
-            without_rows("create the table ${create.name.text}", .Create(create.clone()))
+            let stored = if p.catalog.taken_by(create.name.text)?.is_none() { p.stored_table(create)? } else { create.clone() }
+            without_rows("create the table ${create.name.text}", .Create(stored))
         }
         .DropTable { name, if_exists } => {
             if p.catalog.find(name.text)?.is_none() && if_exists { return without_rows("nothing to drop", .Nothing) }
@@ -133,12 +138,12 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
             plan
         }
         .CreateIndex(create) => {
-            let table = p.new_index(create)?
+            let (table, sql) = p.new_index(create)?
             if p.catalog.taken_by(create.name.text)? is .Some(kind) {
                 if create.if_not_exists && kind == "index" { return without_rows("nothing to create", .Nothing) }
                 fail Refused { reason: "the $kind ${create.name.text} exists already. Choose another name." }
             }
-            let plan = without_rows("create the index ${create.name.text}", .CreateIndex(create.sql.clone()))
+            let plan = without_rows("create the index ${create.name.text}", .CreateIndex(sql))
             plan.writer.tables.push(table)
             plan
         }
@@ -154,30 +159,42 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
             plan
         }
         .Analyze(name) => without_rows("count the rows and values of ${if name is .Some(one) { one.text.clone() } else { "all tables" }}", .Analyze(p.catalog.analysis(name)?)),
+        .CreateEnum { .. } | .CreateDomain(_) | .AddLabel { .. } | .DropType { .. } => p.plan_type_change(statement)?,
         _ => fail Refused { reason: "this statement changes no table" },
     }
 }
 
-fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values(0, []), queries: [] }, writer: Writer { tables: [], keys: [], unmet: Map.new() }, chosen: .None, kind } }
+fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values(0, []), queries: [], shown: [] }, writer: Writer { tables: [], keys: [], unmet: Map.new() }, chosen: .None, kind } }
 
 fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } {
     let writer = p.writer(insert.table.text, false)?
     let schema = writer.tables[0].table.schema.clone()
     let name = schema.name.clone()
     let targets = if insert.columns.is_empty() { [if schema.rowid_column == .Some(i) { schema.columns.len() } else { i } for i in 0..schema.columns.len()] } else { [target(schema, column)? for column in insert.columns] }
+    let shown: Vec<Option<EnumType>> = []
     let rows = if insert.rows is .Some(select) {
-        let query = p.query(select)?
+        let wanted: Vec<Option<EnumType>> = []
+        if !schema.types.is_empty() { for at in targets { wanted.push(schema.enum_of(at)) } }
+        let query = p.query_for(select, wanted)?
         let width = query.names.len()
         if width != targets.len() {
             fail Refused { reason: if insert.columns.is_empty() { "table $name has ${targets.len()} columns but $width values were supplied" } else { "$width values for ${targets.len()} columns" } }
         }
+        // A label goes into a column for texts, and only here, so the query compared and sorted numbers.
+        shown = [check_fits(query.parts[0][i], schema, targets[i])? for i in 0..width]
         query.plan
     } else {
         // DEFAULT VALUES gives no column a value.
         targets = []
         Operator.values(0, [[]])
     }
-    ChangePlan { label: "insert into $name", source: p.finish(rows), writer, chosen: insert.on_conflict, kind: .Insert(targets) }
+    ChangePlan { label: "insert into $name", source: p.finish(rows, shown), writer, chosen: insert.on_conflict, kind: .Insert(targets) }
+}
+
+/// One change after SET: the position of the column, and the formula for its new value.
+fn Planner.assignment(mut p: Planner, schema: Schema, assignment: Assignment) -> (u64, Formula) fails { Refused } {
+    let at = target(schema, assignment.column)?
+    (at, p.value_for(p.bind(assignment.value)?, schema, at)?)
 }
 
 /// The position that a value for this name goes to.

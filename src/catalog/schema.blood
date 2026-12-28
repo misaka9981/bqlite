@@ -4,6 +4,8 @@ namespace bqlite
 pub struct Schema {
     pub name: str,
     pub columns: Vec<Column>,
+    /// The columns with a type of the user. Most tables have none. `Catalog.schema_of` finds them.
+    pub types: Vec<ColumnType>,
     /// The column declared `INTEGER PRIMARY KEY`. It is the rowid under another name, and its value in the record is null.
     pub rowid_column: Option<u64>,
     /// What to do with a new row if its rowid is taken.
@@ -14,6 +16,8 @@ pub struct Schema {
     /// Why bqlite must not change the table: it could break a rule that it does not check.
     pub read_only: Option<str>,
 }
+
+pub struct ColumnType { pub column: u64, pub user_type: UserType }
 
 pub struct Column {
     pub name: str,
@@ -47,7 +51,7 @@ pub struct KeyRule {
 
 /// Refuses a table that bqlite cannot even read.
 pub fn schema_of(create: CreateTable) -> Schema fails { Refused } {
-    let schema = Schema { name: create.name.text.clone(), columns: [], rowid_column: .None, on_taken_rowid: .Abort, checks: [], uniques: [], read_only: .None }
+    let schema = Schema { name: create.name.text.clone(), columns: [], types: [], rowid_column: .None, on_taken_rowid: .Abort, checks: [], uniques: [], read_only: .None }
     let primary_keys: u64 = 0
     for def in create.columns { for constraint in def.constraints { if constraint is .PrimaryKey { .. } { primary_keys += 1 } } }
     for constraint in create.constraints { if constraint is .PrimaryKey { .. } { primary_keys += 1 } }
@@ -79,7 +83,8 @@ pub fn schema_of(create: CreateTable) -> Schema fails { Refused } {
 
 fn Schema.add_column(mut schema: Schema, def: ColumnDef, strict: bool, mut uniques: Vec<UniqueRule>) fails { Refused } {
     let is_any = strict && std.text.eq_ignore_ascii_case(def.type_name, "ANY")
-    let affinity: Affinity = if def.type_name.is_empty() || is_any { .Blob } else { affinity_of(def.type_name) }
+    // If the type starts with a name in quotes, sqlite3 reads only this name.
+    let affinity: Affinity = if def.type_name.is_empty() || is_any { .Blob } else if next_token(def.type_name, 0).kind == .Word { affinity_of(def.type_name) } else { affinity_of(split_type(def.type_name).0) }
     let column = Column { name: def.name.text.clone(), affinity, collation: .Binary, default: .None, not_null: .None, only: .None }
     if strict {
         let word = std.text.ascii_upper_str(def.type_name)
@@ -165,10 +170,10 @@ fn is_integer(create: CreateTable, name: Name) -> bool {
 /// The value of an expression such as `5`, `-1.5`, or `'x'`.
 fn plain_value(e: Expr) -> Option<Value> {
     match e {
-        .Literal(v) => .Some(v.clone()),
-        .Unary { op: .Negate, operand: .Literal(.Integer(n)) } if n != std.i64.MIN => .Some(.Integer(-n)),
-        .Unary { op: .Negate, operand: .Literal(.Real(r)) } => .Some(.Real(-r)),
-        .Unary { op: .Plus, operand: .Literal(v) } => .Some(v.clone()),
+        .Literal { value, .. } => .Some(value.clone()),
+        .Unary { op: .Negate, operand: .Literal { value: .Integer(n), .. } } if n != std.i64.MIN => .Some(.Integer(-n)),
+        .Unary { op: .Negate, operand: .Literal { value: .Real(r), .. } } => .Some(.Real(-r)),
+        .Unary { op: .Plus, operand: .Literal { value, .. } } => .Some(value.clone()),
         _ => .None,
     }
 }

@@ -143,6 +143,25 @@ test "ANALYZE can be a part of a concurrent transaction" {
     }
 }
 
+test "no column loses its type when one transaction drops the type and another one uses it" {
+    let make = "CREATE TABLE shirts(s size)"
+    let drop = "DROP TYPE size"
+    for (first, second) in [(make.clone(), drop.clone()), (drop, make)] {
+        provide { std.sys.MemFs } {
+            let two = two_sessions()?
+            defer two.close()
+            commit_alone(mut two.a, ["CREATE TYPE size AS ENUM ('small', 'medium')"])?
+            two.a.begin_concurrent()?
+            let _ = run(mut two.a, first)?
+            commit_alone(mut two.b, [second.clone()])?
+            assert why_no_commit(mut two.a)?.contains("Please try again")
+            let tables = rows_now(mut two.a, "SELECT name FROM sqlite_schema WHERE name = 'shirts'")?
+            let labels = rows_now(mut two.a, "SELECT text FROM bqlite_types")?
+            assert (tables.len(), labels.len()) == if second.starts_with("DROP") { (0, 0) } else { (1, 2) }
+        }
+    }
+}
+
 test "a commit on newer pages keeps the table and its indexes together" {
     provide { std.sys.MemFs } {
         let two = two_sessions()?

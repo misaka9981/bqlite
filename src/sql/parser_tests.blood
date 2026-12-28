@@ -96,6 +96,15 @@ test "constraints of a table" {
     ])
 }
 
+test "statements about types" {
+    check_all([
+        ("create type size as enum ('small', 'it''s')", "CREATE TYPE size AS ENUM ('small', 'it''s')"),
+        ("CREATE DOMAIN d TEXT NOT NULL CONSTRAINT c CHECK (value > 'a') DEFAULT 'b'", "CREATE DOMAIN d AS TEXT DEFAULT 'b' NOT NULL CONSTRAINT \"c\" CHECK ((value > 'a'))"),
+        ("ALTER TYPE size ADD VALUE IF NOT EXISTS 'x'", "ALTER TYPE size ADD VALUE IF NOT EXISTS 'x'"),
+        ("DROP TYPE IF EXISTS size", "DROP TYPE IF EXISTS size"), ("DROP DOMAIN d", "DROP DOMAIN d"),
+    ])
+}
+
 test "an error says what was found, what was expected, and where" {
     check_all([
         ("SELECT a FROM people whre\nage > 30", "line 2, column 1: expected the end of the statement, but found age"),

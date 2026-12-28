@@ -31,6 +31,8 @@ const NEVER_NAMES: [str; 58] = [
     "UPDATE", "USING", "VALUES", "WHEN", "WHERE",
 ]
 
+const NULL: Expr = Expr.Literal { value: .Null, at: .None }
+
 struct Infix { symbol: str, op: BinaryOp, strength: u64 }
 
 /// How strongly the operators hold their operands. In `1 + 2 * 3`, the stronger `*` gets the 2.
@@ -244,10 +246,10 @@ fn Parser.comparison(mut p: Parser, move value: Expr) -> Expr fails { Refused } 
     p.grow()?
     let negated = p.take("NOT")
     let result: Expr = if p.take("ISNULL") || negated && p.take("NULL") {
-        .Binary { op: .Is, left: move value, right: .Literal(.Null) }
+        .Binary { op: .Is, left: move value, right: NULL }
     } else if p.take("NOTNULL") {
         negated = true
-        .Binary { op: .Is, left: move value, right: .Literal(.Null) }
+        .Binary { op: .Is, left: move value, right: NULL }
     } else if p.take("IS") {
         negated = p.take("NOT")
         if p.take("DISTINCT") {
@@ -322,7 +324,7 @@ fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
         p.expect(")")?
         return inside
     }
-    if p.take("NULL") { return .Literal(.Null) }
+    if p.take("NULL") { return NULL }
     if p.take("CASE") { return p.case()? }
     if p.take("CAST") {
         p.expect("(")?
@@ -346,7 +348,7 @@ fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
     for mark in ["?", ":", "@", "$$", "#"] { if p.sees(mark) { fail p.unsupported("parameters such as ?") } }
     if token.kind == .Number || token.kind == .Blob || token.kind == .Text && !p.sees_second(".") {
         p.at += 1
-        return .Literal(token.value(p.sql)?)
+        return .Literal { value: token.value(p.sql)?, at: if token.kind == .Text { .Some(token.from) } else { .None } }
     }
     if !p.is_name(token) { fail p.expected("a value") }
     let name = p.name()?
@@ -361,7 +363,7 @@ fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
 fn Parser.negative(mut p: Parser) -> Expr fails { Refused } {
     let operand = p.operand(SIGN)?
     // 9223372036854775808 does not fit in 64 bits, but with its sign it is the smallest integer.
-    if operand is .Literal(.Real(r)) && r == 9223372036854775808.0 {
+    if operand is .Literal { value: .Real(r), .. } && r == 9223372036854775808.0 {
         let token = p.tokens[p.at - 1]
         let back = p.at - 1
         while token.reads(p.sql, ")") {
@@ -370,7 +372,7 @@ fn Parser.negative(mut p: Parser) -> Expr fails { Refused } {
         }
         let digits = p.sql[token.from..token.to].clone()
         let smallest: Option<i64> = try std.num.parse_i64("-${digits.replace("_", "")}")
-        if smallest is .Some(n) { return .Literal(.Integer(n)) }
+        if smallest is .Some(n) { return .Literal { value: .Integer(n), at: .None } }
     }
     .Unary { op: .Negate, operand }
 }
@@ -628,6 +630,7 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
     if p.take("DELETE") { return .Delete(p.delete()?) }
     if p.take("CREATE") { return p.create()? }
     if p.take("DROP") { return p.drop()? }
+    if p.sees("ALTER") && (p.sees_second("TYPE") || p.sees_second("DOMAIN")) { return p.alter_type()? }
     if p.take("BEGIN") {
         let mode: BeginMode = if p.take("IMMEDIATE") {
             .Immediate
@@ -777,14 +780,19 @@ fn Parser.refuse_returning(p: Parser) fails { Refused } {
 }
 
 fn Parser.drop(mut p: Parser) -> Statement fails { Refused } {
-    let table = p.take("TABLE")
-    if !table && !p.take("INDEX") {
+    let (table, only_domain) = (p.take("TABLE"), p.take("DOMAIN"))
+    let user_type = only_domain || p.take("TYPE")
+    if !table && !user_type && !p.take("INDEX") {
         if p.sees("VIEW") || p.sees("TRIGGER") { fail p.unsupported("views and triggers") }
-        fail p.expected("TABLE or INDEX")
+        fail p.expected("TABLE, INDEX, TYPE, or DOMAIN")
     }
     let if_exists = p.take("IF")
     if if_exists { p.expect("EXISTS")? }
     let name = p.table_name()?
+    if user_type {
+        if p.sees("CASCADE") || p.sees("RESTRICT") { fail p.unsupported("CASCADE and RESTRICT here. A type that a column uses is never dropped") }
+        return .DropType { name, if_exists, only_domain }
+    }
     if table { .DropTable { name, if_exists } } else { .DropIndex { name, if_exists } }
 }
 
@@ -793,9 +801,65 @@ fn Parser.create(mut p: Parser) -> Statement fails { Refused } {
     if p.sees("VIEW") || p.sees("TRIGGER") { fail p.unsupported("views and triggers") }
     if p.sees("VIRTUAL") { fail p.unsupported("virtual tables") }
     if p.take("TABLE") { return .CreateTable(p.create_table()?) }
+    if p.take("TYPE") { return p.create_enum()? }
+    if p.take("DOMAIN") { return .CreateDomain(p.create_domain()?) }
     let unique = p.take("UNIQUE")
     if p.take("INDEX") { return .CreateIndex(p.create_index(unique)?) }
-    fail p.expected(if unique { "INDEX" } else { "TABLE or INDEX" })
+    fail p.expected(if unique { "INDEX" } else { "TABLE, INDEX, TYPE, or DOMAIN" })
+}
+
+fn Parser.create_enum(mut p: Parser) -> Statement fails { Refused } {
+    let name = p.table_name()?
+    if p.next().kind == .End || p.sees(";") || p.sees("(") { fail p.unsupported("CREATE TYPE without AS ENUM. A new type is a list of labels, or a DOMAIN") }
+    p.expect("AS")?
+    if p.sees("(") { fail p.unsupported("types with several fields") }
+    if p.sees("RANGE") { fail p.unsupported("types for ranges") }
+    p.expect("ENUM")?
+    p.expect("(")?
+    let labels: Vec<str> = [p.label()?]
+    while p.take(",") { labels.push(p.label()?) }
+    p.expect(")")?
+    .CreateEnum { name, labels }
+}
+
+fn Parser.label(mut p: Parser) -> str fails { Refused } {
+    let token = p.next()
+    if token.kind == .Text && token.value(p.sql)? is .Text(label) {
+        p.at += 1
+        return label.clone()
+    }
+    fail p.expected("a label in quotes, such as 'small'")
+}
+
+fn Parser.create_domain(mut p: Parser) -> CreateDomain fails { Refused } {
+    let first = p.at
+    let name = p.table_name()?
+    let _ = p.take("AS")
+    let domain = CreateDomain { name, base: p.type_name()?, default: .None, not_null: false, checks: [], sql: "" }
+    if domain.base.is_empty() { fail p.expected("the base type, such as TEXT") }
+    for constraint in p.column_constraints()? {
+        match constraint {
+            .Default(value) => domain.default = .Some(value.clone()),
+            .NotNull(.None) => domain.not_null = true,
+            .Check(check) => domain.checks.push(check.clone()),
+            _ => fail p.unsupported("other rules in a domain than DEFAULT, NOT NULL, and CHECK"),
+        }
+    }
+    domain.sql = "CREATE DOMAIN ${p.text_since(first)}"
+    domain
+}
+
+/// Reads `ALTER TYPE name ADD VALUE label`.
+fn Parser.alter_type(mut p: Parser) -> Statement fails { Refused } {
+    if p.sees_second("DOMAIN") { fail p.unsupported("ALTER DOMAIN") }
+    p.at += 2
+    let name = p.table_name()?
+    if !p.take("ADD") { fail p.unsupported("ALTER TYPE without ADD VALUE") }
+    p.expect("VALUE")?
+    let if_not_exists = p.if_not_exists()?
+    let label = p.label()?
+    if p.sees("BEFORE") || p.sees("AFTER") { fail p.unsupported("BEFORE and AFTER. A label is stored as its number, so a new one in the middle would change what the stored rows mean. It can only come last") }
+    .AddLabel { name, label, if_not_exists }
 }
 
 fn Parser.if_not_exists(mut p: Parser) -> bool fails { Refused } {
@@ -843,6 +907,10 @@ fn Parser.text_up_to_next(p: Parser, first: u64) -> view str { p.sql[p.tokens[fi
 fn Parser.column_def(mut p: Parser) -> ColumnDef fails { Refused } {
     let name = p.name()?
     let type_name = p.type_name()?
+    ColumnDef { name, type_name, type_end: p.tokens[p.at - 1].to, constraints: p.column_constraints()? }
+}
+
+fn Parser.column_constraints(mut p: Parser) -> Vec<ColumnConstraint> fails { Refused } {
     let constraints: Vec<ColumnConstraint> = []
     let label: Option<str> = .None
     loop {
@@ -881,19 +949,20 @@ fn Parser.column_def(mut p: Parser) -> ColumnDef fails { Refused } {
             let _ = !stored && p.take("VIRTUAL")
             constraints.push(.Generated { value, stored })
         } else {
-            return ColumnDef { name, type_name, constraints }
+            return constraints
         }
     }
 }
 
 /// Reads the condition of a CHECK, from its opening parenthesis.
 fn Parser.check(mut p: Parser, label: Option<str>) -> Check fails { Refused } {
+    let from = p.tokens[p.at - 1].from
     p.expect("(")?
     let first = p.at
     let condition = p.expression()?
     let name = if label is .Some(name) { name.clone() } else { p.text_since(first) }
     p.expect(")")?
-    Check { name, condition }
+    Check { name, condition, has_name: label.is_some(), from, to: p.tokens[p.at - 1].to }
 }
 
 /// Reads what comes after DEFAULT: an expression in parentheses, one value, or a word, which is then a text.
@@ -912,9 +981,9 @@ fn Parser.default_value(mut p: Parser) -> Expr fails { Refused } {
 
     let word = p.name()?
     let truth = if word.quotes == .None { std.text.ascii_lower_str(word.text) } else { "" }
-    if truth == "true" { return .Literal(.Integer(1)) }
-    if truth == "false" { return .Literal(.Integer(0)) }
-    .Literal(.Text(word.text.clone()))
+    if truth == "true" { return .Literal { value: .Integer(1), at: .None } }
+    if truth == "false" { return .Literal { value: .Integer(0), at: .None } }
+    .Literal { value: .Text(word.text.clone()), at: .Some(word.at) }
 }
 
 /// Reads the other side of a foreign key, after REFERENCES.

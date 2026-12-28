@@ -1,0 +1,42 @@
+namespace bqlite
+
+test "a number without a label is an error that says where it is and how to repair it" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TYPE size AS ENUM ('it''s', 'large')", "CREATE TABLE \"my shirts\"(\"the size\" size)", "INSERT INTO \"my shirts\" VALUES ('large'), ('large')"] { let _ = run(mut db, sql)? }
+        // As sqlite3 can do it: behind the back of the planner.
+        for wrong in [Value.Integer(3), .Integer(0), .Text("large"), .Real(1.0)] {
+            db.start_writing()?
+            let table = read_catalog(mut db)?.open("my shirts")?
+            let _ = table.delete(mut db, 2)?
+            let _ = table.insert(mut db, Row { rowid: 2, values: [wrong.clone()] })?
+            let repair = "UPDATE \"my shirts\" SET \"the size\" = 'it''s' WHERE rowid = 2;"
+            assert why_not(mut db, "SELECT \"the size\" FROM \"my shirts\"")? == "row 2 of \"my shirts\" has $wrong in the column \"the size\", but the type size has only the numbers 1 to 2. bqlite did not write this. To repair the row, run: $repair"
+            assert run(mut db, "SELECT count(*) FROM \"my shirts\"")? == ["2"]
+            let _ = run(mut db, repair)?
+            assert run(mut db, "SELECT \"the size\" FROM \"my shirts\"")? == ["large", "it's"]
+        }
+    }
+}
+
+test "rows of bqlite_types without sense are refused, and not guessed" {
+    for wrong in [(Value.Integer(3), Value.Text("b")), (.Integer(1), .Text("b")), (.Null, .Text("CREATE TABLE t(a)")), (.Text("2"), .Text("b")), (.Integer(2), .Null)] {
+        provide { std.sys.MemFs } {
+            let db = new_database()?
+            defer db.close()
+            let _ = run(mut db, "CREATE TYPE size AS ENUM ('a')")?
+            db.start_writing()?
+            add_type(mut db, [[.Text("size"), wrong.0.clone(), wrong.1.clone()]])?
+            assert why_not(mut db, "SELECT CAST('a' AS size)")?.contains("the rows of the type size in bqlite_types are wrong")
+        }
+    }
+    // A table of this name from somebody else.
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        db.start_writing()?
+        add_to_list(mut db, "table", TYPES, TYPES, new_tree(mut db, false)?, .Text("CREATE TABLE bqlite_types(a, b)"))?
+        assert why_not(mut db, "SELECT 1")?.contains("must have the columns type, number, and text")
+    }
+}

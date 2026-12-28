@@ -45,9 +45,16 @@ fn KeyRule.columns_in(rule: KeyRule, child: Schema) -> Vec<u64> fails { Refused 
     [child.find_column(name) ?? fail Refused { reason: "unknown column $name in a foreign key of ${rule.child}" } for name in rule.columns]
 }
 
-/// Finds both sides of a key. `None` if nothing keeps the columns of the parent unique.
+/// Finds both sides of a key. `None` if nothing keeps the columns of the parent unique, or if an enum refers to something else.
 /// Without a unique index, two rows could be the parent, and finding one would read the whole table.
 fn Writer.foreign_key(w: Writer, rule: KeyRule, child: u64, found: Option<u64>) -> Option<ForeignKey> fails { Refused } {
+    let .Some(key) = w.key_to(rule, child, found)? else { return .None }
+    let .Some(parent) = key.parent else { return .Some(key) }
+    for i in 0..key.columns.len() { if w.tables[child].table.schema.enum_of(key.columns[i]) != w.tables[parent].table.schema.enum_of(key.parent_columns[i]) { return .None } }
+    .Some(key)
+}
+
+fn Writer.key_to(w: Writer, rule: KeyRule, child: u64, found: Option<u64>) -> Option<ForeignKey> fails { Refused } {
     let columns = rule.columns_in(w.tables[child].table.schema)?
     let .Some(parent) = found else { return .Some(w.key_between(rule, child, .None, columns, [], .None)) }
     let table = w.tables[parent].table
@@ -114,20 +121,13 @@ fn ForeignKey.places_in(key: ForeignKey, child: Schema, index: Index) -> Option<
 fn KeyRule.mismatch(rule: KeyRule) -> Refused {
     let parent = rule.references.table.text
     let columns = if rule.references.columns.is_empty() { "a PRIMARY KEY" } else { "a unique index on ${std.text.join([name.text.clone() for name in rule.references.columns], ", ")}" }
-    Refused { reason: "foreign key mismatch - \"${rule.child}\" referencing \"$parent\". There must be a table $parent with $columns" }
+    Refused { reason: "foreign key mismatch - \"${rule.child}\" referencing \"$parent\". There must be a table $parent with $columns, and an enum refers only to the same enum" }
 }
 
 /// Whether the key can change or delete rows of the child.
 fn KeyRule.acts(rule: KeyRule) -> bool { rule.references.on_delete.acts() || rule.references.on_update.acts() }
 
 fn ForeignAction.acts(action: ForeignAction) -> bool { action != .NoAction && action != .Restrict }
-
-/// Refuses a new table with rules that bqlite could not keep later. The parent of a foreign key may come later.
-fn Planner.check_new_table(mut p: Planner, create: CreateTable) fails { Refused } {
-    let schema = schema_of(create)?
-    let _ = p.rules(schema, [])?
-    for rule in create.foreign_keys() { let _ = rule.columns_in(schema)? }
-}
 
 // --- Counting ---
 

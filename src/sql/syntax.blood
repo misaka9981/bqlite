@@ -12,6 +12,13 @@ pub enum Statement {
     CreateIndex(CreateIndex),
     DropTable { name: Name, if_exists: bool },
     DropIndex { name: Name, if_exists: bool },
+    /// `CREATE TYPE name AS ENUM (...)`. The labels are in their order.
+    CreateEnum { name: Name, labels: Vec<str> },
+    CreateDomain(CreateDomain),
+    /// `ALTER TYPE name ADD VALUE label`
+    AddLabel { name: Name, label: str, if_not_exists: bool },
+    /// `DROP TYPE`, or `DROP DOMAIN`, which drops no enum.
+    DropType { name: Name, if_exists: bool, only_domain: bool },
     Begin(BeginMode),
     Commit,
     Rollback,
@@ -58,7 +65,8 @@ pub enum Quotes {
 
 /// Something with a value.
 pub enum Expr {
-    Literal(Value),
+    /// `at` is its position in the SQL text, if a text in quotes stands there.
+    Literal { value: Value, at: Option<u64> },
     /// `age` or `people.age`.
     Column { table: Option<Name>, name: Name },
     Unary { op: UnaryOp, operand: Expr },
@@ -241,6 +249,8 @@ pub struct ColumnDef {
     pub name: Name,
     /// The words of the type as written, such as `VARCHAR(10)`. Empty if there are none.
     pub type_name: str,
+    /// The position after them in the SQL text.
+    pub type_end: u64,
     pub constraints: Vec<ColumnConstraint>,
 }
 
@@ -267,6 +277,10 @@ pub struct Check {
     /// What an error message calls it: the name after `CONSTRAINT`, or else the text of the condition.
     pub name: str,
     pub condition: Expr,
+    pub has_name: bool,
+    /// Where it stands in the SQL text, from the word CHECK up to its last parenthesis.
+    pub from: u64,
+    pub to: u64,
 }
 
 /// The other side of a foreign key.
@@ -282,6 +296,17 @@ pub struct References {
 
 @derive(Copy, Eq)
 pub enum ForeignAction { NoAction, Restrict, SetNull, SetDefault, Cascade }
+
+/// A type with a base such as TEXT, and rules for its values. In a CHECK, the word VALUE is the value.
+pub struct CreateDomain {
+    pub name: Name,
+    pub base: str,
+    pub default: Option<Expr>,
+    pub not_null: bool,
+    pub checks: Vec<Check>,
+    /// The text to store in the table of types.
+    pub sql: str,
+}
 
 pub struct IndexedColumn { pub column: Name, pub collation: Option<Name>, pub descending: bool }
 
@@ -312,7 +337,7 @@ impl Show for Name {
 impl Show for Expr {
     fn show(x: Self, mut s: str) {
         s.push(match x {
-            .Literal(value) => "$value",
+            .Literal { value, .. } => "$value",
             .Column { table: .Some(table), name } => "$table.$name",
             .Column { table: .None, name } => "$name",
             // The space keeps `- -1` apart from the start of a comment.
@@ -445,6 +470,10 @@ impl Show for Statement {
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
             .DropIndex { name, if_exists } => "DROP INDEX ${flag("IF EXISTS ", if_exists)}$name",
+            .CreateEnum { name, labels } => "CREATE TYPE $name AS ENUM (${std.text.join([quoted(label, "'") for label in labels], ", ")})",
+            .CreateDomain(d) => "CREATE DOMAIN ${d.name} AS ${d.base}${after(" DEFAULT ", d.default)}${flag(" NOT NULL", d.not_null)}${std.text.join([" $check" for check in d.checks], "")}",
+            .AddLabel { name, label, if_not_exists } => "ALTER TYPE $name ADD VALUE ${flag("IF NOT EXISTS ", if_not_exists)}${quoted(label, "'")}",
+            .DropType { name, if_exists, only_domain } => "DROP ${if only_domain { "DOMAIN" } else { "TYPE" }} ${flag("IF EXISTS ", if_exists)}$name",
             .Begin(mode) => match mode { .Deferred => "BEGIN", .Immediate => "BEGIN IMMEDIATE", .Exclusive => "BEGIN EXCLUSIVE", .Concurrent => "BEGIN CONCURRENT" },
             .Commit => "COMMIT",
             .Rollback => "ROLLBACK",

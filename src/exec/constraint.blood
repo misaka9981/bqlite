@@ -1,12 +1,14 @@
 namespace bqlite
 
-// The rules for one row alone: NOT NULL, the types of a STRICT table, and CHECK. Rules between two tables are in
+// The rules for one row alone: NOT NULL, the types of a STRICT table, the types of the user, and CHECK. Rules between two tables are in
 // foreign_key.blood, and rules between two rows of a table are in unique.blood.
 
 /// The expressions of a CREATE TABLE, ready to run.
 pub struct Rules {
     /// The default of each column.
     defaults: Vec<Formula>,
+    /// Only for columns with a type of the user.
+    types: Vec<TypeRule>,
     checks: Vec<ReadyCheck>,
     /// For each index of the table, its WHERE.
     partial: Vec<Option<ReadyCheck>>,
@@ -14,6 +16,12 @@ pub struct Rules {
 
 /// A condition about one row. `reads` has the columns in it.
 struct ReadyCheck { name: str, condition: Formula, reads: Vec<u64> }
+
+/// What the type of the user wants from the values of a column.
+struct TypeRule { column: u64, user_type: UserType, checks: Vec<ReadyCheck> }
+
+/// For a table whose rows do not change.
+fn Rules.none() -> Rules { Rules { defaults: [], types: [], checks: [], partial: [] } }
 
 /// Why a new row is not allowed, and what this does to the statement and its transaction. IGNORE is not here, because it
 /// only skips the row.
@@ -23,7 +31,17 @@ pub struct Broken { pub reason: str, pub action: OnConflict }
 fn Planner.rules(mut p: Planner, schema: Schema, indexes: Vec<Index>) -> Rules fails { Refused } {
     let scopes = std.mem.replace(mut p.scopes, [Scope.new(0)])
     let queries = p.queries.len()
+    let as_sqlite3 = std.mem.replace(mut p.as_sqlite3, true)
     let defaults = [if column.default is .Some(e) { p.bind(e)?.formula.clone() } else { Formula.Constant(.Null) } for column in schema.columns]
+    let types: Vec<TypeRule> = []
+    for ColumnType { column, user_type } in schema.types {
+        let checks: Vec<ReadyCheck> = []
+        if user_type is .Domain(domain) {
+            checks = p.domain_checks(domain)?
+            if schema.columns[column].default.is_none() { defaults[column] = p.domain_default(domain)? }
+        }
+        types.push(TypeRule { column, user_type: user_type.clone(), checks })
+    }
     p.scopes[0].add_table(schema.name, schema)
     let checks = [p.ready_check(check.name, check.condition)? for check in schema.checks]
     let now = std.mem.replace(mut p.now, .None)
@@ -32,11 +50,36 @@ fn Planner.rules(mut p: Planner, schema: Schema, indexes: Vec<Index>) -> Rules f
     p.now = now
     if p.queries.len() > queries { fail Refused { reason: "a CHECK, a DEFAULT, or an index of ${schema.name} has a query inside, and that is not allowed" } }
     p.scopes = scopes
-    Rules { defaults, checks, partial }
+    p.as_sqlite3 = as_sqlite3
+    Rules { defaults, types, checks, partial }
+}
+
+/// The rules of a domain. In its CHECK, the word VALUE is the only column of the row.
+fn Planner.domain_checks(mut p: Planner, domain: CreateDomain) -> Vec<ReadyCheck> fails { Refused } {
+    let scope = Scope.new(0)
+    scope.tables.push(ScopeTable { name: "", columns: [ScopeColumn { name: "VALUE", affinity: .Some(affinity_of(domain.base)), collation: .None, labels: .None, at: 0 }], rowid: .None, shared: [] })
+    scope.end = 1
+    let scopes = std.mem.replace(mut p.scopes, [scope])
+    let queries = p.queries.len()
+    let checks = [p.ready_check(check.name, check.condition)? for check in domain.checks]
+    if p.queries.len() > queries { fail Refused { reason: "a CHECK of the domain ${domain.name.text} has a query inside, and that is not allowed" } }
+    p.scopes = scopes
+    checks
+}
+
+fn Planner.domain_default(mut p: Planner, domain: CreateDomain) -> Formula fails { Refused } {
+    let .Some(value) = domain.default else { return .Constant(.Null) }
+    let scopes = std.mem.replace(mut p.scopes, [Scope.new(0)])
+    let queries = p.queries.len()
+    let bound = p.bind(value)?
+    no_enum(bound, value)?
+    if p.queries.len() > queries { fail Refused { reason: "the DEFAULT of the domain ${domain.name.text} has a query inside, and that is not allowed" } }
+    p.scopes = scopes
+    bound.formula.clone()
 }
 
 fn Planner.ready_check(mut p: Planner, name: str, condition: Expr) -> ReadyCheck fails { Refused } {
-    let formula = p.bind(condition)?.formula.clone()
+    let formula = p.bind_truth(condition)?.formula.clone()
     ReadyCheck { name: name.clone(), condition: formula, reads: std.mem.take(mut p.scopes[0].used) }
 }
 
@@ -68,7 +111,7 @@ fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>
         if !(row.values[i] is .Null) || schema.rowid_column == .Some(i) || !is_set(set, i) { continue }
         match chosen ?? declared {
             // Here REPLACE takes the default. If that is NULL too, the check below refuses it.
-            .Replace if schema.columns[i].default.is_some() => row.values[i] = rules.default(i, mut pager)?,
+            .Replace if schema.has_default(i) => row.values[i] = rules.default(i, mut pager)?,
             .Ignore => return false,
             action => fail Broken { reason: "NOT NULL constraint failed: ${schema.name}.${schema.columns[i].name}", action },
         }
@@ -79,6 +122,13 @@ fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>
             fail Broken { reason: "NOT NULL constraint failed: ${schema.name}.${column.name}", action: .Abort }
         }
         row.values[i] = column.affinity.convert(std.mem.replace(mut row.values[i], .Null))
+    }
+    for rule in rules.types {
+        if !is_set(set, rule.column) { continue }
+        let .Some(reason) = rule.broken_by(row.values[rule.column], mut pager)? else { continue }
+        let action = chosen ?? .Abort
+        if action == .Ignore { return false }
+        fail Broken { reason: "${schema.name}.${schema.columns[rule.column].name}: $reason", action }
     }
     if !(rules.checks.view_of().any { check => check.applies(set) }) { return true }
 
@@ -92,6 +142,25 @@ fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>
         fail Broken { reason: "CHECK constraint failed: ${check.name}", action }
     }
     true
+}
+
+/// Why the type does not allow the value. The planner lets no wrong label through, but sqlite3 can have written a wrong
+/// number, and this stops bqlite from copying it.
+fn TypeRule.broken_by(rule: TypeRule, v: Value, mut pager: Pager) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match rule.user_type {
+        .Enum(labels) => if v is .Null || labels.has(v) { .None } else { .Some("$v is not the number of a label. The type ${labels.name} has the numbers 1 to ${labels.labels.len()}") },
+        .Domain(domain) => {
+            let name = domain.name.text
+            if v is .Null && domain.not_null { return .Some("the domain $name does not allow NULL") }
+            let base = affinity_of(domain.base)
+            let fits = match v { .Null => true, .Integer(_) => base == .Integer || base == .Numeric, .Real(_) => base == .Real || base == .Numeric, .Text(_) => base == .Text, .Blob(_) => base == .Blob }
+            if !fits { return .Some("$v does not have the type ${domain.base} of the domain $name") }
+            for check in rule.checks {
+                if check.truth(Row { rowid: 0, values: [v.clone()] }, mut pager)? == .Some(false) { return .Some("$v breaks the rule of the domain $name: CHECK (${check.name})") }
+            }
+            .None
+        }
+    }
 }
 
 fn Rules.default(rules: Rules, i: u64, mut pager: Pager) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

@@ -73,7 +73,7 @@ fn Planner.conditions(mut p: Planner, expr: Expr) -> Vec<Condition> fails { Refu
     }
     let top = p.scopes.len() - 1
     let (used, used_outer) = (p.scopes[top].used.len(), p.scopes[top].outer.len())
-    let formula = p.bind(expr)?.formula.clone()
+    let formula = p.bind_truth(expr)?.formula.clone()
     [Condition { formula, text: "$expr", uses: p.scopes[top].used.view_of()[used..].to_vec(), outer: p.scopes[top].outer.view_of()[used_outer..].to_vec(), part: .None }]
 }
 
@@ -287,6 +287,7 @@ fn Planner.usable_indexes(mut p: Planner, table: Table, first: u64) -> Vec<(Inde
     scope.add_table(table.schema.name, table.schema)
     let scopes = std.mem.replace(mut p.scopes, [scope])
     let now = std.mem.replace(mut p.now, .None)
+    let as_sqlite3 = std.mem.replace(mut p.as_sqlite3, true)
     let found: Vec<(Index, Vec<Condition>)> = []
     for index in table.indexes {
         // An index with a condition that bqlite does not understand is not used.
@@ -295,6 +296,7 @@ fn Planner.usable_indexes(mut p: Planner, table: Table, first: u64) -> Vec<(Inde
     }
     p.scopes = scopes
     p.now = now
+    p.as_sqlite3 = as_sqlite3
     found
 }
 
@@ -337,6 +339,10 @@ fn Planner.share(mut p: Planner, left: u64, name: str, kind: JoinKind, has_right
     }
     for column in before { p.scopes[top].used.push(column.at) }
     for column in after { p.scopes[top].used.push(column.at) }
+    for column in before.view_of() {
+        if column.labels == after[0].labels { continue }
+        if (if column.labels.is_some() { column.labels } else { after[0].labels }) is .Some(labels) { fail labels.mismatch("USING ($name)") }
+    }
     // If there are several columns on the left, the first one still decides how to compare.
     let (affinity, declared) = (before[0].affinity, before[0].collation)
     let (a, b) = (bound_columns(before), bound_columns(after))

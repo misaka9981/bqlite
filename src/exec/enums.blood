@@ -1,0 +1,133 @@
+namespace bqlite
+
+// Where a value of an enum may stand. In a row it is a number, but nobody may use it as one by accident. So each operator and
+// each function decides here, while the statement is planned, what an enum means to it. PostgreSQL decides in the same way:
+//
+//   s > 'small'            the label becomes its number: s > 1. Then an index on s can find the rows.
+//   coalesce(s, 'large')   the same, and the result is a value of the enum too
+//   s || '!'               a text, so the number becomes its label
+//   s + 1, s LIKE 'x'      refused. So is s next to a column with numbers or texts, or with another enum.
+//
+// A `Bound` whose value is such a number has `labels`. They go with it through subqueries, UNION, and CASE. At the very end,
+// `Plan.next` puts the label into the result.
+
+/// The types that the place around a query wants for its result columns. Shorter, or empty, if it wants nothing.
+fn wanted_at(wanted: Vec<Option<EnumType>>, i: u64) -> Option<EnumType> { if i < wanted.len() { wanted[i].clone() } else { .None } }
+
+fn Bound.is_of(value: Bound, wanted: EnumType) -> bool { value.labels is .Some(labels) && labels == wanted }
+
+/// The value in a place that wants this enum. A text in quotes is a label there, and becomes its number. A wrong label is an
+/// error. NULL fits everywhere, and other values stay as they are.
+fn Planner.given(mut p: Planner, move value: Bound, wanted: EnumType) -> Bound fails { Refused } {
+    if value.labels.is_some() || value.chosen.is_some() { return value }
+    if value.formula is .Constant(.Null) { return Bound { labels: .Some(wanted.clone()), ..value } }
+    if value.literal is .Some(at) && value.formula is .Constant(.Text(label)) {
+        let number = wanted.number_of(label)?
+        p.numbers.push((at, number))
+        return Bound { labels: .Some(wanted.clone()), ..plain(.Constant(.Integer(number)), []) }
+    }
+    value
+}
+
+fn Planner.given_all(mut p: Planner, move values: Vec<Bound>, wanted: Vec<Option<EnumType>>) -> Vec<Bound> fails { Refused } {
+    if wanted.is_empty() { return values }
+    for i in 0..values.len() { if wanted_at(wanted, i) is .Some(labels) { values[i] = p.given(values[i].clone(), labels)? } }
+    values
+}
+
+/// Looks at rows of values that stand below each other, such as the parts of a UNION. In each column, either all are of the
+/// same enum or none is. Returns what to ask for if only some are of an enum. If that was asked for already, it is an error.
+fn types_together(rows: Vec<Vec<Bound>>, wanted: Vec<Option<EnumType>>, place: str) -> Option<Vec<Option<EnumType>>> fails { Refused } {
+    if !(rows.view_of().any { row => row.view_of().any { value => value.labels.is_some() } }) { return .None }
+    let types = [wanted_at(wanted, i) for i in 0..rows[0].len()]
+    let changed = false
+    for i in 0..types.len() {
+        let found: Option<EnumType> = .None
+        for row in rows { if found.is_none() { found = row[i].labels.clone() } }
+        let .Some(labels) = found else { continue }
+        if (rows.view_of().all { row => row[i].labels == found }) { continue }
+        if types[i].is_some() { fail labels.mismatch(place) }
+        types[i] = found.clone()
+        changed = true
+    }
+    if changed { .Some(types) } else { .None }
+}
+
+/// The enum of values that are compared with each other, or of which one is the result. `None` if none of them is of an enum.
+/// If one is, all others must be of the same enum.
+fn Planner.same_type(mut p: Planner, mut parts: Vec<Bound>, expr: Expr) -> Option<EnumType> fails { Refused } {
+    let .Some(first) = parts.find_index { part => part.labels.is_some() } else { return .None }
+    let .Some(wanted) = parts[first].labels.clone() else { return .None }
+    for i in 0..parts.len() {
+        parts[i] = p.given(parts[i].clone(), wanted)?
+        if !parts[i].is_of(wanted) { fail wanted.mismatch("$expr") }
+    }
+    .Some(wanted)
+}
+
+fn EnumType.mismatch(t: EnumType, place: str) -> Refused {
+    Refused { reason: "$place: a value of the enum ${t.name} goes only with another value of ${t.name}, or with a label in quotes such as ${quoted(t.labels[0], "'")}. CAST(... AS ${t.name}) makes one from a text, and CAST(... AS TEXT) gives the label" }
+}
+
+/// Refuses an enum in an expression that takes only numbers or texts.
+fn no_enum(value: Bound, expr: Expr) fails { Refused } {
+    if value.labels is .Some(labels) { fail Refused { reason: "$expr: this does not work with a value of the enum ${labels.name}. CAST(... AS TEXT) gives its label" } }
+}
+
+/// Whether the operator compares two values. Then a label may stand next to a value of an enum.
+fn BinaryOp.compares(op: BinaryOp) -> bool { op is .Is | .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual }
+
+/// Reads an expression that must be true or false.
+fn Planner.bind_truth(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
+    let bound = p.bind(expr)?
+    if bound.labels is .Some(labels) { fail Refused { reason: "$expr is a value of the enum ${labels.name}, and that is neither true nor false. Compare it with a label, as in: $expr = ${quoted(labels.labels[0], "'")}" } }
+    bound
+}
+
+/// The value as a text, if it is of an enum.
+fn Bound.with_label(value: Bound) -> Bound {
+    let .Some(labels) = value.labels else { return value.clone() }
+    Bound { affinity: .Some(.Text), ..plain(.Label { value: value.formula.clone(), labels: labels.clone() }, []) }
+}
+
+/// What a function does with the enums among its arguments. Returns the enum of its result.
+fn Planner.enum_arguments(mut p: Planner, function: Function, mut arguments: Vec<Bound>, expr: Expr) -> Option<EnumType> fails { Refused } {
+    match function {
+        .Coalesce | .Max | .Min | .Nullif => return p.same_type(mut arguments, expr)?,
+        .Concat | .ConcatWs | .Quote => for i in 0..arguments.len() { arguments[i] = arguments[i].with_label() },
+        _ => for argument in arguments { no_enum(argument, expr)? },
+    }
+    .None
+}
+
+/// CAST with one side that is a type of the user.
+fn Planner.cast_to(mut p: Planner, move value: Bound, wanted: UserType, expr: Expr) -> Bound fails { Refused } {
+    let labels = match wanted {
+        .Enum(labels) => labels.clone(),
+        .Domain(domain) => fail Refused { reason: "$expr: bqlite checks the rules of a domain only when it writes a row. Use CAST(... AS ${domain.base})" },
+    }
+    let ready = p.given(value, labels)?
+    if ready.is_of(labels) { return ready }
+    let is_number = ready.affinity is .Some(affinity) && affinity.is_number() || ready.formula is .Constant(.Integer(_) | .Real(_))
+    if ready.labels.is_some() || is_number { fail labels.mismatch("$expr") }
+    Bound { labels: .Some(labels.clone()), affinity: .Some(.Integer), ..plain(.Number { value: ready.formula.clone(), labels }, []) }
+}
+
+/// The formula for a new value of the column at this position. The position after the last column is the rowid.
+fn Planner.value_for(mut p: Planner, move value: Bound, schema: Schema, at: u64) -> Formula fails { Refused } {
+    if schema.enum_of(at) is .Some(labels) { value = p.given(value, labels)? }
+    if check_fits(value, schema, at)?.is_some() { value.with_label().formula.clone() } else { value.formula.clone() }
+}
+
+/// Refuses a value that cannot go into the column. Returns the enum of the value if the column has a type for texts, because
+/// then it gets the label.
+fn check_fits(value: Bound, schema: Schema, at: u64) -> Option<EnumType> fails { Refused } {
+    let is_rowid = at == schema.columns.len()
+    let wanted = schema.enum_of(at)
+    if value.labels == wanted { return .None }
+    // An enum in a column for texts is the only case left that is allowed.
+    if wanted.is_none() && !is_rowid && !schema.columns[at].affinity.is_number() { return value.labels.clone() }
+    let place = if is_rowid { "${schema.name}.rowid" } else { "${schema.name}.${schema.columns[at].name}" }
+    if (if wanted.is_some() { wanted } else { value.labels.clone() }) is .Some(labels) { fail labels.mismatch(place) }
+    .None
+}

@@ -74,7 +74,7 @@ fn Writer.find(w: Writer, name: str) -> Option<u64> {
 fn Writer.open_for_reading(mut w: Writer, catalog: Catalog, name: str) -> Option<u64> fails { Refused } {
     if w.find(name) is .Some(i) { return .Some(i) }
     let .Some(table) = catalog.find(name)? else { return .None }
-    w.tables.push(OpenTable { table, rules: Rules { defaults: [], checks: [], partial: [] } })
+    w.tables.push(OpenTable { table, rules: Rules.none() })
     .Some(w.tables.len() - 1)
 }
 
@@ -174,10 +174,18 @@ fn Writer.push_rules(w: Writer, mut lines: Vec<str>, at: u64, event: RowEvent, c
             let column = schema.columns[i]
             if column.not_null is .Some(declared) && schema.rowid_column != .Some(i) && is_set(set, i) {
                 let action = chosen ?? declared
-                lines.push("${indent}NOT NULL ${schema.name}.${column.name}, else ${if action != .Replace { "$action" } else if column.default.is_some() { "use the default" } else { "ABORT" }}")
+                lines.push("${indent}NOT NULL ${schema.name}.${column.name}, else ${if action != .Replace { "$action" } else if schema.has_default(i) { "use the default" } else { "ABORT" }}")
             }
         }
         if (schema.columns.view_of().any { column => column.only.is_some() }) { lines.push("${indent}${schema.name} is STRICT: each value has the type of its column, else ABORT") }
+        for rule in w.tables[at].rules.types {
+            if !is_set(set, rule.column) { continue }
+            let wanted = match rule.user_type {
+                .Enum(labels) => "is a label of ${labels.name}",
+                .Domain(domain) => "follows the domain ${domain.name.text}${if domain.not_null { " NOT NULL" } else { "" }}${std.text.join([" CHECK (${check.name})" for check in rule.checks], "")}",
+            }
+            lines.push("${indent}${schema.name}.${schema.columns[rule.column].name} $wanted, else ${if chosen is .Some(action) && action != .Replace { action } else { OnConflict.Abort }}")
+        }
         for check in w.tables[at].rules.checks { if check.applies(set) { lines.push("${indent}CHECK ${check.name}, else ${if chosen is .Some(action) && action != .Replace { action } else { OnConflict.Abort }}") } }
         for key in keys {
             let rule = if key.index is .Some(i) { "UNIQUE ${schema.name}(${std.text.join([schema.columns[column.at].name.clone() for column in w.tables[at].table.indexes[i].columns], ", ")})" } else { "the rowid is free" }

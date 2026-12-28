@@ -1,0 +1,145 @@
+namespace bqlite
+
+test "the stored text of a table has numbers for the labels, and the same meaning for sqlite3" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TYPE size AS ENUM ('small', 'it''s')")?
+        for (given, stored) in [
+            ("s size", "s size INTEGER"), ("s size INTEGER", "s size INTEGER"), ("s \"size\" INTEGER NOT NULL", "s size INTEGER NOT NULL"), ("s size DEFAULT 'small'", "s size INTEGER DEFAULT 1"), ("s size DEFAULT ( 'it''s' ) NOT NULL", "s size INTEGER DEFAULT ( 2 ) NOT NULL"),
+            ("s size CHECK (s<'it''s'AND s>'small')", "s size INTEGER CONSTRAINT \"s<'it''s'AND s>'small'\" CHECK (s<2 AND s>1)"),
+            ("s size, CONSTRAINT mine CHECK(s IN('small'))", "s size INTEGER, CONSTRAINT mine CHECK(s IN(1))"), ("s size CHECK (s IS NOT NULL)", "s size INTEGER CHECK (s IS NOT NULL)"),
+            // This table has no enum, so its text stays.
+            ("s sizes DEFAULT 'small' CHECK (s <> 'small')", "s sizes DEFAULT 'small' CHECK (s <> 'small')"),
+        ] {
+            let _ = run(mut db, "CREATE TABLE t($given)")?
+            assert run(mut db, "SELECT sql FROM sqlite_master WHERE name = 't'")? == ["CREATE TABLE t($stored)"]
+            let _ = run(mut db, "DROP TABLE t")?
+        }
+        let _ = run(mut db, "CREATE TABLE t(s size, x TEXT)")?
+        let _ = run(mut db, "CREATE INDEX small ON t(x) WHERE s='small'")?
+        assert column(mut db, "SELECT sql FROM sqlite_master WHERE name = 'small'")? == "CREATE INDEX small ON t(x) WHERE s=1"
+        assert steps(mut db, "SELECT x FROM t WHERE s = 'small' AND x = 'a'")?[2].contains("the index small")
+        for wrong in ["s size CHECK (s <> 1)", "s size CHECK (s <> 'big')", "s size DEFAULT 'big'", "s size DEFAULT 1", "s size CHECK (CAST(s AS TEXT) <> 'x')", "s size CHECK (s || 'x' <> 'x')", "x TEXT DEFAULT (CAST('small' AS size))", "s size COLLATE NOCASE", "s size TEXT", "s size(3)"] {
+            assert why_not(mut db, "CREATE TABLE u($wrong)")? != ""
+        }
+        assert why_not(mut db, "CREATE TABLE u(s size) STRICT")?.contains("unknown datatype for u.s")
+        for wrong in ["t(x) WHERE CAST(s AS TEXT) > 'a'", "t(x) WHERE s = 'big'", "t(x) WHERE s", "t(s COLLATE NOCASE)"] { assert why_not(mut db, "CREATE INDEX u ON $wrong")? != "" }
+    }
+}
+
+test "the default and the CHECK of an enum work with labels" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TYPE size AS ENUM ('small', 'medium', 'large')")?
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, s size DEFAULT 'medium' CHECK (s <> 'large'))")?
+        let _ = run(mut db, "INSERT INTO t DEFAULT VALUES")?
+        assert run(mut db, "SELECT * FROM t")? == ["1|medium"]
+        assert why_not(mut db, "UPDATE t SET s = 'large'")? == "CHECK constraint failed: s <> 'large'"
+        // The first CHECK gets a name in the file, and the second one must not take it.
+        let _ = run(mut db, "CREATE TABLE u(s size CHECK (s <> 'large') CHECK (s IS NOT NULL))")?
+        assert why_not(mut db, "INSERT INTO u VALUES (NULL)")? == "CHECK constraint failed: s IS NOT NULL"
+    }
+}
+
+test "a foreign key joins only columns of the same enum" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TYPE size AS ENUM ('small', 'large')", "CREATE TYPE other AS ENUM ('small', 'large')", "CREATE TABLE early(n INTEGER REFERENCES sizes)", "CREATE TABLE sizes(s size PRIMARY KEY)"] { let _ = run(mut db, sql)? }
+        for wrong in ["n INTEGER REFERENCES sizes", "n INTEGER REFERENCES sizes(s)", "o other REFERENCES sizes", "n INTEGER UNIQUE, s size REFERENCES t(n)"] { assert why_not(mut db, "CREATE TABLE t($wrong)")?.starts_with("foreign key mismatch") }
+        // The parent of this one came later.
+        assert why_not(mut db, "INSERT INTO early VALUES (1)")?.starts_with("foreign key mismatch")
+        let _ = run(mut db, "DROP TABLE early")?
+        let _ = run(mut db, "CREATE TABLE t(s size REFERENCES sizes ON UPDATE CASCADE)")?
+        let _ = run(mut db, "INSERT INTO sizes VALUES ('small')")?
+        let _ = run(mut db, "INSERT INTO t VALUES ('small')")?
+        assert why_not(mut db, "INSERT INTO t VALUES ('large')")?.starts_with("FOREIGN KEY constraint failed")
+        let _ = run(mut db, "UPDATE sizes SET s = 'large'")?
+        assert column(mut db, "SELECT s FROM t")? == "large"
+    }
+}
+
+test "the rules of a domain run for each new value, and the error names the domain and the column" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE DOMAIN email AS TEXT CHECK (VALUE LIKE '%_@_%')")?
+        let _ = run(mut db, "CREATE DOMAIN grade AS INTEGER DEFAULT 3 NOT NULL CHECK (VALUE > 0) CHECK (VALUE < 7)")?
+        let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, e email, g grade)")?
+        for good in ["(1, 'a@b', '5')", "(2, NULL, 6)"] { let _ = run(mut db, "INSERT INTO t VALUES $good")? }
+        let _ = run(mut db, "INSERT INTO t(id) VALUES (3)")?
+        for (change, reason) in [
+            ("INSERT INTO t VALUES (4, 'none', 1)", "t.e: 'none' breaks the rule of the domain email: CHECK (VALUE LIKE '%_@_%')"),
+            ("UPDATE t SET e = 'none' WHERE id = 1", "t.e: 'none' breaks the rule of the domain email: CHECK (VALUE LIKE '%_@_%')"),
+            ("UPDATE t SET g = g + 1", "t.g: 7 breaks the rule of the domain grade: CHECK (VALUE < 7)"),
+            ("INSERT INTO t VALUES (4, NULL, NULL)", "t.g: the domain grade does not allow NULL"),
+            ("INSERT INTO t VALUES (4, NULL, 2.5)", "t.g: 2.5 does not have the type INTEGER of the domain grade"),
+            ("INSERT INTO t VALUES (4, x'4142', 1)", "t.e: X'4142' does not have the type TEXT of the domain email"),
+            ("INSERT OR REPLACE INTO t VALUES (1, 'none', 1)", "t.e: 'none' breaks the rule of the domain email: CHECK (VALUE LIKE '%_@_%')"),
+        ] { assert why_not(mut db, change)? == reason }
+        let _ = run(mut db, "INSERT OR IGNORE INTO t VALUES (4, 'none', 1), (5, 'c@d', 1)")?
+        assert run(mut db, "SELECT * FROM t")? == ["1|a@b|5", "2|NULL|6", "3|NULL|3", "5|c@d|1"]
+        // As in SQLite, REPLACE takes the default for a NULL that is not allowed. Here NOT NULL is a rule of the column.
+        let _ = run(mut db, "CREATE TABLE u(g grade NOT NULL)")?
+        let _ = run(mut db, "INSERT OR REPLACE INTO u VALUES (NULL)")?
+        assert column(mut db, "SELECT g FROM u")? == "3"
+        for wrong in ["AS size2", "AS email", "AS VARCHAR(10)", "AS TEXT CHECK (other > 1)", "AS TEXT CHECK (VALUE IN (SELECT 1))", "AS TEXT DEFAULT ((SELECT 1))", "AS TEXT UNIQUE", "AS"] { assert why_not(mut db, "CREATE DOMAIN d $wrong")? != "" }
+        assert why_not(mut db, "SELECT CAST('a@b' AS email)")?.contains("Use CAST(... AS TEXT)")
+    }
+}
+
+test "a type gets only a name that leaves sqlite3 the right affinity" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for (name, base) in [("point", "TEXT"), ("point", "REAL"), ("tint", "BLOB"), ("charly", "BLOB"), ("text1", "NUMERIC"), ("really", "NUMERIC")] { assert why_not(mut db, "CREATE DOMAIN $name AS $base")?.contains("sqlite3 finds the type of a column by such letters") }
+        // With INTEGER after it, INT is there in any case, and it wins.
+        for name in ["point", "charly", "text1"] { assert why_not(mut db, "CREATE TYPE $name AS ENUM ('a')")? == "" }
+        for name in ["INTEGER", "text", "date", "\"a b\"", "\"select\"", "\"\"", "\"1a\""] { assert why_not(mut db, "CREATE TYPE $name AS ENUM ('a')")? != "" }
+        assert why_not(mut db, "CREATE TYPE POINT AS ENUM ('a')")? == "the type POINT exists already. Choose another name."
+        // A column may not get a new meaning. Without the base after it, the word means nothing.
+        let _ = run(mut db, "CREATE TABLE old(a later INTEGER, b soon)")?
+        assert why_not(mut db, "CREATE TYPE later AS ENUM ('a')")?.starts_with("the column old.a has the type later INTEGER already")
+        let _ = run(mut db, "CREATE TYPE soon AS ENUM ('a')")?
+        let _ = run(mut db, "INSERT INTO old VALUES (7, 7)")?
+        assert run(mut db, "SELECT * FROM old")? == ["7|7"]
+    }
+}
+
+test "a label can be added at the end, and a type is dropped only if no column uses it" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TYPE size AS ENUM ('small', 'large')")?
+        let _ = run(mut db, "CREATE TABLE t(s size)")?
+        let _ = run(mut db, "INSERT INTO t VALUES ('large'), ('small')")?
+        let _ = run(mut db, "ALTER TYPE Size ADD VALUE 'huge'")?
+        let _ = run(mut db, "INSERT INTO t VALUES ('huge')")?
+        assert column(mut db, "SELECT s FROM t ORDER BY s")? == "small large huge"
+        assert why_not(mut db, "ALTER TYPE size ADD VALUE 'medium' BEFORE 'large'")?.contains("a new one in the middle would change what the stored rows mean")
+        assert why_not(mut db, "ALTER TYPE size ADD VALUE 'huge'")? == "the type size has the label 'huge' already"
+        assert why_not(mut db, "ALTER TYPE size ADD VALUE IF NOT EXISTS 'huge'")? == ""
+        assert why_not(mut db, "DROP TYPE size")? == "cannot drop the type size, because the column t.s uses it. Drop that table first"
+        assert why_not(mut db, "DROP DOMAIN size")?.contains("is an enum and not a domain")
+        assert why_not(mut db, "DROP TYPE other")?.starts_with("there is no type other")
+        assert why_not(mut db, "DROP TYPE IF EXISTS other")? == ""
+        let _ = run(mut db, "DROP TABLE t")?
+        let _ = run(mut db, "DROP TYPE size")?
+        assert run(mut db, "SELECT * FROM bqlite_types")?.is_empty()
+        for wrong in ["INSERT INTO bqlite_types VALUES ('size', 1, 'x')", "DELETE FROM bqlite_types", "DROP TABLE bqlite_types", "CREATE INDEX i ON bqlite_types(type)"] { assert why_not(mut db, wrong)?.contains("bqlite keeps its types in the table bqlite_types") }
+    }
+}
+
+test "forms of CREATE TYPE that bqlite does not know are refused by their name" {
+    for (sql, reason) in [
+        ("CREATE TYPE t AS (a INTEGER)", "types with several fields"), ("CREATE TYPE t AS RANGE (subtype = float8)", "types for ranges"), ("CREATE TYPE t", "CREATE TYPE without AS ENUM"), ("CREATE TYPE t (input = f)", "CREATE TYPE without AS ENUM"),
+        ("ALTER TYPE t RENAME VALUE 'a' TO 'b'", "ALTER TYPE without ADD VALUE"), ("ALTER DOMAIN t DROP NOT NULL", "ALTER DOMAIN"), ("DROP TYPE t CASCADE", "CASCADE and RESTRICT"), ("CREATE DOMAIN t AS TEXT UNIQUE", "other rules in a domain"),
+    ] {
+        let found = try { let _ = parse(sql)?; "" } catch { Refused { reason } => reason }
+        assert found.contains("does not support $reason")
+    }
+    // A type needs at least one label.
+    assert try { parse("CREATE TYPE t AS ENUM ()")?.is_none() } catch { Refused { .. } => true }
+}

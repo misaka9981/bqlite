@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 10.
+Done: blocks 1 to 11.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -455,14 +455,21 @@ SELECT * FROM shirts WHERE s > 'small' ORDER BY s;      -- medium comes before l
 
 | File | Owns |
 |---|---|
-| `src/catalog/types.blood` | The user's types, stored in an ordinary table of the file |
-| `src/exec/` | Conversion when a value is stored, compared, or shown |
+| `src/catalog/types.blood` | The types, stored in an ordinary table of the file, and how a column finds its type |
+| `src/exec/enums.blood` | What an enum means to each operator and function |
+| `src/exec/type_change.blood` | The statements that change types, and the SQL text that the file gets |
+| `src/exec/constraint.blood` | The rules of a domain, next to the other rules for one row |
+| `tests/compare_types.py`, `postgres_types.py` | The same rows as plain columns in sqlite3, and the same answers as PostgreSQL 18 |
 
-- **sqlite3 can still open the file.** The types are rows in the table `bqlite_types`, and the stored SQL of a column names the type and then its base: `s size INTEGER`, `contact email TEXT`. sqlite3 reads the last word as the type.
+- **sqlite3 can still open the file.** The types are rows in the table `bqlite_types`, and the stored SQL of a column names the type and then its base: `s size INTEGER`, `contact email TEXT`. sqlite3 takes all these words for one type, and finds `INT` or `TEXT` in them.
 - **An enum value is stored as its number,** 1 for the first label. So the order of the labels is the order in every index, and sqlite3 agrees with it. sqlite3 shows the number.
-- **A domain** is a base type with a check for every column that uses it.
+- **A label becomes its number while the statement is planned,** so `s > 'small'` can use an index. The type goes with the value through subqueries, `UNION`, `CASE`, `min`, and `max`, and the last step of a query puts the label back. What does not know enums, such as `s + 1`, refuses them, so nobody sees a number by accident.
+- **`DEFAULT`, `CHECK`, and the `WHERE` of an index get numbers in the file:** `CHECK (s <> 'large')` becomes `CHECK (s <> 3)`, because sqlite3 runs them too. bqlite reads the new text again as sqlite3 would, and refuses the statement if it means something else.
+- **A domain** is a base type with `CHECK`, `NOT NULL`, and `DEFAULT` for every column that uses it. Its values have exactly the base type. The rules run when a row is written.
 - **`ALTER TYPE ... ADD VALUE`** adds a label at the end. In the middle it would change the numbers of stored rows, so it is refused.
 - **`DROP TYPE`** is refused while a column uses the type.
-- **A wrong label is an error,** in a comparison too, as in PostgreSQL. PostgreSQL is the judge for order and errors.
+- **A wrong label is an error,** in a comparison too, as in PostgreSQL. PostgreSQL is the judge for order and errors. `postgres_types.py` lists the differences on purpose, with their reasons.
 - **A name is refused if sqlite3 would read another base type from it:** `point` holds `INT`, so it cannot be a domain over `TEXT`.
-- **Not covered:** types with several fields, operators and index methods of the user. sqlite3 does not check the rules when it writes.
+- **Types change the answer, so reading them counts as a read** of a concurrent transaction, unlike the numbers of `ANALYZE`. A change of a type is a conflict for every concurrent transaction that writes in a file with types.
+- **Not covered:** types with several fields, operators and index methods of the user, `CASCADE`, `ALTER DOMAIN`, and `CAST` to a domain.
+- **Symptoms of the limits:** sqlite3 does not check the rules of a domain, and can write a number without a label. Then bqlite names the row and the repair. If sqlite3 drops `bqlite_types`, enum columns become plain integers. If a parent table with the wrong key type comes after its child, the error comes only at the first write.

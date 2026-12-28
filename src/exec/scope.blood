@@ -32,7 +32,14 @@ pub struct ScopeTable {
     pub shared: Vec<Shared>,
 }
 
-pub struct ScopeColumn { pub name: str, pub affinity: Option<Affinity>, pub collation: Option<Collation>, pub at: u64 }
+pub struct ScopeColumn {
+    pub name: str,
+    pub affinity: Option<Affinity>,
+    pub collation: Option<Collation>,
+    /// The enum, if the values are numbers of its labels.
+    pub labels: Option<EnumType>,
+    pub at: u64,
+}
 
 pub struct Shared { pub name: str, pub kind: JoinKind }
 
@@ -49,7 +56,7 @@ pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
         let column = schema.columns[i]
         // The column INTEGER PRIMARY KEY is the rowid under another name.
         let at = if schema.rowid_column == .Some(i) { rowid } else { first + i }
-        columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), at })
+        columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), labels: schema.enum_of(i), at })
     }
     scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), shared: [] })
     scope.end = rowid + 1
@@ -89,7 +96,7 @@ pub fn find_columns(tables: [ScopeTable], prefix: Option<Name>, name: str) -> Ve
             if prefix is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, table.name) { continue }
             let .Some(at) = table.rowid else { continue }
             if !found.is_empty() { fail ambiguous(prefix, name) }
-            found.push(ScopeColumn { name: name.clone(), affinity: .Some(.Integer), collation: .None, at })
+            found.push(ScopeColumn { name: name.clone(), affinity: .Some(.Integer), collation: .None, labels: .None, at })
         }
     }
     found
@@ -102,8 +109,9 @@ pub fn ambiguous(prefix: Option<Name>, name: str) -> Refused {
 
 /// The meaning of a column that `find_columns` found.
 pub fn bound_columns(found: Vec<ScopeColumn>) -> Bound {
-    let bounds = [Bound { formula: .Column(column.at), affinity: column.affinity, chosen: .None, declared: column.collation } for column in found]
-    if bounds.len() == 1 { bounds[0].clone() } else { call_of(.Coalesce, bounds) }
+    let bounds = [Bound { affinity: column.affinity, declared: column.collation, labels: column.labels.clone(), ..plain(.Column(column.at), []) } for column in found]
+    // `Planner.share` joins only columns of the same enum.
+    if bounds.len() == 1 { bounds[0].clone() } else { Bound { labels: bounds[0].labels.clone(), ..call_of(.Coalesce, bounds) } }
 }
 
 // --- Names in an expression ---
@@ -128,7 +136,9 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
                 p.scopes[level].used.push(column.at)
                 for inner in level + 1..p.scopes.len() { p.scopes[inner].outer.push(column.at) }
             }
-            return bound_columns(found)
+            let bound = bound_columns(found)
+            if p.as_sqlite3 { bound.labels = .None }
+            return bound
         }
         if prefix.is_some() { continue }
         for i in 0..p.scopes[level].aliases.len() {
