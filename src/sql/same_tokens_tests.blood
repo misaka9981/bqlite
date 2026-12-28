@@ -1,0 +1,46 @@
+namespace bqlite
+
+// The tokens must be the ones of the tag block-12a, where the tokenizer still worked on characters. The checksum here is what
+// that version gave for the same random texts. `python3 -I tests/same_tokens.py` runs this file in both versions, and gives them
+// all public queries and many more random texts too.
+
+/// Pieces that begin, end, or break a token.
+priv const PIECES: [str; 48] = [
+    "'", "'", "''", "\"", "`", "[", "]", "--", "/*", "*/", "\n", " ", "\t", ";", "x'", "X'", "0x", "0", "12", "9", "e", "E+", "1e-", ".", "_",
+    "a", "f", "xyz", "$$", "@", "?", "#", "!", "=", "<", ">", "|", "-", "/", "*", "(", ",", "~", "&", "é", "名", "SELECT", "\0",
+]
+
+/// The kind and the place of each token.
+priv fn token_list(sql: str) -> str {
+    let list = ""
+    let token = next_token(sql, 0)
+    loop {
+        let kind = match token.kind {
+            .Word => "word", .QuotedName => "name", .Text => "text", .Blob => "blob", .Number => "number",
+            .Symbol => "symbol", .Wrong => "wrong", .Unclosed => "unclosed", .End => "end",
+        }
+        list.push("$kind ${token.from} ${token.to} ")
+        if token.kind == .End || token.kind == .Unclosed { return list }
+        token = next_token(sql, token.to)
+    }
+}
+
+test "random texts have the same tokens as at block 12a" {
+    let rng = std.rand.seeded(12)
+    let sum: u64 = 0
+    for _ in 0..20000 {
+        let text = std.text.join([PIECES[rng.below(PIECES.len())].clone() for _ in 0..rng.below(12)], "")
+        sum = std.hash.xxh64(std.bytes.of_str(token_list(text)), sum)
+    }
+    assert sum == 4769068387010824057
+}
+
+/// tests/same_tokens.py sets BQLITE_TOKENS to a folder with texts, and this writes the tokens of each one. Otherwise it does nothing.
+test "all tokens" {
+    assert token_list("a 1") == "word 0 1 number 2 3 end 3 3 "
+    provide { std.sys.Host } {
+        let .Some(folder) = std.sys.Env.var("BQLITE_TOKENS") else { return }
+        let answers = [token_list(text) for text in std.text.split_views(std.sys.Fs.read_text("$folder/texts")?, "\0")]
+        std.sys.Fs.write("$folder/tokens", std.bytes.of_str(std.text.join(answers, "\n")))?
+    }
+}

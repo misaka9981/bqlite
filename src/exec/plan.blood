@@ -12,8 +12,8 @@ pub struct Plan {
     shown: Vec<Option<EnumType>>,
 }
 
-pub fn plan_select(move catalog: Catalog, select: Select, now: std.time.DateTime) -> Plan fails { Refused } {
-    let p = Planner.new(move catalog, now)
+pub fn plan_select(catalog: Catalog, select: Select, now: std.time.DateTime) -> Plan fails { Refused } {
+    let p = Planner.new(catalog, now)
     let query = p.query(select)?
     p.finish(query.plan, [column.labels.clone() for column in query.parts[0]])
 }
@@ -48,12 +48,14 @@ pub fn Plan.tree(mut plan: Plan, mut pager: Pager, indent: str, real: bool) -> s
 
 /// What is known while a statement is planned.
 pub struct Planner {
-    pub catalog: Catalog,
+    pub catalog: view Catalog,
     /// The scope of the outermost query first, and the current one last.
     pub scopes: Vec<Scope>,
     pub queries: Vec<Subquery>,
     /// What CURRENT_TIMESTAMP means. It is the same for all rows of a statement. `None` in the condition of an index.
     pub now: Option<std.time.DateTime>,
+    /// Whether something used it. Then the plan is only right for this statement.
+    pub used_clock: bool,
     /// Whether to read the types of the user as sqlite3 does. It knows an enum only as numbers. The CREATE statements in the
     /// file are read in this way, so both programs find the same in them. See type_change.blood.
     pub as_sqlite3: bool,
@@ -61,7 +63,7 @@ pub struct Planner {
     pub numbers: Vec<(u64, i64)>,
 }
 
-pub fn Planner.new(move catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), as_sqlite3: false, numbers: [] } }
+pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [] } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
 pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }

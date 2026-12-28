@@ -642,7 +642,7 @@ def main():
     started = time.monotonic()
     files = programs.public_files()
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor() as pool:
-        programs.build(pathlib.Path(folder))
+        programs.build(pathlib.Path(folder), syncs=False)
         bqlite = programs.bqlite
         public = [sql for path in files if path.stat().st_size < 20_000 for _, sql in read_public(path)]
         originals = cases(GOOD) * 3 + public

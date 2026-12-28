@@ -6,6 +6,7 @@ import os
 import pathlib
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,14 +37,37 @@ def check(ok, what, *details):
         sys.exit(1)
 
 
-def build(folder):
-    """Builds bqlite in the folder, or uses the program that tools/test-all built for all scripts."""
+# A library between bqlite and macOS that answers each sync at once. See also tests/measure_wal.py.
+NO_SYNC = """
+#include <fcntl.h>
+#include <stdarg.h>
+#include <unistd.h>
+static int no_fsync(int fd) { return 0; }
+static int no_full_sync(int fd, int command, ...) {
+    va_list rest; va_start(rest, command); void *argument = va_arg(rest, void *); va_end(rest);
+    return command == F_FULLFSYNC ? 0 : fcntl(fd, command, argument);
+}
+__attribute__((used, section("__DATA,__interpose"))) static struct { void *ours, *theirs; } pairs[] =
+    {{(void *)no_fsync, (void *)fsync}, {(void *)no_full_sync, (void *)fcntl}};
+"""
+
+
+def build(folder, syncs=True):
+    """Builds bqlite in the folder, or uses the program that tools/test-all built for all scripts.
+
+    A sync matters only if the power fails, and only the unit tests can try that. But the disk does one sync after another, so
+    with them the scripts mostly wait for each other. The two scripts with threads keep them, because the commits meet there.
+    Without a C compiler, all scripts do."""
     global bqlite
     if "BQLITE" in os.environ:
         bqlite = os.environ["BQLITE"]
-        return
-    bqlite = str(folder / "bqlite")
-    subprocess.run(["tools/blood", "build", "-o", bqlite], cwd=ROOT, check=True, capture_output=True)
+    else:
+        bqlite = str(folder / "bqlite")
+        subprocess.run(["tools/blood", "build", "-o", bqlite], cwd=ROOT, check=True, capture_output=True)
+    if not syncs and shutil.which("cc"):
+        (folder / "no_sync.c").write_text(NO_SYNC)
+        subprocess.run(["cc", "-dynamiclib", "-o", str(folder / "no_sync.dylib"), str(folder / "no_sync.c")], check=True)
+        os.environ["DYLD_INSERT_LIBRARIES"] = str(folder / "no_sync.dylib")
 
 
 def create(db):
@@ -86,6 +110,21 @@ def unit_test_files(folder, variable, test):
     files = sorted(folder.iterdir())
     check(len(files) > 50, f"the unit test {test} wrote only {len(files)} files")
     return files
+
+
+def old_and_new(folder, tag, test):
+    """Two copies of this repository, one as it was at the tag and one as it is now. Both get the file `test` of today."""
+    old, new = folder / "old", folder / "new"
+    for copy in (old, new):
+        copy.mkdir()
+        (copy / ".toolchain").symlink_to((ROOT / ".toolchain").resolve())
+    archive = subprocess.run(["git", "archive", tag], cwd=ROOT, check=True, capture_output=True).stdout
+    subprocess.run(["tar", "-x", "-C", old], input=archive, check=True)
+    for part in ("src", "tools"):
+        shutil.copytree(ROOT / part, new / part)
+    shutil.copy(ROOT / "package.blood", new)
+    shutil.copy(ROOT / test, old / test)
+    return old, new
 
 
 def public_files():

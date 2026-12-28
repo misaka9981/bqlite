@@ -218,7 +218,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-long-") as path:
         folder = pathlib.Path(path)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(limits, folder), (auto_vacuum, folder)]
         jobs += [(long_table_definitions, folder, shape) for shape in [(1024, 0), (4096, 12)]]
         for shape in SHAPES:

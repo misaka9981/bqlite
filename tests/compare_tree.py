@@ -272,7 +272,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-tree-") as path:
         folder = pathlib.Path(path)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         # The slowest come first, so that none of them is left alone at the end.
         jobs = [(unit_test_trees, folder / "trees"), (append_many, folder), (million_rows, folder), (open_during_changes, folder)]
         jobs += [(take_turns, folder, shape, order) for shape in SHAPES for order in ORDERS]

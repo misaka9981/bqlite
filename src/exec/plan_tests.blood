@@ -4,10 +4,17 @@ namespace bqlite
 priv fn run(mut db: Pager, sql: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { run_with(mut db, sql, .Cheapest)? }
 
 priv fn run_with(mut db: Pager, sql: str, joins: TestJoins) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let known = Known.new()
+    run_again(mut db, mut known, sql, joins)?
+}
+
+/// The same with what an earlier statement of the session left in `known`.
+priv fn run_again(mut db: Pager, mut known: Known, sql: str, joins: TestJoins) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(statement) = parse(sql)? else { return [] }
     let printed = std.bytes.Bytes.new()
-    match plan_statement(mut db, statement, whole_second(std.time.Timestamp { ns: 1000000000000000001 }), joins)? {
+    match plan_statement(mut db, mut known, statement, whole_second(std.time.Timestamp { ns: 1000000000000000001 }), joins)? {
         .Print(plan) => { while plan.next(mut db)? is .Some(row) { push_line(mut printed, row, "NULL") } }
+        .Insert(insert) => if run_plain_insert(mut db, mut known, insert)? is .Some(reason) { fail Refused { reason } },
         .Change(change) => if run_change(mut db, move change)? is .Some(reason) { fail Refused { reason } },
         .Explain(text) => printed.push_str(text),
     }

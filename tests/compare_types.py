@@ -374,7 +374,7 @@ def compare_names(folder):
     values = "VALUES (1.0), ('1'), ('1.5'), ('x'), (2.5), (x'41')"
     accepted = 0
     for base in ["INTEGER", "INT", "REAL", "TEXT", "BLOB", "NUMERIC"]:
-        lines = sqlite(":memory:", "".join(f"CREATE TABLE {name}(a {name} {base}, b {base}); INSERT INTO {name} SELECT column1, column1 FROM ({values}); SELECT count(*) FROM {name} WHERE typeof(a) <> typeof(b);\n" for name in names))
+        lines = sqlite(pathlib.Path(":memory:"), "".join(f"CREATE TABLE {name}(a {name} {base}, b {base}); INSERT INTO {name} SELECT column1, column1 FROM ({values}); SELECT count(*) FROM {name} WHERE typeof(a) <> typeof(b);\n" for name in names))
         db = new_file(folder, f"names-{base}", "")
         errors = run([programs.bqlite, "shell", str(db)], ["BEGIN", *[f"CREATE DOMAIN {name} AS {base}" for name in names], "COMMIT"])[1]
         for i, (name, different) in enumerate(zip(names, lines, strict=True)):
@@ -494,7 +494,7 @@ def main():
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         cases = [compare_stored_text, compare_names, compare_wrong_values, compare_transactions, compare_sessions]
         counts = programs.run_together([(case, folder) for case in cases] + [(compare_random, folder, seed) for seed in range(ROUNDS)])
         counts = sum([count for count in counts if count], collections.Counter())

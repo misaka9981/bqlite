@@ -1,0 +1,179 @@
+"""A session keeps the list of tables, and how to insert into them, from one statement to the next. Here, something changes
+between its statements, and SQLite in memory runs the same: the statements must use the new state at once.
+Exits with 1 at the first difference.
+
+Run from the repository root: python3 -I tests/compare_known.py
+"""
+
+import pathlib
+import re
+import sqlite3
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import programs
+from programs import bqlite_session, check, run_bqlite, run_together, sqlite, use_wal
+
+START = [
+    "CREATE TABLE t(a, b DEFAULT 'old', c)", "CREATE INDEX i1 ON t(a)", "CREATE UNIQUE INDEX i2 ON t(c, b)", "CREATE TABLE u(x UNIQUE, y)",
+    "INSERT INTO t VALUES (1, 'b1', 'c1'), (2, 'b2', 'c2'), (3, 'b3', 'c3')", "INSERT INTO u VALUES (1, 1)",
+]
+# Statements that the session runs before the change and after it. The first ones run without a plan, and the last one needs one.
+# `N` is another number each time.
+INSERTS = ["INSERT INTO t VALUES (N, 'N', 'N')", "INSERT INTO t(c, a) VALUES ('d', N), ('N', 5)", "INSERT INTO t(b, a) VALUES (N, 'N')", "INSERT INTO t(b) VALUES ('same')",
+           # A row with a parent, right after one without a parent that was refused: see "a table that refers to another one".
+           "INSERT INTO t VALUES (N, 'wrong', N)", "INSERT INTO t VALUES (N, 1, N)",
+           "INSERT INTO t VALUES (N, 'N', 'same', N)", "INSERT INTO u VALUES (N, N)", "INSERT INTO u VALUES (1, N)", "INSERT INTO t(c, b, a) SELECT 'N', x, y FROM u WHERE y > 1"]
+LOOKS = ["SELECT * FROM t ORDER BY rowid", "SELECT rowid, a FROM t WHERE a = 5", "SELECT * FROM u ORDER BY rowid", "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE 'sqlite_stat%' ORDER BY name"]
+
+CHANGES = {
+    "nothing": [],
+    "a new index": ["CREATE INDEX i3 ON t(b DESC, a)"],
+    "a new rule": ["CREATE UNIQUE INDEX i3 ON t(b) WHERE b LIKE 'b%'"],
+    "an index less": ["DROP INDEX i1"],
+    "a rule less": ["DROP INDEX i2"],
+    "another index with the same name": ["DROP INDEX i1", "CREATE INDEX i1 ON t(c)"],
+    "other columns": ["DROP TABLE t", "CREATE TABLE t(c, a INTEGER PRIMARY KEY, z CHECK (z IS NULL OR z <> 'same'), b UNIQUE DEFAULT 'new')"],
+    "the same columns in another order": ["DROP TABLE t", "CREATE TABLE t(c, b, a)"],
+    "the same table on other pages": ["DROP TABLE t", "CREATE TABLE v(x)", "CREATE TABLE t(a, b DEFAULT 'old', c)", "INSERT INTO v VALUES (1)"],
+    "no table": ["DROP TABLE t"],
+    "a table that refers to another one": ["DROP TABLE t", "CREATE TABLE t(a, b REFERENCES u(x), c)"],
+    "statistics": ["ANALYZE"],
+    "fewer rows": ["DELETE FROM t WHERE rowid > 2"],
+    # They split and merge the pages where the session put its last rows.
+    "many rows": ["CREATE TABLE digits(d)", "INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+                  "INSERT INTO t SELECT x.d, y.d || 'filler to make this row longer', x.d * 100 + y.d * 10 + z.d FROM digits x, digits y, digits z"],
+    "many rows that went away": ["INSERT INTO t SELECT t.a, t.b || u.c, t.c || u.rowid || s.rowid FROM t, t u, t s", "DELETE FROM t WHERE rowid > 3"],
+}
+# bqlite has no ALTER TABLE.
+OF_SQLITE = {
+    "one more column": ["ALTER TABLE t ADD COLUMN d DEFAULT 7"],
+    "a new name for a column": ["ALTER TABLE t RENAME COLUMN b TO d"],
+    "another table with this name": ["ALTER TABLE t RENAME TO w", "ALTER TABLE u RENAME TO t"],
+}
+# They fail, some of them after they changed many pages.
+FAILURES = ["CREATE UNIQUE INDEX i4 ON t(b)", "INSERT INTO t(a, c, b) SELECT 9, x, y FROM u UNION ALL SELECT 9, 1, 1 UNION ALL SELECT 9, 1, 1", "CREATE TABLE u(z)", "DROP TABLE missing", "INSERT INTO t(b) VALUES ('b1')"]
+
+
+def another_session(session, db, change):
+    session.run(".session 2")
+    answer = session.run("BEGIN; " + "".join(f"{sql}; " for sql in change) + "COMMIT;")
+    session.run(".session 1")
+    return answer
+
+
+def itself(session, db, change):
+    return session.run("".join(f"{sql}; " for sql in change))
+
+
+def itself_and_back(session, db, change):
+    """Also uses the change before it goes away."""
+    answer = session.run("BEGIN; " + "".join(f"{sql}; " for sql in change))
+    for sql in ("INSERT INTO t VALUES (70, 71, 72);", "INSERT INTO u VALUES (70, 71);", "ROLLBACK;"):
+        session.run(sql)
+    return answer
+
+
+def programs_change(run):
+    def change_file(session, db, change):
+        run(db, "BEGIN; " + "".join(f"{sql}; " for sql in change) + "COMMIT;")
+        return ""
+    return change_file
+
+
+WHO = {"another session": another_session, "itself": itself, "itself, with ROLLBACK": itself_and_back, "sqlite3": programs_change(sqlite), "another bqlite": programs_change(run_bqlite)}
+
+
+def outcome(answer):
+    """The rows, and each error as SQLite says it. If the SQL does not fit to the tables, only that counts."""
+    errors = re.findall(r"^error near line \d+: (.*)$", answer, re.M)
+    return [line for line in answer.splitlines() if not line.startswith("error near line ")], [failure(e) for e in errors]
+
+
+def failure(text):
+    # bqlite can say more behind the words of SQLite.
+    found = re.search(r"FOREIGN KEY constraint failed|\w+ constraint failed: .*?(?=\. |$)", text)
+    return found[0] if found else "error"
+
+
+def in_memory(memory, sql):
+    try:
+        return ["|".join("" if value is None else str(value) for value in row) for row in memory.execute(sql)], []
+    except sqlite3.Error as e:
+        return [], [failure(str(e))]
+
+
+def compare_case(folder, who, name, change, mode):
+    where = f"{name}, by {who}, {mode}"
+    db = folder / (re.sub(r"\W+", "-", where) + ".db")
+    programs.create(db)
+    memory = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+    memory.execute("PRAGMA foreign_keys = ON")
+    if mode == "with a log":
+        use_wal(db, always=True)
+    session, number = bqlite_session(db), 10
+
+    def same(sql):
+        ours, theirs = outcome(session.run(f"{sql};")), in_memory(memory, sql)
+        check(ours == theirs, f"another result with this change: {where}", sql, f"bqlite:  {ours}", f"sqlite3: {theirs}")
+
+    def use_tables(*also):
+        nonlocal number
+        for sql in (*INSERTS, *also, INSERTS[0], *LOOKS):
+            number += 1
+            same(re.sub(r"\bN\b", str(number), sql))
+
+    for sql in START:
+        same(sql)
+    use_tables()
+    if who == "itself" and mode == "a new log":
+        session.run("PRAGMA journal_mode = WAL;")
+    answer = WHO[who](session, db, change)
+    check("error" not in answer, f"the change failed: {where}", answer)
+    if who != "itself, with ROLLBACK":
+        for sql in change:
+            memory.execute(sql)
+    use_tables(*FAILURES)
+    # The same once more in a transaction. A statement that fails there takes back only itself.
+    same("BEGIN")
+    use_tables(*FAILURES)
+    same("COMMIT")
+    rest, code = session.leave()
+    check(rest == "" and code == 1, f"the shell did not end well: {where}", rest, code)
+    check(sqlite(db, "PRAGMA integrity_check;") == ["ok"], f"sqlite3 finds damage in the file: {where}", sqlite(db, "PRAGMA integrity_check;"))
+    memory.close()
+
+
+def compare_types(folder, who, mode):
+    """SQLite has no enums, but it can add a label: a row in the table of the types."""
+    db = folder / f"types-{who}-{mode}.db"
+    programs.create(db)
+    if mode == "with a log":
+        use_wal(db, always=True)
+    session = bqlite_session(db)
+    session.run("CREATE TYPE size AS ENUM ('small', 'large'); CREATE TABLE t(s size, x); INSERT INTO t VALUES ('small', 1); CREATE TABLE plain(x); INSERT INTO plain VALUES (1);")
+    check("is not a label" in session.run("INSERT INTO t VALUES ('huge', 2);"), "a label that nobody made works")
+    add = ["INSERT INTO bqlite_types VALUES ('size', 3, 'huge')" if who == "sqlite3" else "ALTER TYPE size ADD VALUE 'huge'"]
+    answer = WHO[who](session, db, add)
+    check("error" not in answer, f"the label could not be added by {who}", answer)
+    answer = "".join(map(session.run, ["INSERT INTO t VALUES ('huge', 3);", "INSERT INTO plain VALUES (2);", "SELECT s, x FROM t;", "SELECT x FROM plain;"]))
+    wanted = "small|1\n1\n2\n" if who == "itself, with ROLLBACK" else "small|1\nhuge|3\n1\n2\n"
+    check(answer.endswith(wanted) and ("is not a label" in answer) == ("ROLLBACK" in who), f"another result after a new label by {who}, {mode}", answer, wanted)
+    session.leave()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as folder:
+        folder = pathlib.Path(folder)
+        programs.build(folder, syncs=False)
+        jobs = [(compare_types, folder, who, mode) for who in WHO for mode in ("with a journal", "with a log")]
+        for mode in ("with a journal", "with a log", "a new log"):
+            for who in WHO if mode != "a new log" else ["itself"]:
+                changes = CHANGES | OF_SQLITE if who == "sqlite3" else CHANGES
+                jobs += [(compare_case, folder, who, name, change, mode) for name, change in changes.items()]
+        run_together(jobs)
+        print(f"{len(jobs)} changes between two statements: the session used the new state at once ({programs.checks} checks)")
+
+
+main()

@@ -1,0 +1,203 @@
+namespace bqlite
+
+// A session keeps its list of tables and its way to insert between two statements. Nobody may notice that, also when somebody else
+// changes the tables in between. tests/compare_known.py asks sqlite3 about the same.
+
+/// A session with what it keeps.
+priv struct Person { pager: Pager, known: Known }
+
+priv fn Person.run(mut person: Person, sql: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    run_again(mut person.pager, mut person.known, sql, .Cheapest)?
+}
+
+/// Statements as one transaction. Returns why it fails, or an empty text.
+priv fn Person.commit(mut person: Person, statements: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        person.pager.begin()?
+        errdefer person.pager.rollback()
+        for sql in statements { let _ = person.run(sql)? }
+        person.pager.commit()?
+        ""
+    } catch { Refused { reason } => reason, _ => ? }
+}
+
+/// Everything that the transaction read: the root of each tree, and the spans in it.
+priv fn all_reads(reads: Reads) -> str {
+    let lines: Vec<str> = []
+    for of in reads.trees {
+        let read = of.clone()
+        read.merge()
+        let spans = [if read.tree.order.is_empty() { span.of_rows() } else { span.of_entries() } for span in read.spans]
+        spans.sort()
+        lines.push("${read.tree.root}: ${std.text.join(spans, ", ")}")
+    }
+    lines.sort()
+    std.text.join(lines, "; ")
+}
+
+/// Tree 1 is the list of tables, and tree 5 has the types.
+test "a transaction writes down the same reads if its session knows the tables already" {
+    let tables = [
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name UNIQUE, age)", "CREATE INDEX by_age ON people(age)", "CREATE TYPE size AS ENUM ('small', 'large')",
+        "CREATE TABLE shirts(s size, owner REFERENCES people)", "INSERT INTO people VALUES (1, 'Ann', 30), (5, 'Bob', 40), (9, 'Cid', 50)",
+        "INSERT INTO shirts VALUES ('small', 1)",
+    ]
+    // These are the reads at the tag block-12a, which kept nothing.
+    let cases = [
+        ("INSERT INTO people VALUES (7, 'Dan', 1)", "1: all rows; 2: row 7; 3: the entries ('Dan'); 5: all rows"),
+        ("INSERT INTO people VALUES (5, 'Dan', 1)", "1: all rows; 2: row 5; 5: all rows"),
+        ("INSERT INTO people(name) VALUES ('Dan'), ('Eve')", "1: all rows; 2: rows 10 to 11; 3: the entries ('Dan'), the entries ('Eve'); 5: all rows"),
+        ("INSERT OR REPLACE INTO people VALUES (5, 'Ann', 1)", "1: all rows; 2: row 1, row 5; 3: the entries ('Ann'); 5: all rows; 6: all rows"),
+        ("INSERT INTO people(name, age) VALUES (abs(-3), 1)", "1: all rows; 2: row 10; 3: the entries (3); 5: all rows"),
+        ("INSERT INTO shirts VALUES ('large', 9)", "1: all rows; 2: row 9; 5: all rows; 6: row 2"),
+        ("UPDATE people SET age = 3 WHERE id = 5", "1: all rows; 2: row 5; 5: all rows"),
+        ("DELETE FROM people WHERE age = 50", "1: all rows; 2: row 9; 4: the entries (50); 5: all rows; 6: all rows"),
+        ("SELECT 1", "1: all rows; 5: all rows"),
+        ("SELECT count(*) FROM shirts", "1: all rows; 5: all rows; 6: all rows"),
+        ("CREATE TABLE more(x)", "1: all rows; 5: all rows"),
+    ]
+    for (sql, wanted) in cases {
+        for warm in [false, true] {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/data")?
+                create("/data", "a.db")?
+                let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+                defer person.pager.close()
+                person.pager.use_log(true)?
+                assert person.commit(tables)? == ""
+                // This also keeps the way to insert.
+                assert person.commit(["INSERT INTO people VALUES (20, 'Zoe', 1)", "DELETE FROM people WHERE id = 20"])? == ""
+                if !warm { person.known = Known.new() }
+                assert (person.known.version == person.pager.schema_version) == warm
+                person.pager.begin_concurrent()?
+                let _ = try { person.run(sql)? } catch { Refused { .. } => [], _ => ? }
+                dbg("$sql: ${all_reads(person.pager.reads)}")
+                assert all_reads(person.pager.reads) == wanted
+            }
+        }
+    }
+}
+
+test "a new table is a conflict also for a transaction that did not read the list again" {
+    provide { std.sys.MemFs } {
+        let Two { database, a, b } = two_sessions()?
+        defer database.close()
+        let (first, second) = (Person { pager: move a, known: Known.new() }, Person { pager: move b, known: Known.new() })
+        defer { first.pager.close(); second.pager.close() }
+        assert first.commit(["INSERT INTO notes VALUES (1)"])? == ""
+        first.pager.begin_concurrent()?
+        let _ = first.run("INSERT INTO notes VALUES (2)")?
+        assert second.commit(["CREATE TABLE more(x)"])? == ""
+        assert why_no_commit(mut first.pager)?.contains("read the list of tables")
+        // Now it knows the new table.
+        assert first.commit(["INSERT INTO more VALUES (3)", "INSERT INTO notes VALUES (4)"])? == ""
+        assert rows_now(mut second.pager, "SELECT x FROM notes")? == ["1", "4"]
+        assert rows_now(mut second.pager, "SELECT x FROM more")? == ["3"]
+    }
+}
+
+test "a session sees at once what another one did to a type" {
+    provide { std.sys.MemFs } {
+        let Two { database, a, b } = two_sessions()?
+        defer database.close()
+        let (first, second) = (Person { pager: move a, known: Known.new() }, Person { pager: move b, known: Known.new() })
+        defer { first.pager.close(); second.pager.close() }
+        assert first.commit(["CREATE TYPE size AS ENUM ('small')", "CREATE TABLE shirts(s size)", "INSERT INTO shirts VALUES ('small')"])? == ""
+        assert second.commit(["INSERT INTO shirts VALUES ('large')"])?.contains("large")
+        assert first.commit(["ALTER TYPE size ADD VALUE 'large'"])? == ""
+        assert second.commit(["INSERT INTO shirts VALUES ('large')"])? == ""
+        // A label that was taken back is no label.
+        second.pager.begin()?
+        let _ = second.run("ALTER TYPE size ADD VALUE 'huge'")?
+        let _ = second.run("INSERT INTO shirts VALUES ('huge')")?
+        second.pager.rollback()
+        assert second.commit(["INSERT INTO shirts VALUES ('huge')"])?.contains("huge")
+        assert first.commit(["DROP TABLE shirts", "DROP TYPE size", "CREATE TYPE size AS ENUM ('9')", "CREATE TABLE shirts(s size)"])? == ""
+        assert second.commit(["INSERT INTO shirts VALUES ('small')"])?.contains("small")
+        assert second.commit(["INSERT INTO shirts VALUES ('9')"])? == ""
+        assert rows_now(mut first.pager, "SELECT s FROM shirts")? == ["9"]
+    }
+}
+
+test "CURRENT_TIMESTAMP in a table is the time of each statement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open("/data/a.db")?
+        defer db.close()
+        db.begin()?
+        let known = Known.new()
+        let _ = run_again(mut db, mut known, "CREATE TABLE log(x, at DEFAULT CURRENT_TIMESTAMP)", .Cheapest)?
+        for i in 1i64..=3 {
+            let .Some(statement) = parse("INSERT INTO log(x) VALUES ($i)")? else { assert false; return }
+            match plan_statement(mut db, mut known, statement, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? {
+                .Insert(insert) => { let _ = run_plain_insert(mut db, mut known, insert)? },
+                .Change(change) => { let _ = run_change(mut db, move change)? },
+                _ => { assert false },
+            }
+        }
+        assert run(mut db, "SELECT at FROM log")? == ["1970-01-01 00:00:01", "1970-01-01 00:00:02", "1970-01-01 00:00:03"]
+    }
+}
+
+/// `(SELECT 1)` in the last column makes a statement need a plan. The rest must do the same without one.
+test "an INSERT without a plan does the same as one with a plan" {
+    let one = "(SELECT 1)"
+    let starts = ["INSERT INTO t VALUES", "INSERT INTO t(a, b, c, d) VALUES", "INSERT INTO T(d, c, b, a) VALUES", "INSERT INTO t(a, a, b, d) VALUES", "INSERT OR IGNORE INTO t(a, rowid, d, c) VALUES", "INSERT OR REPLACE INTO t(id, b, A, c) VALUES", "INSERT INTO t(a, b, c, wrong) VALUES", "INSERT INTO t(a, b, c) VALUES", "INSERT INTO missing VALUES"]
+    let rows = ["(1, 2, 3, ONE)", "(5, 6, 7, ONE), (8, 9, 10, ONE), (8, 9, 10, ONE)", "(-1, '2', X'00ff', ONE)", "(NULL, -0.0, 1e300, ONE)", "(-9223372036854775808, 9223372036854775807, 9223372036854775808, ONE)", "('it''s', '', '12', ONE)", "(1.0, '1.0', +1, ONE)", "(1, 2, ONE)"]
+    let answers: Vec<Vec<str>> = []
+    for last in ["1", one] {
+        let lines: Vec<str> = []
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/data")?
+            create("/data", "a.db")?
+            let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+            defer person.pager.close()
+            assert person.commit(["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b REAL CHECK (b <> 9), c UNIQUE, d DEFAULT 'none')"])? == ""
+            for start in starts { for row in rows {
+                for round in 0..2 { lines.push("$start $row, $round: ${person.commit(["$start ${row.replace("ONE", last)}"])?}") }
+                lines.push(std.text.join(rows_now(mut person.pager, "SELECT id, a, typeof(a), b, typeof(b), hex(c), typeof(c), d FROM t")?, "\n"))
+            } }
+        }
+        answers.push(lines)
+    }
+    for i in 0..answers[0].len() {
+        if answers[0][i] != answers[1][i] { dbg("${answers[0][i]}\nwith a plan: ${answers[1][i]}") }
+        assert answers[0][i] == answers[1][i]
+    }
+}
+
+test "more tables than a session keeps ready work too" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+        defer person.pager.close()
+        for i in 0..40 { assert person.commit(["CREATE TABLE t$i(x, y UNIQUE)"])? == "" }
+        for round in 0..3 { for i in 0..40 { assert person.commit(["INSERT INTO t$i VALUES ($i, $round)", "INSERT INTO t$i(y) VALUES (-1 - $round)"])? == "" } }
+        for i in 0..40 { assert rows_now(mut person.pager, "SELECT count(*), count(x), min(x), max(x) FROM t$i WHERE y < 3")? == ["6|3|$i|$i"] }
+        assert person.known.inserts.len() <= MOST_INSERTS
+    }
+}
+
+test "a session estimates with the numbers of now and not with those of its last statement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+        defer person.pager.close()
+        assert person.commit(["CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)", "CREATE INDEX by_a ON t(a)", "INSERT INTO t VALUES (1, 1, 1)", "ANALYZE"])? == ""
+        let query = "EXPLAIN SELECT b FROM t WHERE a = 1"
+        let plans: Vec<str> = []
+        // The first round is before the table grows, and the last one is after ANALYZE counted its rows.
+        for change in ["DELETE FROM t WHERE id > 1", "INSERT INTO t SELECT NULL, 1, '${"x".repeat(200)}' FROM t x, (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) y", "ANALYZE"] {
+            for _ in 0..4 { assert person.commit([change.clone()])? == "" }
+            person.pager.begin()?
+            defer person.pager.rollback()
+            let plan = std.text.join(person.run(query)?, "\n")
+            assert plan == std.text.join(run(mut person.pager, query)?, "\n")
+            plans.push(plan)
+        }
+        assert plans[0] != plans[1] && plans[1] != plans[2]
+    }
+}

@@ -1,0 +1,74 @@
+namespace bqlite
+
+// A search in an index compares the key with the bytes of an entry. The order must be the one of `compare_keys`, which has
+// the values of the entry. And that order must stay as it was, or bqlite would not find entries in files of today.
+
+/// Values of all kinds that are close to each other.
+priv fn close_values(mut rng: std.rand.Rng) -> Vec<Value> {
+    let values: Vec<Value> = [.Null, .Real(-std.f64.INFINITY), .Real(std.f64.INFINITY), .Real(-0.0), .Real(9223372036854775808.0), .Real(-9223372036854775808.0)]
+    // Each size that an integer can have in a record, and the reals next to it. From 2^53 on, a real cannot hold every integer.
+    for bits in [0i64, 1, 7, 8, 15, 16, 23, 31, 32, 47, 52, 53, 54, 62] {
+        for near in [-1i64, 0, 1] {
+            let n = (1i64 << bits) + near
+            for signed in [n, -n] {
+                values.push(.Integer(signed))
+                values.push(.Real(signed.to_f64()))
+                values.push(.Real(signed.to_f64() + 0.5))
+            }
+        }
+    }
+    values.push(.Integer(std.i64.MAX))
+    values.push(.Integer(std.i64.MIN))
+    for text in ["", " ", "  ", "a", "A", "a ", "A  ", "b", "[", "ab", "Ab", "aB", "é", "É", "éa", "ÉA", "K", "名", "\0", "a\0", "\t"] {
+        values.push(.Text(text.clone()))
+        values.push(.Blob(std.bytes.of_str(text)))
+    }
+    for _ in 0..60 {
+        let text = std.text.join([["a", "A", "b", "é", "É", " ", "名"][rng.below(7)].clone() for _ in 0..rng.below(5)], "").repeat(1 + rng.below(20))
+        values.push(if rng.below(4) == 0 { .Blob(std.bytes.of_str(text)) } else { .Text(text) })
+    }
+    values
+}
+
+test "a key and the bytes of an entry have the same order as their values" {
+    let rng = std.rand.seeded(12)
+    let values = close_values(mut rng)
+    let sum: u64 = 0
+    for collation in [Collation.Binary, .NoCase, .Rtrim] {
+        for descending in [false, true] {
+            let order = [KeyPart { collation, descending }, KeyPart { collation: .Binary, descending: !descending }]
+            for a in values {
+                for b in values {
+                    let key: Vec<Value> = [a.clone(), .Integer(rng.below(3).to_i64()), .Integer(rng.below(3).to_i64())]
+                    key.truncate(1 + rng.below(3))
+                    let entry: Vec<Value> = [b.clone(), .Integer(rng.below(3).to_i64()), .Integer(rng.below(3).to_i64())]
+                    let wanted = compare_keys(key, entry, order)
+                    let found = compare_with_record(key, encode_record(entry), order)?
+                    if found != wanted { dbg("$key and $entry") }
+                    assert found == wanted
+                    sum = sum * 31 % 1000000007 + match wanted { .Less => 1, .Equal => 2, .Greater => 3 }
+                }
+            }
+        }
+    }
+    // What `compare_keys` gave at the tag block-12a, where nothing compared bytes.
+    assert sum == 832323208
+}
+
+test "damage in an entry is refused, also behind the value that decides" {
+    let order = [KeyPart { collation: .Binary, descending: false }, KeyPart { collation: .Binary, descending: false }]
+    let good = encode_record([.Integer(5), .Text("abc"), .Integer(7)])
+    // | 4 | type codes 1, 19, 1 | 5 | abc | 7 |
+    let cases: Vec<(u64, u8, str)> = [
+        (0, 10, "wrong header size"), (2, 10, "unknown type code 10"), (2, 27, "longer than its row"), (5, 200, "not UTF-8"), (3, 7, "longer than its row"), (3, 0, "no rowid"),
+    ]
+    for (at, value, reason) in cases {
+        for first in [4i64, 5, 6] {
+            let bytes = good.clone()
+            bytes.set(at, value)
+            let one = try { let _ = compare_with_record([.Integer(first)], bytes, order)?; "" } catch { Refused { reason } => reason }
+            let other = try { let _ = decode_entry(bytes, 2)?; "" } catch { Refused { reason } => reason }
+            assert one == other && one.contains(reason)
+        }
+    }
+}

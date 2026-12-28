@@ -183,6 +183,35 @@ test "a commit on newer pages keeps the table and its indexes together" {
     }
 }
 
+/// Each session remembers the leaf page of its last new row. Both add rows between the same rows, so each one splits the pages
+/// that the other one remembers.
+test "two sessions that add rows in order to the same pages lose none" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        let ids: Vec<i64> = [1, 5, 9]
+        let rng = std.rand.seeded(4)
+        for round in 0i64..12 {
+            two.a.begin_concurrent()?
+            let count = 1 + rng.below(12).to_i64()
+            for i in 0..count { let _ = run(mut two.a, "INSERT INTO people VALUES (${round * 100 + 2 * i + 10}, '${"a".repeat(300)}', $i)")? }
+            two.b.begin_concurrent()?
+            for i in 0i64..25 { let _ = run(mut two.b, "INSERT INTO people VALUES (${round * 100 + 2 * i + 11}, '${"b".repeat(300)}', $i)")? }
+            two.b.commit()?
+            two.a.commit()?
+            // The next row belongs behind the last one of this session, where the other one has many now.
+            commit_alone(mut two.a, ["INSERT INTO people VALUES (${round * 100 + 2 * count + 10}, 'a', 0)"])?
+            for i in 0..=count { ids.push(round * 100 + 2 * i + 10) }
+            for i in 0i64..25 { ids.push(round * 100 + 2 * i + 11) }
+            ids.sort()
+            two.b.begin()?
+            assert [row.rowid for row in rows_between(mut two.b, Tree { root: 2 }, std.i64.MIN, std.i64.MAX)?] == ids
+            let _ = shape_of(mut two.b, Tree { root: 2 })?
+            two.b.rollback()
+        }
+    }
+}
+
 test "a statement that failed is not made again at the commit" {
     provide { std.sys.MemFs } {
         let two = two_sessions()?

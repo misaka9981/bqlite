@@ -43,14 +43,25 @@ test "a statement ends at a semicolon that is not inside something else" {
         ("BEGIN; SELECT 1; END;", "BEGIN;"),
     ]
     for (sql, expected) in cases {
-        let end = statement_end(sql, 0) ?? 0
-        std.test.assert_eq(sql, sql[..end], expected)
+        let first = split_statements(sql)[0]
+        assert first.complete
+        std.test.assert_eq(sql, sql[..first.to], expected)
     }
     // More lines must come before these end.
-    for sql in ["", "SELECT 1", "SELECT 'a;", "SELECT 1 /* ;", "SELECT 1 -- ;", "CREATE TRIGGER r INSERT ON t BEGIN SELECT 1;"] {
-        assert statement_end(sql, 0).is_none()
+    for sql in ["SELECT 1", "SELECT 'a;", "SELECT 1 /* ;", "SELECT 1 -- ;", "CREATE TRIGGER r INSERT ON t BEGIN SELECT 1;"] {
+        let statements = split_statements(sql)
+        assert statements.len() == 1 && !statements[0].complete && statements[0].to == sql.len()
     }
-    assert statement_end("SELECT 1; SELECT 2;", 9) == .Some(19)
+}
+
+test "a text splits into statements, and each one has its own places" {
+    let sql = "SELECT 1;\n-- one\nSELECT 'a;' ;; EXPLAIN CREATE TRIGGER r INSERT ON t BEGIN DELETE FROM a; END; SELECT 3 -- end"
+    let texts = [sql[one.from..one.to].clone() for one in split_statements(sql)]
+    assert texts == ["SELECT 1;", "\n-- one\nSELECT 'a;' ;", ";", " EXPLAIN CREATE TRIGGER r INSERT ON t BEGIN DELETE FROM a; END;", " SELECT 3 -- end"]
+    // The places in an error count from the start of the statement.
+    let second = split_statements(sql)[1]
+    assert second.tokens[1].kind == .Text && (second.tokens[1].from, second.tokens[1].to) == (15, 19)
+    for blank in ["", "  \n", "-- only this", "/* ;"] { assert split_statements(blank).is_empty() }
 }
 
 test "a place counts lines and characters from 1" {

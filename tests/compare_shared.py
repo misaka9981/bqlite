@@ -258,7 +258,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-shared-") as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         programs.run_together([(story, folder / f"story-{seed}", seed) for seed in range(6)])
         programs.run_together([(crowd, folder / f"crowd-{seed}", seed) for seed in range(2)])
     # Each of these must happen, or this test shows less than it says.

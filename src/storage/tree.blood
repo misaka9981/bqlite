@@ -77,15 +77,25 @@ fn Cursor.step(mut c: Cursor, mut p: Pager) -> Option<RawRow> needs { std.sys.Fs
 
 /// The largest rowid in the table, or `None` if it has no rows.
 pub fn Tree.largest_rowid(t: Tree, mut p: Pager) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let path = t.path_to(mut p, std.i64.MAX)?
+    let path = t.path_near_last(mut p, std.i64.MAX)?
     let leaf = p.tree_page(path[path.len() - 1].number)?
     if leaf.len() == 0 { return .None }
     .Some(leaf.cell(leaf.len() - 1)?.rowid)
 }
 
+/// Whether the table has a row with this rowid.
+pub fn Tree.has(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // Its place counts as read even if it is empty, as with a cursor.
+    if p.concurrent { p.reads.add(t.with_keys(), before_row(rowid), after_row(rowid)) }
+    let path = t.path_near_last(mut p, rowid)?
+    let place = path[path.len() - 1]
+    let leaf = p.tree_page(place.number)?
+    place.at < leaf.len() && leaf.cell(place.at)?.rowid == rowid
+}
+
 /// Adds a row at its place in rowid order. Returns false, and changes nothing, if the table has the rowid already.
 pub fn Tree.insert(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let path = t.path_to(mut p, rowid)?
+    let path = t.path_near_last(mut p, rowid)?
     let place = path[path.len() - 1]
     let leaf = p.tree_page(place.number)?
     if place.at < leaf.len() && leaf.cell(place.at)?.rowid == rowid { return false }
@@ -109,6 +119,23 @@ pub fn Tree.delete(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs
     remove_cell(mut p, mut path)?
     p.note_tree_change(.RemoveRow { tree: t, rowid })
     true
+}
+
+/// The same as `path_to`, but faster if the last search ended in the same leaf page. See `Pager.last_path`.
+fn Tree.path_near_last(t: Tree, mut p: Pager, rowid: i64) -> Vec<Step> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = p.last_path.clone()
+    if path.is_empty() || path[0].number != t.root || rowid < path[path.len() - 1].min || rowid > path[path.len() - 1].max {
+        path = t.path_to(mut p, rowid)?
+        p.last_path = path.clone()
+        return path
+    }
+    // Only the leaf page can have changed, so only it is checked again.
+    let leaf = path[path.len() - 1]
+    path.truncate(path.len() - 1)
+    leaf = open_page(mut p, path, leaf, false)?
+    leaf.at = p.tree_page(leaf.number)?.search(rowid)?
+    path.push(leaf)
+    path
 }
 
 /// The pages from the root down to the leaf page that has the rowid, or that would have it.

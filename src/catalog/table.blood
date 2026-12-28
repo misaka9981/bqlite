@@ -90,6 +90,7 @@ fn count_schema_change(mut pager: Pager) needs { std.sys.Fs } fails { std.sys.Io
     if std.bytes.load_u32_be(first, 44) == 0 { first.put_u32_be(44, 4) }
     first.put_u32_be(56, 1)
     pager.write_page(1, move first)
+    pager.schema_version += 1
     pager.reads.all = true
 }
 
@@ -105,6 +106,22 @@ pub struct Catalog {
     types: Vec<Vec<Value>>,
     /// Only tests change this.
     joins: TestJoins,
+}
+
+pub fn Catalog.empty() -> Catalog { Catalog { list: [], page_count: 0, format: 0, statistics: Statistics.new(), types: [], joins: .Cheapest } }
+
+/// Uses the catalog for one more statement, because nothing changed it since `read_catalog`. See `Known`.
+/// The answer of the statement still depends on the list and the types. So for the transaction, this is the same as reading them.
+fn Catalog.use_again(mut catalog: Catalog, mut pager: Pager) {
+    pager.has_read = true
+    if pager.concurrent {
+        let read: Vec<Tree> = [LIST]
+        if catalog.find_listed("table", TYPES) is .Some(types) { read.push(Tree { root: types.page.to_u32() }) }
+        for tree in read { pager.reads.add(tree.with_keys(), before_row(std.i64.MIN), after_row(std.i64.MAX)) }
+    }
+    catalog.page_count = pager.header.page_count.to_i64()
+    // Each statement reads the numbers for its own tables.
+    catalog.statistics = Statistics.new()
 }
 
 /// Reads the list of tables and checks that bqlite understands the file.
@@ -222,6 +239,9 @@ pub fn Table.find_row(table: Table, mut pager: Pager, rowid: i64) -> Option<Row>
     let rows = table.rows(mut pager, rowid, rowid, .Forward)?
     rows.next(mut pager, table.schema)?
 }
+
+/// Whether there is a row with this rowid. This does not read the row.
+pub fn Table.has_row(table: Table, mut pager: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } { table.tree.has(mut pager, rowid)? }
 
 /// The rowid for a new row that does not say which one it wants.
 pub fn Table.next_rowid(table: Table, mut pager: Pager) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

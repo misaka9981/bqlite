@@ -140,7 +140,7 @@ class Transaction:
 
     def begin(self, db, snapshot):
         self.twin, self.snapshot = copy_of(db), snapshot
-        self.before, self.undone = self.state(), 0
+        self.before, self.undone, self.counted = self.state(), 0, False
         if self.kind != "alone":
             self.twin.execute("BEGIN")
 
@@ -150,13 +150,18 @@ class Transaction:
     def changed(self):
         """Whether it changed something. If not, its commit writes nothing, and its place in the order is its snapshot."""
         version, changes = self.state()
-        # SQLite does not count the rows that ANALYZE writes.
-        return (version, changes - self.undone) != self.before or any(step.sql == "ANALYZE" and not step.error for step in self.steps)
+        return (version, changes - self.undone) != self.before or self.counted
+
+    def has_numbers(self):
+        return "sqlite_stat1" in {name for name, in self.twin.execute("SELECT name FROM sqlite_master")} and bool(self.twin.execute("SELECT 1 FROM sqlite_stat1").fetchall())
 
     def run_first(self, step):
         """Runs a step in the state of the snapshot. Returns what is different."""
-        changes = self.twin.total_changes
+        changes, numbers = self.twin.total_changes, self.has_numbers()
         different = step.run_again(self.twin)
+        if step.sql == "ANALYZE" and not step.error:
+            # SQLite does not count the rows that ANALYZE writes. If all tables are empty, there are none.
+            self.counted = self.counted or numbers or self.has_numbers()
         if step.error.startswith("FOREIGN KEY") or step.error and "OR FAIL" not in step.sql:
             # The whole statement was undone, but SQLite still counts the rows that OR REPLACE or a foreign key changed.
             self.undone += self.twin.total_changes - changes

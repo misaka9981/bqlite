@@ -201,7 +201,7 @@ def main():
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-statistics-") as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         large = folder / "large.db"
         make_large(large)
         # bqlite writes the numbers, and sqlite3 must agree with them.

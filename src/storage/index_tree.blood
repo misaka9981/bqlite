@@ -14,12 +14,15 @@ pub struct KeyPart { pub collation: Collation, pub descending: bool }
 /// Compares a key with an entry. A key can have only the first values of an entry. Then it equals all entries that start with them.
 pub fn compare_keys(key: [Value], entry: [Value], order: [KeyPart]) -> Ordering {
     for i in 0..std.num.min(key.len(), entry.len()) {
-        let part = if i < order.len() { order[i] } else { KeyPart { collation: .Binary, descending: false } }
+        let part = part_of(order, i)
         let found = compare_values(key[i], entry[i], part.collation)
         if found != .Equal { return if part.descending { found.reverse() } else { found } }
     }
     .Equal
 }
+
+/// How value number `i` of an entry is ordered. The rowid comes after the columns.
+fn part_of(order: [KeyPart], i: u64) -> KeyPart { if i < order.len() { order[i] } else { KeyPart { collation: .Binary, descending: false } } }
 
 /// A place between two entries: next to all entries that equal `key`, on one side of them. An empty key equals all entries,
 /// so its two sides are the start and the end of the index.
@@ -124,8 +127,45 @@ fn Pager.entry_of(mut p: Pager, number: u32, i: u64, columns: u64) -> Vec<Value>
 
 fn decode_entry(record: [u8], columns: u64) -> Vec<Value> fails { Refused } {
     let values = decode_record(record)?
-    if values.len() != columns + 1 || !(values[columns] is .Integer(_)) { fail damaged("an entry of an index has no rowid at its end") }
+    if values.len() != columns + 1 || !(values[columns] is .Integer(_)) { fail no_rowid() }
     values
+}
+
+fn no_rowid() -> Refused { damaged("an entry of an index has no rowid at its end") }
+
+/// Compares a key with entry number `i` of a page. A search does this for many entries, so an entry stays in its page if it can.
+fn Pager.compare_with_entry(mut p: Pager, key: [Value], number: u32, i: u64, order: [KeyPart]) -> Ordering needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let page = p.tree_page(number)?
+    let cell = page.cell(i)?
+    if cell.overflow == 0 { return compare_with_record(key, page.record(cell), order)? }
+    compare_keys(key, p.entry_of(number, i, order.len())?, order)
+}
+
+/// The same as `compare_keys` for the values that `decode_entry` finds in the record. Everything behind the value that decides
+/// is still checked, because damage there must be refused too.
+fn compare_with_record(key: [Value], record: [u8], order: [KeyPart]) -> Ordering fails { Refused } {
+    let found: Ordering = .Equal
+    let header = header_of(record)?
+    let (at, from) = (header.next, header.value)
+    let i: u64 = 0
+    let last: u64 = 0
+    while at < header.value {
+        let code = read_varint(record[..header.value], at)?
+        let size = size_of(code.value, record.len() - from)?
+        let bytes = record[from..from + size]
+        if i < key.len() && found == .Equal {
+            let part = part_of(order, i)
+            found = compare_with_bytes(key[i], code.value, bytes, part.collation)?
+            if part.descending { found = found.reverse() }
+        } else if code.value >= 12 && code.value % 2 == 1 { check_utf8(bytes)? }
+        i += 1
+        last = code.value
+        at = code.next
+        from += size
+    }
+    // The type codes of integers: see `SIZES`.
+    if i != order.len() + 1 || last == 0 || last == 7 || last > 9 { fail no_rowid() }
+    found
 }
 
 /// The pages from the root down to a leaf page, along the place before the entries that equal the key, or after them.
@@ -138,7 +178,7 @@ fn IndexTree.path_to(t: IndexTree, mut p: Pager, key: [Value], side: Side) -> Ve
         let high = p.tree_page(number)?.len()
         while low < high {
             let middle = (low + high) / 2
-            let order = compare_keys(key, p.entry_of(number, middle, t.order.len())?, t.order)
+            let order = p.compare_with_entry(key, number, middle, t.order)?
             if order == .Greater || side == .After && order == .Equal { low = middle + 1 } else { high = middle }
         }
         path[last].at = low
@@ -167,7 +207,7 @@ fn Pager.new_entry(mut p: Pager, entry: Vec<Value>) -> std.bytes.Bytes needs { s
 pub fn IndexTree.delete(t: IndexTree, mut p: Pager, entry: Vec<Value>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let path = t.path_to(mut p, entry, .Before)?
     let .Some(holder) = holder_of(mut p, path)? else { return false }
-    if compare_keys(entry, p.entry_of(path[holder].number, path[holder].at, t.order.len())?, t.order) != .Equal { return false }
+    if p.compare_with_entry(entry, path[holder].number, path[holder].at, t.order)? != .Equal { return false }
     if p.keeps_changes { p.note_tree_change(.RemoveEntry { tree: t.clone(), entry: entry.clone() }) }
     let last = path.len() - 1
     if holder == last {

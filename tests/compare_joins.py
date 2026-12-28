@@ -259,7 +259,7 @@ def main():
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-joins-") as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         shop = folder / "shop.db"
         make_shop(shop)
         programs.run_bqlite(shop, "ANALYZE;")

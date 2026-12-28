@@ -127,17 +127,28 @@ fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<
     if old is .Some(row) {
         w.count_missing_parents(mut pager, at, row, added, -1)?
         let _ = w.tables[at].table.delete(mut pager, row.rowid)?
-        for i in 0..indexes { if before[i] is .Some(entry) && !same_entry(before[i], after[i]) { w.tables[at].table.indexes[i].delete(mut pager, entry)? } }
+        w.remove_entries(mut pager, at, before, after)?
         w.count_children(mut pager, at, row, added, 1)?
     }
     if added is .Some(row) {
         w.count_children(mut pager, at, row, old, -1)?
         if !w.tables[at].table.insert(mut pager, row.clone())? { fail Refused { reason: "row ${row.rowid} of ${w.tables[at].table.schema.name} exists already" } }
-        for i in 0..indexes { if after[i] is .Some(entry) && !same_entry(before[i], after[i]) { w.tables[at].table.indexes[i].insert(mut pager, entry)? } }
+        w.add_entries(mut pager, at, before, after)?
         w.count_missing_parents(mut pager, at, row, old, 1)?
     }
     if old is .Some(row) { w.act_on_children(mut pager, at, row, added, depth)? }
     true
+}
+
+/// Takes the entries of an old row out of the indexes. An entry that the new row has too stays.
+fn Writer.remove_entries(mut w: Writer, mut pager: Pager, at: u64, before: Vec<Option<Vec<Value>>>, after: Vec<Option<Vec<Value>>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for i in 0..before.len() { if before[i] is .Some(entry) && !same_entry(before[i], after[i]) { w.tables[at].table.indexes[i].delete(mut pager, entry)? } }
+}
+
+/// Puts the entries of a new row into the indexes. In an INSERT with many rows, most of the time goes here, because each entry
+/// belongs to another page.
+fn Writer.add_entries(mut w: Writer, mut pager: Pager, at: u64, before: Vec<Option<Vec<Value>>>, after: Vec<Option<Vec<Value>>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for i in 0..after.len() { if after[i] is .Some(entry) && !same_entry(before[i], after[i]) { w.tables[at].table.indexes[i].insert(mut pager, entry)? } }
 }
 
 /// Refuses the statement if it leaves a broken reference. Those of deferred keys can wait until `Pager.commit`.

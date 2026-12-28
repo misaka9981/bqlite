@@ -13,13 +13,14 @@ import concurrent.futures
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import programs
+
 OLD = "block-11"
 TESTS = "src/storage/damage_tests.blood"
 # A line has the four answers of reading in brackets, and then what the change gave.
@@ -42,20 +43,9 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-damage-") as path:
         folder = pathlib.Path(path)
-        copies = {}
-        for name in ("old", "new"):
-            copies[name] = folder / name
-            copies[name].mkdir()
-            (copies[name] / ".toolchain").symlink_to((ROOT / ".toolchain").resolve())
-        archive = subprocess.run(["git", "archive", OLD], cwd=ROOT, check=True, capture_output=True).stdout
-        subprocess.run(["tar", "-x", "-C", copies["old"]], input=archive, check=True)
-        for part in ("src", "tools"):
-            shutil.copytree(ROOT / part, copies["new"] / part)
-        shutil.copy(ROOT / "package.blood", copies["new"])
-        # Both versions run the same test, the one of today.
-        shutil.copy(ROOT / TESTS, copies["old"] / TESTS)
+        copies = programs.old_and_new(folder, OLD, TESTS)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            old, new = pool.map(lambda name: answers_of(copies[name], folder / f"answers-{name}"), copies)
+            old, new = pool.map(lambda copy: answers_of(copy, folder / f"answers-{copy.name}"), copies)
         count = refused = only_now = 0
         if [file.name for file in old] != [file.name for file in new] or len(old) < 10:
             sys.exit(f"the two versions wrote other files: {old} {new}")

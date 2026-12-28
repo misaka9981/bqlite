@@ -38,7 +38,7 @@ fn OpenTable.entry(t: OpenTable, mut pager: Pager, i: u64, row: Row) -> Option<V
 /// The row that has this key of a new row already. `before` and `after` are the entries of the row that changes.
 fn OpenTable.find_taken(t: OpenTable, mut pager: Pager, key: UniqueKey, old: Option<Row>, new: Row, before: Vec<Option<Vec<Value>>>, after: Vec<Option<Vec<Value>>>) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let own: Option<i64> = if old is .Some(row) { .Some(row.rowid) } else { .None }
-    let .Some(i) = key.index else { return if own != .Some(new.rowid) && t.table.find_row(mut pager, new.rowid)?.is_some() { .Some(new.rowid) } else { .None } }
+    let .Some(i) = key.index else { return if own != .Some(new.rowid) && t.table.has_row(mut pager, new.rowid)? { .Some(new.rowid) } else { .None } }
     let .Some(entry) = after[i] else { return .None }
     if same_entry(before[i], after[i]) { return .None }
     let index = t.table.indexes[i]

@@ -359,7 +359,7 @@ def main():
     rounds = 5000 if FULL else 100
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(compare_reals, folder, seed, 2000) for seed in range(rounds // 25)] + [(compare, folder, seed) for seed in range(rounds)]
         counts = sum(programs.run_together(jobs), collections.Counter())
     check(counts["not compared"] < counts["statements"] / 50, "too many queries are not compared", counts)

@@ -602,3 +602,20 @@ test "random damage never stops the program" {
         assert refused > 100
     }
 }
+
+/// A dropped table gives its pages back, and the next table can get them.
+test "a table that gets the pages of another one does not see its rows" {
+    provide { std.sys.MemFs } {
+        let db = new_tree_file(512, 0)?
+        defer db.close()
+        let tree = Tree { root: new_tree(mut db, false)? }
+        let empty = db.read_page(tree.root)?
+        for rowid in 1i64..=100 { assert tree.insert(mut db, rowid, Vec.filled<u8>(60, 7))? }
+        assert tree.largest_rowid(mut db)? == .Some(100)
+        db.write_page(tree.root, move empty)
+        assert tree.largest_rowid(mut db)?.is_none()
+        assert !tree.has(mut db, 100)?
+        assert tree.insert(mut db, 100, [1, 2])?
+        assert [row.rowid for row in rows_between(mut db, tree, std.i64.MIN, std.i64.MAX)?] == [100]
+    }
+}

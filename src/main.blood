@@ -92,10 +92,8 @@ fn run_parse(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sy
 
 fn describe_statements(sql: str) -> str {
     let answer = ""
-    let from: u64 = 0
-    while from < sql.len() {
-        let end = statement_end(sql, from) ?? sql.len()
-        let text = std.text.trim_start(sql[from..end]).clone()
+    for found in split_statements(sql) {
+        let text = std.text.trim_start(sql[found.from..found.to]).clone()
         try {
             let statement = parse(text)?
             if statement is .Some(statement) { answer.push("$statement;\n") }
@@ -104,7 +102,6 @@ fn describe_statements(sql: str) -> str {
         } catch {
             Refused { reason } => answer.push("error: $reason\n"),
         }
-        from = end
     }
     answer
 }
@@ -130,6 +127,7 @@ struct Session {
     pager: Pager,
     /// The BEGIN that came, as long as no statement came after it. As in sqlite3, a transaction starts to read with its first statement.
     begun: Option<BeginMode>,
+    known: Known,
 }
 
 /// What the shell remembers between two lines.
@@ -232,7 +230,7 @@ fn Shell.open(move database: Database, session: u64, joins: TestJoins) -> Shell 
     let pager = database.open_session(session)?
     Shell {
         database: move database,
-        session: Session { number: session, pager, begun: .None },
+        session: Session { number: session, pager, begun: .None, known: Known.new() },
         others: Vec.new_linear<Session>(),
         path,
         typing: false,
@@ -267,7 +265,7 @@ fn Shell.go_to_session(mut shell: Shell, number: u64) needs { std.sys.Fs } fails
     if number == shell.session.number { return }
     for i in 0..shell.others.len_linear() { if shell.others[i].number == number { std.mem.swap(mut shell.session, mut shell.others[i]); return } }
     let pager = shell.database.open_session(number)?
-    shell.others.push_linear(std.mem.replace(mut shell.session, Session { number, pager, begun: .None }))
+    shell.others.push_linear(std.mem.replace(mut shell.session, Session { number, pager, begun: .None, known: Known.new() }))
 }
 
 /// One line for `.sessions`.
@@ -317,7 +315,7 @@ fn Shell.run_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, st
 /// As in sqlite3, the last statement does not need a `;`.
 fn Shell.run_rest(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let sql = std.mem.replace(mut shell.waiting, "")
-    try { shell.run_sql(sql)? } catch {
+    try { shell.run_statements(sql, split_statements(sql))? } catch {
         std.sys.IoError { kind, .. } => shell.report("cannot use ${shell.path}: $kind"),
         Refused { reason } => shell.report(reason),
     }
@@ -363,18 +361,14 @@ fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, s
     shell.waiting.push(line)
     shell.waiting.push("\n")
     // Only a line with a `;` can end a statement. Without this check, a long text would be read again for each line.
-    if line.contains(";") && ends_complete(shell.waiting) {
-        let sql = std.mem.replace(mut shell.waiting, "")
-        shell.run_sql(sql)?
+    if line.contains(";") {
+        let statements = split_statements(shell.waiting)
+        if (statements.all { statement => statement.complete }) {
+            let sql = std.mem.replace(mut shell.waiting, "")
+            shell.run_statements(sql, statements)?
+        }
     }
     true
-}
-
-/// Whether the text ends after a `;` and not inside a statement.
-fn ends_complete(sql: str) -> bool {
-    let from: u64 = 0
-    while statement_end(sql, from) is .Some(end) { from = end }
-    next_token(sql, from).kind == .End
 }
 
 /// Returns false for `.exit`.
@@ -423,13 +417,10 @@ fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys
 }
 
 /// Runs all statements of a text. As in sqlite3, one with wrong SQL ends it, but one that fails while it runs does not.
-fn Shell.run_sql(mut shell: Shell, sql: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let from: u64 = 0
-    while from < sql.len() {
-        let end = statement_end(sql, from) ?? sql.len()
-        let statement = parse(sql[from..end].clone())?
+fn Shell.run_statements(mut shell: Shell, sql: str, move statements: Vec<StatementTokens>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    for found in move statements {
+        let statement = parse_tokens(sql[found.from..found.to].clone(), found.tokens)?
         if statement is .Some(statement) { shell.run_when_free(statement)? }
-        from = end
     }
 }
 
@@ -484,10 +475,11 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
         try { shell.start(!(statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_)))? } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
     errdefer { if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() } }
-    let work = plan_statement(mut shell.session.pager, statement, whole_second(std.sys.Clock.wall()), shell.joins)?
+    let work = plan_statement(mut shell.session.pager, mut shell.session.known, statement, whole_second(std.sys.Clock.wall()), shell.joins)?
     try {
         match move work {
             .Print(plan) => shell.print_rows(move plan)?,
+            .Insert(insert) => if run_plain_insert(mut shell.session.pager, mut shell.session.known, insert)? is .Some(reason) { shell.report(reason) },
             .Change(plan) => if run_change(mut shell.session.pager, move plan)? is .Some(reason) { shell.report(reason) },
             .Explain(text) => shell.print(text)?,
         }
@@ -524,30 +516,32 @@ fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { s
 }
 
 /// A statement that is ready to run.
-enum Work { Print(Plan), Change(ChangePlan), Explain(str) }
+enum Work { Print(Plan), Insert(PlainInsert), Change(ChangePlan), Explain(str) }
 
 /// CURRENT_TIMESTAMP has no fractions of a second.
 fn whole_second(t: std.time.Timestamp) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: t.ns - t.ns % 1000000000 }) }
 
-fn plan_statement(mut pager: Pager, statement: Statement, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let catalog = read_catalog(mut pager)?
-    catalog.joins = joins
-    if (statement.reads_tables()) { catalog.read_statistics(mut pager, statement)? }
+fn plan_statement(mut pager: Pager, mut known: Known, statement: Statement, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    known.refresh(mut pager)?
+    if statement is .Insert(insert) && known.plain_insert(insert, now)? is .Some(plain) { return .Insert(plain) }
+    known.catalog.joins = joins
+    if (statement.reads_tables()) { known.catalog.read_statistics(mut pager, statement)? }
+    let catalog = known.catalog
     match statement {
-        .Select(select) => .Print(plan_select(move catalog, select, now)?),
+        .Select(select) => .Print(plan_select(catalog, select, now)?),
         .Explain(.Select(select)) => {
-            let plan = plan_select(move catalog, select, now)?
+            let plan = plan_select(catalog, select, now)?
             .Explain(plan.tree(mut pager, "", false)?)
         }
         .ExplainAnalyze(select) => {
-            let plan = plan_select(move catalog, select, now)?
+            let plan = plan_select(catalog, select, now)?
             .Explain(plan.analyzed_tree(mut pager)?)
         }
         .Explain(inner) => {
-            let change = plan_change(move catalog, inner, now)?
+            let change = plan_change(catalog, inner, now)?
             .Explain(change.tree(mut pager)?)
         }
-        _ => .Change(plan_change(move catalog, statement, now)?),
+        _ => .Change(plan_change(catalog, statement, now)?),
     }
 }
 

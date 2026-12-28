@@ -385,7 +385,7 @@ def main():
     rounds = 5000 if FULL else 40
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(compare_files, folder), (compare_times, folder), (compare_wrong_row, folder)] + [(compare_case, folder, name) for name in CASES]
         counts = sum(programs.run_together(jobs + [(compare_random, folder, seed) for seed in range(rounds)]), collections.Counter())
     for rule in RULES:

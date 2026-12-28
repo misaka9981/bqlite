@@ -305,7 +305,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-wal-") as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(log_images, folder)]
         jobs += [(job, folder / f"{job.__name__}-{seed}", seed) for seed in range(12) for job in (left_by_sqlite, left_by_bqlite)]
         jobs += [(take_turns, folder / f"turns-{seed}", seed) for seed in range(8)]

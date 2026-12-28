@@ -100,21 +100,32 @@ pub fn encode_record(values: [Value]) -> std.bytes.Bytes {
 
 /// Reads the values back from a record.
 pub fn decode_record(record: [u8]) -> Vec<Value> fails { Refused } {
-    let header = read_varint(record, 0)?
-    if header.value > record.len() || header.value < header.next { fail Refused { reason: "the file is damaged: a row has a wrong header size" } }
+    let header = header_of(record)?
     let values: Vec<Value> = []
-    let at = header.next
-    let body = header.value
+    let (at, from) = (header.next, header.value)
     while at < header.value {
         let code = read_varint(record[..header.value], at)?
+        let size = size_of(code.value, record.len() - from)?
+        values.push(decode_value(code.value, record[from..from + size])?)
         at = code.next
-        if code.value == 10 || code.value == 11 { fail Refused { reason: "the file is damaged: a row uses the unknown type code ${code.value}" } }
-        let size = if code.value < 10 { SIZES[code.value] } else { (code.value - 12) / 2 }
-        if size > record.len() - body { fail Refused { reason: "the file is damaged: a value is longer than its row" } }
-        values.push(decode_value(code.value, record[body..body + size])?)
-        body += size
+        from += size
     }
     values
+}
+
+/// Where the header of a record ends and the values start. `next` is the place of the first type code.
+fn header_of(record: [u8]) -> Varint fails { Refused } {
+    let header = read_varint(record, 0)?
+    if header.value > record.len() || header.value < header.next { fail Refused { reason: "the file is damaged: a row has a wrong header size" } }
+    header
+}
+
+/// How many bytes a value with this type code takes. The record has `left` more bytes.
+fn size_of(code: u64, left: u64) -> u64 fails { Refused } {
+    if code == 10 || code == 11 { fail Refused { reason: "the file is damaged: a row uses the unknown type code $code" } }
+    let size = if code < 10 { SIZES[code] } else { (code - 12) / 2 }
+    if size > left { fail Refused { reason: "the file is damaged: a value is longer than its row" } }
+    size
 }
 
 fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {
@@ -128,7 +139,9 @@ fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {
     if code == 7 { return .Real(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))) }
     if code < 10 { return .Integer((code - 8).cast_signed()) }
     if code % 2 == 0 { return .Blob(bytes.to_vec()) }
-    .Text(try { std.bytes.to_str(bytes)? } catch {
-        std.Malformed { .. } => fail Refused { reason: "a row holds text that is not UTF-8, so bqlite cannot read it" },
-    })
+    .Text(try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail not_utf8() })
 }
+
+fn check_utf8(bytes: [u8]) fails { Refused } { try { std.bytes.validate_utf8(bytes)? } catch { std.Malformed { .. } => fail not_utf8() } }
+
+fn not_utf8() -> Refused { Refused { reason: "a row holds text that is not UTF-8, so bqlite cannot read it" } }

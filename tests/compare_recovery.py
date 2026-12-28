@@ -250,7 +250,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-recovery-") as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(crash_images, folder / "images")]
         jobs += [(handmade_journals, folder, seed) for seed in range(20)]
         jobs += [

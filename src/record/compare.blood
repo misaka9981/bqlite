@@ -29,13 +29,37 @@ pub fn compare_values(a: Value, b: Value, collation: Collation) -> Ordering {
         (.Real(x), .Real(y)) => compare_reals(x, y),
         (.Integer(x), .Real(y)) => compare_integer_and_real(x, y),
         (.Real(x), .Integer(y)) => compare_integer_and_real(y, x).reverse(),
-        (.Text(x), .Text(y)) => match collation {
-            .Binary => std.text.cmp(x, y),
-            .NoCase => std.text.cmp(std.text.ascii_lower_str(x), std.text.ascii_lower_str(y)),
-            .Rtrim => std.text.cmp(without_end_spaces(x), without_end_spaces(y)),
-        },
+        (.Text(x), .Text(y)) => compare_texts(x, y, collation),
         (.Blob(x), .Blob(y)) => std.bytes.cmp(x, y),
         _ => rank(a).cmp(rank(b)),
+    }
+}
+
+/// `compare_values` for a value that is still in a record, with this type code. It copies no text and no blob.
+fn compare_with_bytes(a: Value, code: u64, bytes: [u8], collation: Collation) -> Ordering fails { Refused } {
+    if code < 12 { return compare_values(a, decode_value(code, bytes)?, collation) }
+    let is_text = code % 2 == 1
+    // The other values cannot be damaged, but a text can. It is refused even if the answer does not depend on it.
+    if is_text { check_utf8(bytes)? }
+    match a {
+        .Text(text) if is_text => compare_texts(text, bytes, collation),
+        .Blob(blob) if !is_text => std.bytes.cmp(blob, bytes),
+        _ => rank(a).cmp(if is_text { 2 } else { 3 }),
+    }
+}
+
+/// Compares the bytes of two texts. In UTF-8, that is also the order of the characters.
+fn compare_texts(x: [u8], y: [u8], collation: Collation) -> Ordering {
+    match collation {
+        .Binary => std.bytes.cmp(x, y),
+        .NoCase => {
+            for i in 0..std.num.min(x.len(), y.len()) {
+                let found = std.text.ascii_lower(x[i]).cmp(std.text.ascii_lower(y[i]))
+                if found != .Equal { return found }
+            }
+            x.len().cmp(y.len())
+        }
+        .Rtrim => std.bytes.cmp(x[..end_without_spaces(x)], y[..end_without_spaces(y)]),
     }
 }
 
@@ -53,10 +77,11 @@ fn compare_integer_and_real(x: i64, y: f64) -> Ordering {
     if x != whole { x.cmp(whole) } else { compare_reals(0.0, y - y.trunc()) }
 }
 
-fn without_end_spaces(text: str) -> view str {
+/// Where a text ends if the spaces at its end do not count.
+fn end_without_spaces(text: [u8]) -> u64 {
     let end = text.len()
-    while end > 0 && text.byte(end - 1) == ' ' { end -= 1 }
-    text[..end]
+    while end > 0 && text[end - 1] == ' ' { end -= 1 }
+    end
 }
 
 /// Appends bytes that are the same for two values if the values are equal, and only then. For a set of values that were seen.
@@ -74,7 +99,7 @@ pub fn push_key(mut key: std.bytes.Bytes, v: Value, collation: Collation) {
             key.push_u64_be(r.to_bits())
         }
         .Text(text) => {
-            let same = match collation { .Binary => text.clone(), .NoCase => std.text.ascii_lower_str(text), .Rtrim => "${without_end_spaces(text)}" }
+            let same = match collation { .Binary => text.clone(), .NoCase => std.text.ascii_lower_str(text), .Rtrim => text[..end_without_spaces(text)].clone() }
             key.push_byte(3)
             push_varint(mut key, same.len())
             key.push_str(same)

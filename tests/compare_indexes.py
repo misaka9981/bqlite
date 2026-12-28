@@ -208,7 +208,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-indexes-") as path:
         folder = pathlib.Path(path)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(times, folder)] + [(take_turns, folder, shape, order) for shape in reversed(SHAPES) for order in ORDERS]
         jobs += [(same_list, folder, (4096, 0)), (first_format, folder)]
         jobs += [(damaged, folder, seed) for seed in range(100 if FULL else 6)]

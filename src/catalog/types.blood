@@ -205,6 +205,7 @@ fn add_type(mut pager: Pager, rows: Vec<Vec<Value>>) needs { std.sys.Fs } fails 
         count_schema_change(mut pager)?
     }
     let table = read_catalog(mut pager)?.types_table()?
+    pager.schema_version += 1
     for values in rows {
         let row = Row { rowid: table.next_rowid(mut pager)?, values: values.clone() }
         pager.note_row_change(TYPES, .None, .Some(row.clone()))
@@ -214,6 +215,7 @@ fn add_type(mut pager: Pager, rows: Vec<Vec<Value>>) needs { std.sys.Fs } fails 
 
 fn drop_type(mut pager: Pager, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     let table = read_catalog(mut pager)?.types_table()?
+    pager.schema_version += 1
     let old: Vec<Row> = []
     let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     while rows.next(mut pager, table.schema)? is .Some(row) { if row.values[0] is .Text(owner) && std.text.eq_ignore_ascii_case(owner, name) { old.push(row) } }

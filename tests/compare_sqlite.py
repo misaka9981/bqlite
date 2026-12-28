@@ -405,7 +405,7 @@ def main():
     began = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="bqlite-judge-") as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         jobs = [(refusals, folder), (same_script, folder)]
         jobs += [(drop_tables, folder, shape) for shape in SHAPES[:4]]
         for seed in SEEDS:

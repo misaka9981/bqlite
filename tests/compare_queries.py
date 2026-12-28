@@ -390,7 +390,7 @@ def main():
     rounds = 1000 if FULL else 100
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
-        programs.build(folder)
+        programs.build(folder, syncs=False)
         counts = sum(programs.run_together([(compare, folder, seed) for seed in range(rounds)]), collections.Counter())
     check(counts["with rows"] > counts["statements"] / 2 and counts["refused by both"] < counts["statements"] / 10, "the queries are too boring", counts)
     check(counts["search in an index"] > counts["queries with indexes there"] / 10, "too few queries use an index", counts)

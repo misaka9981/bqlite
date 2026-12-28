@@ -15,25 +15,25 @@ pub fn run_change(mut pager: Pager, move change: ChangePlan) -> Option<str> need
     errdefer pager.undo()
     let failed: Option<str> = .None
     try { change.run(mut pager, rows)? } catch {
-        Broken { reason, action: .Fail } => failed = .Some(reason),
-        Broken { reason, action: .Rollback } => {
-            pager.rollback()
-            fail Refused { reason: "$reason. The whole transaction was rolled back." }
-        },
-        Broken { reason, .. } => fail Refused { reason },
+        Broken { reason, action } => failed = .Some(pager.after_broken(reason, action)?),
         e => fail e,
     }
     change.writer.finish()?
     failed
 }
 
+/// What the word after OR says about a statement that broke a rule. After FAIL, this returns the reason, and the rows before stay.
+fn Pager.after_broken(mut pager: Pager, reason: str, action: OnConflict) -> str needs { std.sys.Fs } fails { Refused } {
+    if action == .Fail { return reason.clone() }
+    if action != .Rollback { fail Refused { reason: reason.clone() } }
+    pager.rollback()
+    fail Refused { reason: "$reason. The whole transaction was rolled back." }
+}
+
 fn ChangePlan.run(mut change: ChangePlan, mut pager: Pager, rows: Vec<Vec<Value>>) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     match change.kind {
         .Nothing => {}
-        .Insert(targets) => for row in rows {
-            let new = change.writer.new_row(mut pager, targets, row)?
-            let _ = change.writer.change_row(mut pager, 0, .None, .Some(new), .None, change.chosen, 0)?
-        },
+        .Insert(targets) => change.writer.insert_rows(mut pager, targets, rows, change.chosen)?,
         .Update(set) => {
             let columns: Option<Vec<u64>> = .Some([assignment.0 for assignment in set])
             for row in rows {
@@ -110,8 +110,8 @@ enum ChangeKind {
     DropType(str),
 }
 
-pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.DateTime) -> ChangePlan fails { Refused } {
-    let p = Planner.new(move catalog, now)
+pub fn plan_change(catalog: Catalog, statement: Statement, now: std.time.DateTime) -> ChangePlan fails { Refused } {
+    let p = Planner.new(catalog, now)
     match statement {
         .Insert(insert) => plan_insert(move p, insert)?,
         .Update(update) => {
@@ -170,7 +170,7 @@ fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } 
     let writer = p.writer(insert.table.text, false)?
     let schema = writer.tables[0].table.schema.clone()
     let name = schema.name.clone()
-    let targets = if insert.columns.is_empty() { [if schema.rowid_column == .Some(i) { schema.columns.len() } else { i } for i in 0..schema.columns.len()] } else { [target(schema, column)? for column in insert.columns] }
+    let targets = insert_targets(schema, insert.columns)?
     let shown: Vec<Option<EnumType>> = []
     let rows = if insert.rows is .Some(select) {
         let wanted: Vec<Option<EnumType>> = []
@@ -197,6 +197,11 @@ fn Planner.assignment(mut p: Planner, schema: Schema, assignment: Assignment) ->
     (at, p.value_for(p.bind(assignment.value)?, schema, at)?)
 }
 
+/// The position that each value of an INSERT goes to. Without names, the values are for all columns.
+fn insert_targets(schema: Schema, columns: [Name]) -> Vec<u64> fails { Refused } {
+    if columns.is_empty() { [if schema.rowid_column == .Some(i) { schema.columns.len() } else { i } for i in 0..schema.columns.len()] } else { [target(schema, column)? for column in columns] }
+}
+
 /// The position that a value for this name goes to.
 fn target(schema: Schema, name: Name) -> u64 fails { Refused } {
     let found = schema.find_column(name.text)
@@ -206,6 +211,13 @@ fn target(schema: Schema, name: Name) -> u64 fails { Refused } {
 }
 
 fn last_integer(row: Vec<Value>) -> i64 { if !row.is_empty() && row[row.len() - 1] is .Integer(n) { n } else { 0 } }
+
+fn Writer.insert_rows(mut w: Writer, mut pager: Pager, targets: Vec<u64>, rows: Vec<Vec<Value>>, chosen: Option<OnConflict>) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    for row in rows {
+        let new = w.new_row(mut pager, targets, row)?
+        let _ = w.change_row(mut pager, 0, .None, .Some(new), .None, chosen, 0)?
+    }
+}
 
 /// The row that INSERT describes. The columns that it does not name get their defaults.
 fn Writer.new_row(w: Writer, mut pager: Pager, targets: Vec<u64>, given: Vec<Value>) -> Row needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

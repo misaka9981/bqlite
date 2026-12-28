@@ -73,6 +73,8 @@ The file has the number of the label, so an index on `s` has the order of the la
 tools/test-all    # everything below, in about a minute
 ```
 
+Most scripts answer the syncs of bqlite at once, because a sync matters only if the power fails, and the unit tests try that. This needs the C compiler `cc`. Without it, the scripts wait for the disk, and take about twice as long.
+
 `tests/compare_parser.py` and `tests/compare_slt.py` need the public sqllogictest files, which are not in this repository. Without them they stop and say where to get them.
 
 It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power losses). Then it runs the scripts that compare bqlite with the real `sqlite3`:
@@ -95,6 +97,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_wal.py` | Each program continues with the log that the other one left after a kill, a power loss, or damage |
 | `tests/compare_shared.py` | Several programs of both kinds use one file with a log at the same time, and some are killed. No reader sees half of a commit, and no commit is lost |
 | `tests/compare_transactions.py` | Random transactions run at the same time in several sessions, and `sqlite3` writes in between. Then `sqlite3` runs those that were committed one after another, and must give the same answers and the same rows. In some histories the sessions take turns, and in the others they are threads of `parallel`. In three quarters of the histories, the way to join is fixed or random. The script also counts how many failures were not needed, and how many syncs saved more than one commit |
+| `tests/compare_known.py` | A session keeps the list of tables between its statements. In between, another session, `sqlite3`, or the session itself changes tables, indexes, types, or many rows, some with `ROLLBACK`. The next statements must do what `sqlite3` does in the new state |
 | `tests/compare_parallel.py` | `parallel` prints the same as `shell`. When it is killed, all answered commits are left, and `sqlite3` finds the file in order. `sqlite3` gets its turn next to 8 busy sessions |
 
 `tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_parallel.py 500` kills 500 times instead of 40.
@@ -102,6 +105,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 `python3 -I tests/postgres_types.py` compares enums and domains with PostgreSQL 18: about 14,000 random statements must give the same rows and the same refusals. It also has the list of all differences on purpose, with their reasons. It needs Docker, so `tools/test-all` does not run it, and it takes about 15 seconds.
 
 `python3 -I tests/damage_pages.py` damages a small file in thousands of ways. This version must answer each one like the version at the tag `block-11`, with the same rows or the same refusal. The only difference allowed is a new refusal where the old version made the damage worse. It takes about 20 seconds, and with `--all`, for every value of every byte, about 7 minutes. `tools/test-all` has a smaller unit test for it.
+
+`python3 -I tests/same_tokens.py` shows all public queries and 200,000 broken texts to this version and to the one at the tag `block-12a`. Both must split them into the same tokens and read the same statements in them. It takes about 20 seconds, and `tools/test-all` has a smaller unit test for it.
 
 `python3 -I tests/measure_indexes.py` is not a check. It shows on a million rows how many pages and how much time an index saves, and when it is slower than reading the whole table. It takes about a minute.
 

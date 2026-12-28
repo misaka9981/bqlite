@@ -508,3 +508,22 @@ The goal: 100,000 INSERTs into a table with two indexes take at most as long as 
 - **Damage:** 1,766,720 damaged versions of a small file, every value of every byte among them, give the same rows or the same refusal as at block 11, except for 50 that are refused only now.
 - **Two errors of block 11 with damaged files were repaired:** a page that is in use and also in the list of free pages could cost a row, and two equal keys could make good rows unreadable after a merge. Now both are refused.
 - **Not covered:** a free page that is in use in another part of the tree is not noticed. `PRAGMA integrity_check` of sqlite3 finds it.
+
+### 12b: statements and searches
+
+| File | Owns |
+|---|---|
+| `src/exec/known.blood` | What a session keeps between two statements: the list of tables, and how to insert into a table. An INSERT with plain values runs from it without a plan |
+| `src/storage/pager.blood` | `schema_version` says whether that is still true. `last_path` is the way to the leaf page of the last new row |
+| `src/sql/token.blood` | One scan of the bytes splits a text into statements and tokens. The parser uses the same tokens |
+| `src/storage/index_tree.blood` | A search compares the key with the bytes of an entry in its page |
+| `tests/compare_known.py`, `tests/same_tokens.py` | Something changes the tables between two statements. Both tokenizers give the same tokens |
+
+- **One number answers "is it still true?"** Everything that can change the tables or the types raises `schema_version`: another session, sqlite3, a statement of its own, and each step back. So nothing asks what happened. The schema cookie of the file is not enough, because a new label of an enum does not raise it.
+- **Keeping is reading.** The answer of a statement still depends on the list of tables. So a concurrent transaction writes down that it read the list, also if it did not look at the file.
+- **Statistics are not kept.** They change without a change of the schema, so each statement reads those of its tables.
+- **The remembered leaf page is checked like any other.** Only what the pages above say is known already. Whatever gives a page another content forgets the path: a split, a merge, `write_page`, `undo`, and another state of the file.
+- **Comparing bytes refuses the same damage** as making values from them, also behind the value that decides.
+- **Measured,** in ms, middle of several runs, with block 12a and sqlite3: 100,000 INSERTs with two indexes 488, before 1449, sqlite3 264. Without an index 153, 727, and 112. 20,000 finds by index 406, 518, and 151. Scans did not change. What is left of the INSERTs is mostly the index: each entry goes to another page. That is 12c.
+- **An error of block 9 was repaired:** `commits_until` found the commits after a snapshot from the front. Each new log counts from 0 again, so a commit of a log that was deleted meanwhile could look like the first one. Then a good commit was refused with "somebody else changed the file". Now it goes back from the newest state.
+- **Not covered:** a table with an enum, a domain, or CURRENT_TIMESTAMP in a rule still gets a plan for each INSERT.
