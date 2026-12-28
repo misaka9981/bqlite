@@ -34,6 +34,8 @@ fn TreeChange.key(change: TreeChange) -> Vec<Value> {
 
 /// The changes of trees that follow belong to this row.
 fn Pager.note_row_change(mut p: Pager, table: str, old: Option<Row>, new: Option<Row>) {
+    // Plans depend on these numbers. See src/exec/known.blood.
+    if std.text.eq_ignore_ascii_case(table, "sqlite_stat1") { p.schema_version += 1 }
     if p.keeps_changes { p.changes.push(RowChange { table: table.clone(), old: old.clone(), new: new.clone(), changes: [] }) }
 }
 

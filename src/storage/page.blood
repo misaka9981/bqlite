@@ -207,12 +207,37 @@ pub fn Page.remove(mut page: Page, i: u64) fails { Refused } {
     page.bytes.copy_within(begin + size, begin, gone.from - begin)
     let at = page.position_at(i)
     page.bytes.copy_within(at, at + 2, 2 * (count - i - 1))
-    for j in 0..count - 1 {
-        let from = std.bytes.load_u16_be(page.bytes, page.position_at(j)).to_u64()
-        if from < gone.from { page.bytes.put_u16_be(page.position_at(j), (from + size).to_u16()) }
-    }
+    page.move_cells(count - 1, gone.from, size)
     page.set_header(count - 1, begin + size)
     page.free += size + 2
+}
+
+/// Corrects the first `count` positions after the cells before byte `end` moved right. To the left, `by` wraps around.
+fn Page.move_cells(mut page: Page, count: u64, end: u64, by: u64) {
+    let first = page.position_at(0)
+    for i in 0..count {
+        let from = std.bytes.load_u16_be(page.bytes, first + 2 * i).to_u64()
+        if from < end { page.bytes.put_u16_be(first + 2 * i, from.wrapping_add(by).to_u16()) }
+    }
+}
+
+/// Whether the page has room for this cell in the place of an old one.
+pub fn Page.fits_instead(page: Page, old: Cell, cell: [u8]) -> bool { cell.len() <= page.free + (old.to - old.from) }
+
+/// The same as `remove` and then `insert` at the same place. `known` is what `cell(i)` returned. The caller frees its overflow pages.
+pub fn Page.replace(mut page: Page, i: u64, known: Cell, cell: [u8]) fails { Refused } requires page.fits_instead(known, cell) {
+    page.pack()?
+    // The cell can lie somewhere else now.
+    let old = page.cell(i)?
+    let (size, begin) = (old.to - old.from, page.cells_begin())
+    if size != cell.len() {
+        // The cells before it in the page move, so that it ends where the old one ended.
+        page.bytes.copy_within(begin + size - cell.len(), begin, old.from - begin)
+        page.move_cells(page.len(), old.from + 1, size.wrapping_sub(cell.len()))
+        page.set_header(page.len(), begin + size - cell.len())
+        page.free = page.free + size - cell.len()
+    }
+    page.bytes.copy_from_slice(old.to - cell.len(), cell, 0, cell.len())
 }
 
 /// Adds all cells of the page to others, so that they can be shared out again.

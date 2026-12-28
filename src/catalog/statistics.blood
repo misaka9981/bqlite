@@ -23,7 +23,7 @@ pub struct Statistics {
 }
 
 /// What the way from the root down to one leaf page says about a whole table. `sqlite_stat1` has rows, but no pages.
-@derive(Copy)
+@derive(Copy, Eq)
 struct Sample {
     levels: f64,
     /// The root has this many children, so the table has at least as many pages.
@@ -85,6 +85,7 @@ fn counts_in(stat: Value) -> Vec<f64> {
 /// Goes down through the middle of the table, which reads one page per level. `None` if a page is damaged.
 fn Catalog.sample(catalog: Catalog, mut pager: Pager, listed: Listed) -> Option<Sample> needs { std.sys.Fs } fails { std.sys.IoError } {
     if listed.page < 1 || listed.page > catalog.page_count { return .None }
+    // This uses no cursor, so a concurrent transaction does not count it as read.
     try {
         let path: Vec<Step> = [open_root(mut pager, listed.page.to_u32(), false)?]
         let page = pager.tree_page(path[0].number)?

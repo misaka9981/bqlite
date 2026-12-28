@@ -1,6 +1,6 @@
 namespace bqlite
 
-// A session keeps its list of tables and its way to insert between two statements. Nobody may notice that, also when somebody else
+// A session keeps its list of tables, its way to insert, and its plans between two statements. Nobody may notice that, also when somebody else
 // changes the tables in between. tests/compare_known.py asks sqlite3 about the same.
 
 /// A session with what it keeps.
@@ -42,7 +42,7 @@ test "a transaction writes down the same reads if its session knows the tables a
         "CREATE TABLE shirts(s size, owner REFERENCES people)", "INSERT INTO people VALUES (1, 'Ann', 30), (5, 'Bob', 40), (9, 'Cid', 50)",
         "INSERT INTO shirts VALUES ('small', 1)",
     ]
-    // These are the reads at the tag block-12a, which kept nothing.
+    // These are the reads at the tag block-12a, which kept nothing. The last ones have the shape of a statement before them.
     let cases = [
         ("INSERT INTO people VALUES (7, 'Dan', 1)", "1: all rows; 2: row 7; 3: the entries ('Dan'); 5: all rows"),
         ("INSERT INTO people VALUES (5, 'Dan', 1)", "1: all rows; 2: row 5; 5: all rows"),
@@ -55,6 +55,12 @@ test "a transaction writes down the same reads if its session knows the tables a
         ("SELECT 1", "1: all rows; 5: all rows"),
         ("SELECT count(*) FROM shirts", "1: all rows; 5: all rows; 6: all rows"),
         ("CREATE TABLE more(x)", "1: all rows; 5: all rows"),
+        ("SELECT name FROM people WHERE id = 9", "1: all rows; 2: row 9; 5: all rows"),
+        ("SELECT name FROM people WHERE id = 6", "1: all rows; 2: row 6; 5: all rows"),
+        ("SELECT * FROM people WHERE age = 40", "1: all rows; 2: row 5; 4: the entries (40); 5: all rows"),
+        ("SELECT * FROM people WHERE age = 41", "1: all rows; 4: the entries (41); 5: all rows"),
+        ("UPDATE people SET name = 'Dan' WHERE id = 9", "1: all rows; 2: row 9; 3: the entries ('Dan'); 5: all rows"),
+        ("DELETE FROM people WHERE name = 'Cid'", "1: all rows; 2: row 9; 3: the entries ('Cid'); 5: all rows; 6: all rows"),
     ]
     for (sql, wanted) in cases {
         for warm in [false, true] {
@@ -67,6 +73,12 @@ test "a transaction writes down the same reads if its session knows the tables a
                 assert person.commit(tables)? == ""
                 // This also keeps the way to insert.
                 assert person.commit(["INSERT INTO people VALUES (20, 'Zoe', 1)", "DELETE FROM people WHERE id = 20"])? == ""
+                // This keeps the plan, if there can be one, and changes nothing.
+                person.pager.begin()?
+                let nothing = sql.replace("= 9", "= 90").replace("= 6", "= 60").replace("= 5", "= 50000").replace("= 4", "= 400").replace("= 'Cid'", "= 'Cida'")
+                if sql.contains("WHERE") { let _ = person.run(nothing)? }
+                person.pager.commit()?
+                assert !sql.contains("WHERE") || person.known.has_plan(typed(sql)?.shape ?? fail Refused { reason: "no shape" })
                 if !warm { person.known = Known.new() }
                 assert (person.known.version == person.pager.schema_version) == warm
                 person.pager.begin_concurrent()?
@@ -129,15 +141,212 @@ test "CURRENT_TIMESTAMP in a table is the time of each statement" {
         let known = Known.new()
         let _ = run_again(mut db, mut known, "CREATE TABLE log(x, at DEFAULT CURRENT_TIMESTAMP)", .Cheapest)?
         for i in 1i64..=3 {
-            let .Some(statement) = parse("INSERT INTO log(x) VALUES ($i)")? else { assert false; return }
-            match plan_statement(mut db, mut known, statement, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? {
+            match plan_statement(mut db, mut known, typed("INSERT INTO log(x) VALUES ($i)")?, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? {
                 .Insert(insert) => { let _ = run_plain_insert(mut db, mut known, insert)? },
-                .Change(change) => { let _ = run_change(mut db, move change)? },
+                .Change(change) => { let _ = run_change(mut db, mut change)? },
                 _ => { assert false },
             }
         }
         assert run(mut db, "SELECT at FROM log")? == ["1970-01-01 00:00:01", "1970-01-01 00:00:02", "1970-01-01 00:00:03"]
+        // OR REPLACE puts the default in the place of a NULL.
+        let _ = run_again(mut db, mut known, "CREATE TABLE seen(x, at NOT NULL DEFAULT CURRENT_TIMESTAMP)", .Cheapest)?
+        let _ = run_again(mut db, mut known, "INSERT INTO seen VALUES (1, 0), (2, 0), (3, 0)", .Cheapest)?
+        for i in 1i64..=3 {
+            let change = typed("UPDATE OR REPLACE seen SET at = NULL WHERE x = $i")?
+            let .Change(plan) = plan_statement(mut db, mut known, change, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? else { fail Refused { reason: "no change" } }
+            let _ = run_change(mut db, mut plan)?
+            known.keep(change.shape, .Change(plan))
+        }
+        assert run(mut db, "SELECT at FROM seen")? == ["1970-01-01 00:00:01", "1970-01-01 00:00:02", "1970-01-01 00:00:03"]
     }
+}
+
+/// `None` if the statement has no plan for its shape.
+priv fn Person.keeps(person: Person, sql: str) -> bool fails { Refused } { typed(sql)?.shape is .Some(shape) && person.known.has_plan(shape) }
+
+test "these statements share a plan if only their literals differ, and no others do" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+        defer person.pager.close()
+        assert person.commit([
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT)", "CREATE INDEX t_a ON t(a)", "CREATE TABLE part(x, y)", "CREATE INDEX part_y ON part(y) WHERE x = 5", "CREATE TABLE log(x, at NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+            "CREATE TYPE size AS ENUM ('small')", "CREATE TABLE shirts(s size, n)", "INSERT INTO t VALUES (1, 1, '1')", "CREATE TABLE other(z REFERENCES t(id))",
+        ])? == ""
+        let shared = [
+            "SELECT b FROM t WHERE id = 5", "SELECT * FROM t WHERE a = 'x' AND b = X'00' AND id = 1.5", "SELECT t.*, b AS c FROM t WHERE t.a = -5", "SELECT b FROM t", "SELECT b FROM t WHERE a = NULL AND id = 3",
+            "SELECT id FROM t WHERE b = 'the row' || 7 * (a - 2)", "UPDATE t SET b = 'x', a = a + 1 WHERE id = 5", "UPDATE OR IGNORE t SET id = 5 WHERE a = b", "UPDATE t SET a = 0", "DELETE FROM t WHERE id = 5",
+            "DELETE FROM t INDEXED BY t_a WHERE a = 5", "UPDATE shirts SET n = 5 WHERE n = 6", "SELECT s FROM shirts WHERE n = 5", "UPDATE other SET z = NULL WHERE z = 4", "SELECT at FROM log WHERE x = 5",
+        ]
+        for sql in shared {
+            assert person.commit([sql.clone()])? == ""
+            // A change of the file by this session is not a reason to plan again.
+            assert person.commit(["INSERT INTO t VALUES (NULL, 1, 1)"])? == ""
+            if !person.keeps(sql)? { dbg("no plan is kept for $sql") }
+            assert person.keeps(sql)?
+            // Nobody parses it then, and still it must take the lock for writing before it reads.
+            assert Typed.new(sql.clone(), split_statements(sql)[0].tokens.clone()).only_reads() == typed(sql)?.only_reads()
+        }
+        let alone = [
+            // The literal is not only a value, or the estimate looks at it.
+            "SELECT b FROM t WHERE id < 5", "SELECT b FROM t WHERE id IN (5)", "SELECT b FROM t WHERE id = 5 LIMIT 5", "SELECT b FROM t WHERE id = 5 ORDER BY 1", "SELECT 5 FROM t", "SELECT b FROM t WHERE b LIKE 'x%'", "SELECT b, count(*) FROM t WHERE id = 5 GROUP BY 1",
+            "SELECT b FROM t WHERE id = 5 OR id = 6", "SELECT b FROM t WHERE id = 5 UNION SELECT 6", "SELECT DISTINCT b FROM t WHERE id = 5", "SELECT b FROM t WHERE 5", "SELECT b FROM t WHERE id = (SELECT 5)", "SELECT x FROM t, part WHERE id = 5", "SELECT b FROM (SELECT * FROM t) WHERE id = 5",
+            "SELECT b FROM 't' WHERE id = 5", "UPDATE t SET 'b' = 5 WHERE id = 6", "SELECT b AS 'x' FROM t WHERE id = 5", "SELECT 5", "INSERT INTO t VALUES (NULL, 5, 5)", "EXPLAIN SELECT b FROM t WHERE id = 5", "UPDATE t SET b = CURRENT_TIMESTAMP WHERE id = 5", "UPDATE t SET b = upper('x') WHERE id = 5", "SELECT b FROM t WHERE a = -0.0", "SELECT b FROM t WHERE a = -9223372036854775808",
+            // An index with a WHERE, a rule with the time, and a label.
+            "SELECT y FROM part WHERE x = 5", "DELETE FROM part WHERE y = 5", "UPDATE log SET x = 5 WHERE x = 6", "UPDATE shirts SET s = 'small' WHERE n = 5", "SELECT n FROM shirts WHERE s = 'small'",
+        ]
+        for sql in alone {
+            for _ in 0..2 { assert person.commit([sql.clone()])? == "" }
+            if person.keeps(sql)? { dbg("a plan is kept for $sql") }
+            assert !person.keeps(sql)?
+        }
+        // The type of a literal belongs to the shape.
+        for (one, other) in [("5", "'5'"), ("5", "5.0"), ("5", "NULL"), ("'x'", "X'00'"), ("5", "-5"), ("9223372036854775807", "9223372036854775808"), ("1", "TRUE")] {
+            person.known = Known.new()
+            assert person.commit(["SELECT b FROM t WHERE a = $one"])? == ""
+            assert person.keeps("select b from t where a = $one".replace("select", "SELECT").replace("from", "FROM").replace("where", "WHERE /* the same */"))?
+            assert !person.keeps("SELECT b FROM t WHERE a = $other")?
+        }
+    }
+}
+
+test "a statement that stops in the middle leaves nothing for the next one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+        defer person.pager.close()
+        assert person.commit(["CREATE TABLE t(id INTEGER PRIMARY KEY, a CHECK (a <> 13), b)", "CREATE INDEX t_b ON t(b)", "INSERT INTO t VALUES (1, 1, 7), (2, 2, 7), (3, 3, 8), (4, 12, 8)"])? == ""
+        assert person.commit(["SELECT id FROM t WHERE b = 1", "UPDATE t SET a = a + 0 WHERE b = 9"])? == ""
+        person.pager.begin()?
+        defer person.pager.rollback()
+        // As in the shell, if the terminal is gone after the first row.
+        let query = "SELECT id FROM t WHERE b = 7"
+        assert person.keeps(query)?
+        {
+            let .Print(plan) = plan_statement(mut person.pager, mut person.known, typed(query)?, whole_second(std.time.Timestamp { ns: 1 }), .Cheapest)? else { fail Refused { reason: "no query" } }
+            let row: Vec<Value> = []
+            assert plan.next(mut row, mut person.pager)?
+            assert row == [.Integer(1)]
+        }
+        assert person.run("SELECT id FROM t WHERE b = 8")? == ["3", "4"]
+        // The second row breaks the rule.
+        assert person.run("UPDATE t SET a = a + 0 WHERE b = 7")? == []
+        let failed = try { let _ = person.run("UPDATE t SET a = a + 1 WHERE b = 8")?; false } catch { Refused { .. } => true, _ => ? }
+        assert failed
+        assert person.run("UPDATE t SET a = a + 1 WHERE b = 7")? == []
+        assert person.run("SELECT a FROM t")? == ["2", "3", "3", "12"]
+    }
+}
+
+test "the plans that a session keeps have a limit, and hold no literals and no rows" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+        defer person.pager.close()
+        assert person.commit(["CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)", "INSERT INTO t VALUES (1, 1, 1)"])? == ""
+        for round in 0..2 { for i in 0..100 {
+            assert person.commit(["UPDATE t SET a = $i, b = '${"x".repeat(5000)}' WHERE ${std.text.join(["id = 1" for _ in 0..i + 1], " AND ")}"])? == ""
+            person.pager.begin()?
+            assert person.run("SELECT a, b FROM t WHERE id = 1")? == ["$i|${"x".repeat(5000)}"]
+            person.pager.rollback()
+            assert person.known.kept.len() <= MOST_PLANS
+        } }
+        let ready: u64 = 0
+        for kept in person.known.kept {
+            assert kept.shape.len() <= LONGEST_SHAPE
+            let .Ready(work) = kept.plan else { continue }
+            let .Some(plan) = work.plan() else { continue }
+            ready += 1
+            assert plan.literals.is_empty() && plan.top.state.input.is_empty()
+        }
+        assert ready > 5
+    }
+}
+
+/// What the plan of a statement does, without the literals.
+priv fn facts(op: Operator) -> str {
+    let scan = if op.kind is .Scan { access, .. } { " by ${if access.index is .Some(index) { index.name.clone() } else { "rowid" }} ${access.equal.len()} ${access.range.len()} ${access.covers} ${access.direction == .Forward} ${access.uses}" } else { "" }
+    "${op.estimate.rows} ${op.estimate.cost}$scan\n${std.text.join([facts(input) for input in op.inputs], "")}"
+}
+
+/// The rows of a table with their types.
+const ALL_OF_T: str = "SELECT id, a, typeof(a), b, typeof(b), c, typeof(c) FROM t ORDER BY id"
+
+/// EXPLAIN shows the plan that a statement gets alone. So a session must run this one too.
+test "a plan that a session kept is the one that the statement would get alone, and does the same" {
+    let shapes = [
+        "SELECT * FROM t WHERE id = ?", "SELECT b FROM t WHERE a = ?", "SELECT a, id FROM t WHERE a = ?", "SELECT id FROM t WHERE b = ? AND a = ?", "SELECT c, a FROM t WHERE c = ? AND b = ? AND id = ?", "SELECT id FROM t WHERE c = ? AND a = b",
+        "UPDATE t SET b = ? WHERE id = ?", "UPDATE t SET a = ?, b = a || ? WHERE a = ?", "UPDATE t SET c = c + ? WHERE b = ?", "UPDATE OR REPLACE t SET id = ? WHERE a = ?", "UPDATE t SET a = b, b = a WHERE c = ?", "DELETE FROM t WHERE id = ?", "DELETE FROM t WHERE b = ? AND c = ?",
+    ]
+    let changes = [
+        "SELECT 1", "CREATE INDEX t_a ON t(a)", "INSERT INTO t SELECT id + 20, a % 3, b, c FROM t", "ANALYZE", "INSERT INTO t SELECT id + 1000, a, '${"x".repeat(100)}', c FROM t", "CREATE UNIQUE INDEX t_cb ON t(c, b, id)",
+        "ANALYZE t", "UPDATE sqlite_stat1 SET stat = '1000000 900000' WHERE idx = 't_a'", "UPDATE sqlite_stat1 SET stat = '1000000 2' WHERE idx = 't_a'", "DROP INDEX t_a", "DELETE FROM sqlite_stat1", "CREATE INDEX t_b ON t(b) WHERE a = 1", "DROP INDEX t_b", "CREATE INDEX t_a ON t(a, b)",
+    ]
+    let (again, first, different): (u64, u64, u64) = (0, 0, 0)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
+        defer person.pager.close()
+        // The same rows, for a session that keeps nothing.
+        create("/data", "b.db")?
+        let other = Pager.open("/data/b.db")?
+        defer other.close()
+        let rng = std.rand.seeded(12)
+        let literals = ["1", "2", "3", "17", "1", "2", "'1'", "'2'", "2.0", "2.5", "NULL", "X'31'", "-1", "''", "9223372036854775807", "9223372036854775808"]
+        let start = ["CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT, c REAL)", "INSERT INTO t VALUES (1, 1, '1', 1), (2, 2, '2', 2), (3, '3', 'x', 3), (4, 2.0, X'31', NULL), (5, NULL, '2', 2.5), (6, 1, '', 1)"]
+        assert person.commit(start)? == ""
+        other.begin()?
+        for sql in start { let _ = run(mut other, sql)? }
+        other.commit()?
+        let before = ["" for _ in shapes]
+        for change in changes {
+            // The session has plans when the change comes.
+            for shape in shapes { assert person.commit([shape.replace("?", "99")])? == "" }
+            assert person.commit([change.clone()])? == ""
+            other.begin()?
+            let _ = run(mut other, change)?
+            other.commit()?
+            person.pager.begin()?
+            other.begin()?
+            for round in 0..6 {
+                for i in 0..shapes.len() {
+                    let sql = ""
+                    // The first literals are never NULL, so that later rounds have the same shape.
+                    for c in shapes[i].chars() { if c == '?' { sql.push(literals[if round < 3 { rng.below(6) } else { rng.below(literals.len()) }]) } else { sql.push_char(c) } }
+                    let known = Known.new()
+                    known.refresh(mut person.pager)?
+                    let .Some(statement) = parse(sql)? else { fail Refused { reason: "no statement" } }
+                    known.catalog.read_statistics(mut person.pager, statement)?
+                    let now = whole_second(std.time.Timestamp { ns: 1 })
+                    let alone = if statement is .Select(select) { facts(plan_select(known.catalog, select, now)?.top) } else { facts(plan_change(known.catalog, statement, now)?.source.top) }
+                    if person.keeps(sql)? { again += 1 } else { first += 1 }
+                    let work = plan_statement(mut person.pager, mut person.known, typed(sql)?, now, .Cheapest)?
+                    let kept = if work.plan() is .Some(plan) { facts(plan.top) } else { "" }
+                    if kept != alone { dbg("$sql after $change\nkept: $kept\nalone: $alone") }
+                    assert kept == alone
+                    if round == 0 { if before[i] != "" && before[i] != alone { different += 1 }; before[i] = alone }
+                    person.known.keep(typed(sql)?.shape, work)
+                    let answers: Vec<str> = []
+                    for keeps in [true, false] {
+                        let answer: str = try { std.text.join(if keeps { person.run(sql)? } else { run(mut other, sql)? }, "\n") } catch { Refused { reason } => reason, _ => ? }
+                        answers.push(answer)
+                    }
+                    if answers[0] != answers[1] { dbg("$sql after $change\nkept: ${answers[0]}\nalone: ${answers[1]}") }
+                    assert answers[0] == answers[1]
+                    assert run(mut person.pager, ALL_OF_T)? == run(mut other, ALL_OF_T)?
+                }
+            }
+            person.pager.rollback()
+            other.rollback()
+        }
+    }
+    dbg("plans used again: $again, new: $first, changed: $different")
+    assert again > 300
+    assert different > 30
 }
 
 /// `(SELECT 1)` in the last column makes a statement need a plan. The rest must do the same without one.

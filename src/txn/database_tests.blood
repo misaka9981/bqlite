@@ -211,7 +211,7 @@ test "two sessions that add rows in order to the same pages lose none" {
             ids.sort()
             two.b.begin()?
             assert [row.rowid for row in rows_between(mut two.b, Tree { root: 2 }, std.i64.MIN, std.i64.MAX)?] == ids
-            let _ = shape_of(mut two.b, Tree { root: 2 })?
+            let _ = tree_shape(mut two.b, Tree { root: 2 })?
             two.b.rollback()
         }
     }

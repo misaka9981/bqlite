@@ -1,17 +1,18 @@
 namespace bqlite
 
-// What a session keeps from one statement to the next: the list of tables with the types of the user, and how to insert into
-// a table. Making this takes longer than inserting a row, and it almost never changes between two statements.
+// What a session keeps from one statement to the next: the list of tables with the types of the user, how to insert into a
+// table, and plans. Making this takes longer than changing a row, and it almost never changes between two statements.
 //
 // Whether it is still true is one question with one answer: `Pager.schema_version` has the same number as when it was made.
-// Everything that can change the list or the types changes this number, no matter who did it. So nothing here asks what
-// happened since the last statement.
+// Everything that can change the list, the types, or the numbers of ANALYZE changes this number, no matter who did it. So
+// nothing here asks what happened since the last statement.
 
 pub struct Known {
     /// `Pager.schema_version` when the rest was made.
     version: u64,
     catalog: Catalog,
     inserts: Vec<ReadyInsert>,
+    kept: Vec<Kept>,
 }
 
 /// How to insert into a table, for statements that name the same columns.
@@ -28,12 +29,13 @@ struct ReadyInsert {
 const MOST_INSERTS: u64 = 16
 
 /// Nothing yet. No pager has the version 0.
-pub fn Known.new() -> Known { Known { version: 0, catalog: Catalog.empty(), inserts: [] } }
+pub fn Known.new() -> Known { Known { version: 0, catalog: Catalog.empty(), inserts: [], kept: [] } }
 
 /// Makes sure that the catalog is right for the next statement.
 fn Known.refresh(mut known: Known, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if known.version == pager.schema_version { return known.catalog.use_again(mut pager) }
     known.inserts = []
+    known.kept = []
     known.catalog = read_catalog(mut pager)?
     known.version = pager.schema_version
 }
@@ -104,4 +106,110 @@ pub fn run_plain_insert(mut pager: Pager, mut known: Known, insert: PlainInsert)
     }
     known.inserts[insert.ready].writer.finish()?
     failed
+}
+
+// --- One plan for all statements of a shape ---
+//
+//   UPDATE t SET b = 'x' WHERE id = 5      is planned as  UPDATE t SET b = ?1 WHERE id = ?2
+//   UPDATE t SET b = 'yy' WHERE id = 9     has the same shape, so it is not parsed, and it takes the same plan
+//
+// While the plan runs, the literals stand where the values of an outer query would be. See `Expr.Given`.
+//
+// It must always be the plan that this statement would get alone, because EXPLAIN shows that one. So this is only for
+// statements that the planner reads without looking at the literals. `Statement.for_all_literals` lists them, and
+// `Work.is_for_all` refuses the tables where it would have to look. If a text has to become a label of an enum, the planner
+// refuses `?1` itself.
+
+struct Kept {
+    /// See `Shape.text`.
+    shape: str,
+    plan: KeptPlan,
+    /// If ANALYZE counted something, the estimates also come from the pages of the table as they are now.
+    sample: Option<(Listed, Option<Sample>)>,
+}
+
+enum KeptPlan {
+    Ready(Work),
+    /// A statement uses it. It comes back only if the statement worked. So nothing half-done is used again.
+    InUse,
+    /// Each statement of this shape needs a plan of its own.
+    Never,
+}
+
+/// A program has some statements that it repeats. When there are more, all are forgotten. A shape has at most `LONGEST_SHAPE` bytes, and
+/// a plan holds no rows and no literals while it waits.
+const MOST_PLANS: u64 = 32
+
+fn Known.find_kept(known: Known, shape: Shape) -> Option<u64> { known.kept.find_index { kept => kept.shape == shape.text } }
+
+/// Whether there is a plan for this shape. It can still turn out to be old.
+pub fn Known.has_plan(known: Known, shape: Shape) -> bool { known.find_kept(shape) is .Some(at) && known.kept[at].plan is .Ready(_) }
+
+/// The plan for this shape, ready for these literals. Give it back with `Known.keep` after it worked.
+fn Known.take(mut known: Known, mut pager: Pager, shape: Shape) -> Option<Work> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = known.find_kept(shape)?
+    if known.kept[at].plan is .Never { return .None }
+    let .Ready(work) = std.mem.replace(mut known.kept[at].plan, .InUse) else { return .None }
+    if known.kept[at].sample is .Some((listed, sample)) && known.catalog.sample(mut pager, listed)? != sample { return .None }
+    .Some((move work).with(shape.literals.clone()))
+}
+
+/// Plans the statement for all literals. `None` if this is not possible. Then this also remembers it.
+fn Known.plan_for_all(mut known: Known, statement: Statement, shape: Shape, now: std.time.DateTime) -> Option<Work> {
+    let at = known.find_kept(shape) ?? {
+        if known.kept.len() == MOST_PLANS { known.kept = [] }
+        known.kept.push(Kept { shape: shape.text.clone(), plan: .InUse, sample: .None })
+        known.kept.len() - 1
+    }
+    if known.kept[at].plan is .Never { return .None }
+    known.kept[at].plan = .Never
+    let general = statement.for_all_literals(shape.literals)?
+    // If the statement is wrong, it is planned again with its literals, because the error can show them.
+    let work = try { if general is .Select(select) { Work.Print(plan_select(known.catalog, select, now)?) } else { Work.Change(plan_change(known.catalog, general, now)?) } } catch { Refused { .. } => return .None }
+    if !work.is_for_all() { return .None }
+    let table = work.plan()?.top.table()?
+    let statistics = known.catalog.statistics
+    known.kept[at].sample = if statistics.counts.is_empty() { .None } else {
+        .Some((known.catalog.find_listed("table", table.schema.name)?, statistics.samples.get_cloned(std.text.ascii_lower_str(table.schema.name))))
+    }
+    known.kept[at].plan = .InUse
+    .Some((move work).with(shape.literals.clone()))
+}
+
+/// Keeps a plan that worked for the next statement of this shape. It goes back to before its first row.
+pub fn Known.keep(mut known: Known, shape: Option<Shape>, move work: Work) {
+    let .Some(found) = shape else { return }
+    let .Some(at) = known.find_kept(found) else { return }
+    if known.kept[at].plan is .InUse { known.kept[at].plan = .Ready((move work).restarted()) }
+}
+
+fn Work.with(move work: Work, move literals: Vec<Value>) -> Work {
+    match move work {
+        .Print(plan) => { plan.literals = literals; .Print(plan) }
+        .Change(change) => { change.source.literals = literals; .Change(change) }
+        other => other,
+    }
+}
+
+fn Work.restarted(move work: Work) -> Work {
+    match move work {
+        .Print(plan) => { plan.top.restart(); plan.literals = []; .Print(plan) }
+        .Change(change) => { change.source.top.restart(); change.source.literals = []; .Change(change) }
+        other => other,
+    }
+}
+
+fn Work.plan(work: Work) -> Option<view Plan> { match work { .Print(plan) => .Some(plan), .Change(change) => .Some(change.source), _ => .None } }
+
+/// Whether the plan is right for all literals. It is not if the literal can decide whether an index with a WHERE has the rows, or if
+/// a rule of the table has the time of the statement.
+fn Work.is_for_all(work: Work) -> bool {
+    let .Some(plan) = work.plan() else { return false }
+    let .Some(table) = plan.top.table() else { return false }
+    !plan.used_clock && table.indexes.view_of().all { index => index.where.is_none() }
+}
+
+/// The table that the plan of a simple statement reads.
+fn Operator.table(op: Operator) -> Option<view Table> {
+    match op.kind { .Scan { table, .. } => .Some(table), _ => if op.inputs.is_empty() { .None } else { op.inputs[0].table() } }
 }

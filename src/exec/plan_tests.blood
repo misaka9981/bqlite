@@ -8,16 +8,20 @@ priv fn run_with(mut db: Pager, sql: str, joins: TestJoins) -> Vec<str> needs { 
     run_again(mut db, mut known, sql, joins)?
 }
 
+priv fn typed(sql: str) -> Typed fails { Refused } { Typed { statement: parse(sql)?, ..Typed.new(sql.clone(), split_statements(sql)[0].tokens.clone()) } }
+
 /// The same with what an earlier statement of the session left in `known`.
 priv fn run_again(mut db: Pager, mut known: Known, sql: str, joins: TestJoins) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let .Some(statement) = parse(sql)? else { return [] }
+    if split_statements(sql).is_empty() { return [] }
+    let typed = typed(sql)?
     let printed = std.bytes.Bytes.new()
-    match plan_statement(mut db, mut known, statement, whole_second(std.time.Timestamp { ns: 1000000000000000001 }), joins)? {
-        .Print(plan) => { let row: Vec<Value> = []; while plan.next(mut row, mut db)? { push_line(mut printed, row, "NULL") } }
-        .Insert(insert) => if run_plain_insert(mut db, mut known, insert)? is .Some(reason) { fail Refused { reason } },
-        .Change(change) => if run_change(mut db, move change)? is .Some(reason) { fail Refused { reason } },
-        .Explain(text) => printed.push_str(text),
+    let work: Work = match move plan_statement(mut db, mut known, typed, whole_second(std.time.Timestamp { ns: 1000000000000000001 }), joins)? {
+        .Print(plan) => { let row: Vec<Value> = []; while plan.next(mut row, mut db)? { push_line(mut printed, row, "NULL") }; .Print(plan) }
+        .Insert(insert) => { if run_plain_insert(mut db, mut known, insert)? is .Some(reason) { fail Refused { reason } }; .Insert(insert) }
+        .Change(change) => { if run_change(mut db, mut change)? is .Some(reason) { fail Refused { reason } }; .Change(change) }
+        .Explain(text) => { printed.push_str(text); .Explain(text) }
     }
+    known.keep(typed.shape, work)
     let text = std.bytes.to_str(printed.into_vec()) ?? ""
     [line.to_owned() for line in std.text.split_views(text, "\n") if !line.is_empty()]
 }

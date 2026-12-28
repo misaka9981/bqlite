@@ -16,7 +16,7 @@ priv fn new_tree_file(page_size: u32, reserved: u8) -> Pager needs { std.sys.Fs 
 }
 
 /// What a walk over a whole tree found.
-priv struct Shape {
+priv struct TreeShape {
     levels: u64,
     /// The pages of the tree, overflow pages too.
     pages: Vec<u32>,
@@ -26,8 +26,8 @@ priv struct Shape {
 
 /// Walks a tree and checks what sqlite3 checks: no empty page below the root, all leaf pages on one
 /// level, and all rowids in the range that the pages above give.
-priv fn shape_of(mut db: Pager, tree: Tree) -> Shape needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let shape = Shape { levels: 0, pages: [], leaf_pages: 0, free_bytes: 0 }
+priv fn tree_shape(mut db: Pager, tree: Tree) -> TreeShape needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let shape = TreeShape { levels: 0, pages: [], leaf_pages: 0, free_bytes: 0 }
     let todo: Vec<(u32, u64, i64, i64)> = [(tree.root, 1, std.i64.MIN, std.i64.MAX)]
     while !todo.is_empty() {
         let (number, level, min, max) = todo[todo.len() - 1]
@@ -60,7 +60,7 @@ priv fn check_file(mut db: Pager, trees: Vec<Tree>) -> u64 needs { std.sys.Fs } 
     let used: Set<u32> = Set.new<u32>()
     let levels: u64 = 0
     for tree in trees {
-        let shape = shape_of(mut db, tree)?
+        let shape = tree_shape(mut db, tree)?
         levels = std.num.max(levels, shape.levels)
         for number in shape.pages { assert used.insert(number) }
     }
@@ -128,7 +128,15 @@ priv fn random_tree(page_size: u32, reserved: u8, seed: u64, mut images: Vec<Tre
                 let gone = expected.remove(rng.below(expected.len()))?
                 assert tree.delete(mut db, gone.rowid)?
                 assert !tree.delete(mut db, gone.rowid)?
+                assert !tree.replace(mut db, gone.rowid, gone.content)?
             } else { break }
+            if inserts > 0 && !expected.is_empty() {
+                // Another record for one row: of the same size, or of any other.
+                let i = rng.below(expected.len())
+                let size = match rng.below(12) { 0 => rng.below(3 * page_size.to_u64()), n if n < 6 => rng.below(page_size.to_u64() / 8), _ => expected[i].content.len() }
+                expected[i].content = encode_record([.Blob(std.rand.stream_bytes(rng.next(), size))]).view_of().to_vec()
+                assert tree.replace(mut db, expected[i].rowid, expected[i].content)?
+            }
             if step % 16 == 0 || expected.len() < 3 {
                 assert rows_between(mut db, tree, std.i64.MIN, std.i64.MAX)? == expected
                 assert tree.count(mut db)? == expected.len()
@@ -155,7 +163,7 @@ priv fn random_tree(page_size: u32, reserved: u8, seed: u64, mut images: Vec<Tre
 }
 
 /// tests/compare_tree.py sets BQLITE_TREES to a folder and shows the files to sqlite3.
-test "random inserts and deletes keep a tree equal to a sorted list" {
+test "random inserts, changes, and deletes keep a tree equal to a sorted list" {
     let images: Vec<TreeImage> = []
     for (page_size, reserved) in [(512u32, 0u8), (512, 32), (1024, 0), (4096, 12), (65536, 0)] {
         let most_levels: u64 = 0
@@ -218,10 +226,25 @@ test "adding rows at the end fills the leaf pages" {
         defer db.close()
         let tree = Tree { root: new_tree(mut db, false)? }
         for rowid in 1i64..=20000 { assert tree.insert(mut db, rowid, Vec.filled<u8>(20, 7))? }
-        let shape = shape_of(mut db, tree)?
+        let shape = tree_shape(mut db, tree)?
         let percent = 100 - 100 * shape.free_bytes / (shape.leaf_pages * 4088)
         dbg("20000 rows at the end: ${shape.leaf_pages} leaf pages, $percent% full")
         assert percent >= 99
+    }
+}
+
+test "a table whose rows get shorter gives back its pages" {
+    provide { std.sys.MemFs } {
+        let db = new_tree_file(4096, 0)?
+        defer db.close()
+        let tree = Tree { root: new_tree(mut db, false)? }
+        for rowid in 1i64..=2000 { assert tree.insert(mut db, rowid, Vec.filled<u8>(400, 7))? }
+        let before = tree_shape(mut db, tree)?.leaf_pages
+        for rowid in 1i64..=2000 { assert tree.replace(mut db, rowid, Vec.filled<u8>(20, 7))? }
+        let after = tree_shape(mut db, tree)?.leaf_pages
+        dbg("2000 rows of 400 bytes: $before leaf pages, and of 20 bytes: $after")
+        // As sqlite3 does after a deletion, each page keeps at least a third of its bytes in use.
+        assert after < before / 6
     }
 }
 
@@ -231,7 +254,7 @@ test "finding a row reads one page per level" {
         defer db.close()
         let tree = Tree { root: new_tree(mut db, false)? }
         for rowid in 1i64..=20000 { assert tree.insert(mut db, rowid, Vec.filled<u8>(20, 7))? }
-        let shape = shape_of(mut db, tree)?
+        let shape = tree_shape(mut db, tree)?
         let pages = shape.pages.len()
         db.commit()?
         // A program that opens the file later has nothing in memory.

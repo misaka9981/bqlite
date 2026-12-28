@@ -47,7 +47,7 @@ def unit_test_tree(db):
 
 
 def unit_test_trees(folder):
-    programs.run_together([(unit_test_tree, db) for db in programs.unit_test_files(folder, "BQLITE_TREES", "random inserts and deletes keep a tree") if db.suffix == ".db"])
+    programs.run_together([(unit_test_tree, db) for db in programs.unit_test_files(folder, "BQLITE_TREES", "random inserts, changes, and deletes keep a tree") if db.suffix == ".db"])
 
 
 # --- Both programs change one table ---

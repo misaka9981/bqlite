@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 11.
+Done: blocks 1 to 12.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -563,3 +563,35 @@ The goal: 100,000 INSERTs into a table with two indexes take at most as long as 
 - **LIKE compares bytes.** In UTF-8, no character has the bytes of another one inside.
 - **Measured,** in ms, middle of 3 runs, with block 12c and sqlite3: `count(*)` of a million rows 10, 106, and 8. Their sum 69, 146, and 35. 10 groups 86, 649, and 179. 100,003 groups 106, 1347, and 174. ORDER BY of 200,000 rows 63, 97, and 63. LIKE 89, 278, and 47. A join without an index 84, 182, and 40.
 - **Not covered:** the planner still prices a group in memory as a sort of all rows. With a million groups of one row, the table takes 503 MB, and the sort before took 377.
+
+### 12e: short statements
+
+| File | Owns |
+|---|---|
+| `src/sql/shape.blood` | `Shape`: a statement without its literals. `Statement.for_all_literals` lists which statements may share a plan |
+| `src/exec/known.blood` | The plans that a session keeps, and when they are old |
+
+- **Statements that differ only in their literals share a plan.** A known shape is not even parsed. Before, planning took 57 to 66% of a statement that touches one row.
+- **A short list says what may share a plan:** plain columns of one table, UPDATE, and DELETE, with `column = value` joined by AND. For these, the planner does not look at the literal. Everything else is planned each time: ranges, LIMIT, joins, labels of enums, and tables with a partial index. So `EXPLAIN` always shows the plan that runs.
+- **A plan is old** when `Pager.schema_version` changes, or when the table has grown enough to change the estimates. A write to `sqlite_stat1` changes the version too.
+- **A statement takes the plan out and gives it back only if it worked.** So nothing half-done is used again.
+- **A row changes in its place** if the page has room, instead of a delete and an insert. Foreign keys still need the two steps.
+- **No sync was taken away.** A commit with a journal makes five, and simulated power losses fail without any one of them. The last one makes it durable that the journal is gone. It takes about 3.9 ms, and sqlite3 does it only with `synchronous = EXTRA`. This is why single commits take 1.3 times as long.
+- **Measured,** in ms, middle of 3 runs, with block 12d and sqlite3: 20,000 finds by rowid 112, 322, and 97. By index 175, 392, and 143. 20,000 single UPDATEs 159, 430, and 107. Single DELETEs 211, 476, and 157. INSERT and then a find 137, 296, and 108.
+
+### Block 12 as a whole
+
+Middle times in ms. All programs ran in turn on the same computer.
+
+| Workload | sqlite3 | block 11 | block 12 |
+|---|---|---|---|
+| 100,000 INSERTs, two indexes | 247 | 2507 | 216 |
+| The same, one index UNIQUE | 247 | 2669 | 246 |
+| 500 rows per INSERT, two indexes | 303 | 1702 | 146 |
+| 100 commits of one INSERT | 1312 | 1681 | 1743 |
+| 20,000 single UPDATEs | 107 | 831 | 159 |
+| 20,000 finds by rowid | 97 | 530 | 112 |
+| Join without an index | 41 | 179 | 91 |
+| Sum of a million rows | 35 | 145 | 72 |
+| A million rows in 10 groups | 183 | 683 | 88 |
+| ORDER BY of 200,000 rows | 66 | 99 | 67 |

@@ -67,6 +67,8 @@ pub enum Quotes {
 pub enum Expr {
     /// `at` is its position in the SQL text, if a text in quotes stands there.
     Literal { value: Value, at: Option<u64> },
+    /// The literal with this number, in a statement that is planned for all literals. The parser never makes this. See shape.blood.
+    Given(u64),
     /// `age` or `people.age`.
     Column { table: Option<Name>, name: Name },
     Unary { op: UnaryOp, operand: Expr },
@@ -338,6 +340,7 @@ impl Show for Expr {
     fn show(x: Self, mut s: str) {
         s.push(match x {
             .Literal { value, .. } => "$value",
+            .Given(number) => "?${number + 1}",
             .Column { table: .Some(table), name } => "$table.$name",
             .Column { table: .None, name } => "$name",
             // The space keeps `- -1` apart from the start of a comment.

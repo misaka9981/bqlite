@@ -122,7 +122,7 @@ pub fn Tree.insert(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool need
 
 /// Removes a row and gives back its overflow pages. Returns false if the table does not have the row.
 pub fn Tree.delete(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let path = t.path_to(mut p, rowid)?
+    let path = t.path_near_last(mut p, rowid)?
     let place = path[path.len() - 1]
     let leaf = p.tree_page(place.number)?
     if place.at == leaf.len() { return false }
@@ -132,6 +132,30 @@ pub fn Tree.delete(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs
     remove_cell(mut p, mut path)?
     p.note_tree_change(.RemoveRow { tree: t, rowid })
     true
+}
+
+/// Gives a row another record: the same as `delete` and then `insert`, but mostly in one step. Returns false if the table does not have the row.
+pub fn Tree.replace(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let path = t.path_near_last(mut p, rowid)?
+    let place = path[path.len() - 1]
+    let leaf = p.tree_page(place.number)?
+    if place.at == leaf.len() { return false }
+    let old = leaf.cell(place.at)?
+    if old.rowid != rowid { return false }
+    // Other pages, or a page that gets too full or too empty, need the long way.
+    let usable = p.header.usable()
+    let short = old.is_whole() && local_size(record.len(), usable, false) == record.len()
+    let cell = if short { row_cell(rowid, record, 0, usable) } else { std.bytes.Bytes.new() }
+    if short && leaf.fits_instead(old, cell) && (path.len() == 1 || !too_empty(leaf.room(true) + cell.len() - (leaf.free + old.to - old.from), leaf.room(true))) {
+        p.change_page(place.number) { mut page => page.replace(place.at, old, cell)? }?
+        if p.keeps_changes {
+            p.note_tree_change(.RemoveRow { tree: t, rowid })
+            p.note_tree_change(.AddRow { tree: t, rowid, record: record.to_vec() })
+        }
+        return true
+    }
+    let _ = t.delete(mut p, rowid)?
+    t.insert(mut p, rowid, record)?
 }
 
 /// The same as `path_to`, but faster if the last search ended in the same leaf page. See `Pager.last_path`.

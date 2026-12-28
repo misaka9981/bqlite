@@ -10,6 +10,10 @@ pub struct Plan {
     queries: Vec<Subquery>,
     /// For each column of the result, the enum whose labels stand for its numbers. Empty if there is none.
     shown: Vec<Option<EnumType>>,
+    /// The literals of the statement, if the plan is for all statements of a shape. See known.blood.
+    literals: Vec<Value>,
+    /// Whether something is only right for the time of this statement.
+    used_clock: bool,
 }
 
 pub fn plan_select(catalog: Catalog, select: Select, now: std.time.DateTime) -> Plan fails { Refused } {
@@ -20,7 +24,7 @@ pub fn plan_select(catalog: Catalog, select: Select, now: std.time.DateTime) -> 
 
 /// Puts the next row into `row`. Returns false after the last one. See `Operator.next`.
 pub fn Plan.next(mut plan: Plan, mut row: Vec<Value>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if !plan.top.next(mut row, mut pager, mut plan.queries, [])? { return false }
+    if !plan.top.next(mut row, mut pager, mut plan.queries, plan.literals)? { return false }
     for i in 0..plan.shown.len() { if plan.shown[i] is .Some(labels) { row[i] = labels.label_of(row[i], mut pager)? } }
     true
 }
@@ -67,7 +71,7 @@ pub struct Planner {
 pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [] } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
-pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
+pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
 
 /// The position after the last value of all scopes.
 fn Planner.end(p: Planner) -> u64 { if p.scopes.is_empty() { 0 } else { p.scopes[p.scopes.len() - 1].end } }
@@ -445,7 +449,7 @@ fn Expr.push_aggregates(expr: Expr, mut calls: Vec<Expr>) {
             if otherwise is .Some(e) { e.push_aggregates(mut calls) }
         }
         .InSelect { value, .. } | .Cast { value, .. } | .Collate { value, .. } => value.push_aggregates(mut calls),
-        .Literal { .. } | .Column { .. } | .Exists(_) | .Subquery(_) => {}
+        .Literal { .. } | .Given(_) | .Column { .. } | .Exists(_) | .Subquery(_) => {}
     }
 }
 

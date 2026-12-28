@@ -31,10 +31,10 @@ priv fn check_indexes(mut db: Pager, name: str) needs { std.sys.Fs } fails { std
 priv fn check_pages(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     db.write_all_waiting()?
     let catalog = read_catalog(mut db)?
-    let pages = shape_of(mut db, LIST)?.pages
+    let pages = tree_shape(mut db, LIST)?.pages
     for listed in catalog.list {
         if listed.kind != "table" { continue }
-        pages.append_move(shape_of(mut db, Tree { root: listed.page.to_u32() })?.pages.clone())
+        pages.append_move(tree_shape(mut db, Tree { root: listed.page.to_u32() })?.pages.clone())
         for index in catalog.open(listed.name)?.indexes {
             let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
             walk_index(mut db, index.tree, index.tree.root, 1, mut shape)?

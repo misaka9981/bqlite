@@ -1,4 +1,4 @@
-"""A session keeps the list of tables, and how to insert into them, from one statement to the next. Here, something changes
+"""A session keeps the list of tables, how to insert into them, and plans, from one statement to the next. Here, something changes
 between its statements, and SQLite in memory runs the same: the statements must use the new state at once.
 Exits with 1 at the first difference.
 
@@ -6,6 +6,7 @@ Run from the repository root: python3 -I tests/compare_known.py
 """
 
 import pathlib
+import random
 import re
 import sqlite3
 import sys
@@ -25,6 +26,11 @@ INSERTS = ["INSERT INTO t VALUES (N, 'N', 'N')", "INSERT INTO t(c, a) VALUES ('d
            # A row with a parent, right after one without a parent that was refused: see "a table that refers to another one".
            "INSERT INTO t VALUES (N, 'wrong', N)", "INSERT INTO t VALUES (N, 1, N)",
            "INSERT INTO t VALUES (N, 'N', 'same', N)", "INSERT INTO u VALUES (N, N)", "INSERT INTO u VALUES (1, N)", "INSERT INTO t(c, b, a) SELECT 'N', x, y FROM u WHERE y > 1"]
+# Statements of the same shape share a plan. Each one runs with several literals, before the change and after it: `X` is another one each time.
+SHAPES = ["SELECT rowid, a, b, c FROM t WHERE a = X", "SELECT a, b FROM t WHERE rowid = X", "SELECT rowid FROM t WHERE a = X AND b = X", "SELECT * FROM u WHERE x = X", "SELECT count(*), min(a) FROM t WHERE b = X",
+          "UPDATE t SET a = X WHERE rowid = X", "UPDATE t SET b = X, a = b WHERE a = X", "UPDATE OR FAIL u SET x = X WHERE y = X", "UPDATE t SET c = c || X WHERE b = X AND a = X", "DELETE FROM t WHERE a = X", "DELETE FROM t WHERE rowid = X"]
+# Most are a value that is there. The type of a literal can change what a comparison means, and whether it finds something.
+LITERALS = ["1", "2", "5", "3", "'b1'", "'b2'", "'5'", "'1'", "5.0", "2.5", "-5", "NULL", "'c1'", "71"]
 LOOKS = ["SELECT * FROM t ORDER BY rowid", "SELECT rowid, a FROM t WHERE a = 5", "SELECT * FROM u ORDER BY rowid", "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE tbl_name NOT LIKE 'sqlite_stat%' ORDER BY name"]
 
 CHANGES = {
@@ -40,6 +46,10 @@ CHANGES = {
     "no table": ["DROP TABLE t"],
     "a table that refers to another one": ["DROP TABLE t", "CREATE TABLE t(a, b REFERENCES u(x), c)"],
     "statistics": ["ANALYZE"],
+    "wrong statistics": ["ANALYZE", "UPDATE sqlite_stat1 SET stat = '1000000 1000000 1000000' WHERE idx = 'i1'"],
+    "no statistics": ["ANALYZE", "DELETE FROM sqlite_stat1"],
+    "an index for one value": ["CREATE INDEX i3 ON t(b) WHERE a = 5", "DROP INDEX i1"],
+    "an index for all but NULL": ["CREATE INDEX i3 ON t(b) WHERE a IS NOT NULL", "CREATE INDEX i4 ON t(a) WHERE a = 1", "DROP INDEX i1"],
     "fewer rows": ["DELETE FROM t WHERE rowid > 2"],
     # They split and merge the pages where the session put its last rows.
     "many rows": ["CREATE TABLE digits(d)", "INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
@@ -112,7 +122,7 @@ def compare_case(folder, who, name, change, mode):
     memory.execute("PRAGMA foreign_keys = ON")
     if mode == "with a log":
         use_wal(db, always=True)
-    session, number = bqlite_session(db), 10
+    session, number, r = bqlite_session(db), 10, random.Random(where)
 
     def same(sql):
         ours, theirs = outcome(session.run(f"{sql};")), in_memory(memory, sql)
@@ -123,6 +133,10 @@ def compare_case(folder, who, name, change, mode):
         for sql in (*INSERTS, *also, INSERTS[0], *LOOKS):
             number += 1
             same(re.sub(r"\bN\b", str(number), sql))
+        for sql in SHAPES:
+            for _ in range(3):
+                same(re.sub(r"\bX\b", lambda _: r.choice(LITERALS), sql))
+        same(LOOKS[0])
 
     for sql in START:
         same(sql)
@@ -152,12 +166,21 @@ def compare_types(folder, who, mode):
     if mode == "with a log":
         use_wal(db, always=True)
     session = bqlite_session(db)
-    session.run("CREATE TYPE size AS ENUM ('small', 'large'); CREATE TABLE t(s size, x); INSERT INTO t VALUES ('small', 1); CREATE TABLE plain(x); INSERT INTO plain VALUES (1);")
+    session.run("CREATE TYPE size AS ENUM ('small', 'large'); CREATE TABLE t(s size, x); INSERT INTO t VALUES ('small', 1); CREATE TABLE plain(x); INSERT INTO plain VALUES (1);"
+                " CREATE DOMAIN few AS INTEGER CHECK (VALUE < 5); CREATE TABLE d(n few, x); INSERT INTO d VALUES (1, 1), (2, 2);")
+    # Statements of one shape: a wrong value is refused, although the one before it was right.
+    values = ["UPDATE d SET n = 3 WHERE x = 1;", "UPDATE d SET n = 7 WHERE x = 2;", "UPDATE d SET n = 4 WHERE x = 2;", "SELECT n FROM d WHERE x = 1;", "SELECT n FROM d WHERE x = 2;"]
+    answer = "".join(map(session.run, values))
+    check("few" in answer and answer.count("error") == 1 and answer.endswith("3\n4\n"), f"another result with a domain, {mode}", answer)
+    # The text is a label, so it is not only a value.
+    answer = "".join(map(session.run, ["UPDATE t SET s = 'large' WHERE x = 1;", "SELECT x FROM t WHERE s = 'small';", "SELECT x FROM t WHERE s = 'large';", "UPDATE t SET s = 'small' WHERE x = 1;", "SELECT s FROM t WHERE x = 1;"]))
+    check(answer == "1\nsmall\n", f"another result with labels, {mode}", answer)
+    check("is not a label" in session.run("SELECT x FROM t WHERE s = 'huge';"), "a label that nobody made can be found")
     check("is not a label" in session.run("INSERT INTO t VALUES ('huge', 2);"), "a label that nobody made works")
     add = ["INSERT INTO bqlite_types VALUES ('size', 3, 'huge')" if who == "sqlite3" else "ALTER TYPE size ADD VALUE 'huge'"]
     answer = WHO[who](session, db, add)
     check("error" not in answer, f"the label could not be added by {who}", answer)
-    answer = "".join(map(session.run, ["INSERT INTO t VALUES ('huge', 3);", "INSERT INTO plain VALUES (2);", "SELECT s, x FROM t;", "SELECT x FROM plain;"]))
+    answer = "".join(map(session.run, ["INSERT INTO t VALUES ('huge', 3);", "INSERT INTO plain VALUES (2);", "UPDATE t SET s = 'huge' WHERE x = 3;", "SELECT s, x FROM t;", "SELECT x FROM plain;"]))
     wanted = "small|1\n1\n2\n" if who == "itself, with ROLLBACK" else "small|1\nhuge|3\n1\n2\n"
     check(answer.endswith(wanted) and ("is not a label" in answer) == ("ROLLBACK" in who), f"another result after a new label by {who}, {mode}", answer, wanted)
     session.leave()

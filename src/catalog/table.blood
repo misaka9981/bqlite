@@ -288,13 +288,19 @@ pub fn Table.next_rowid(table: Table, mut pager: Pager) -> i64 needs { std.sys.F
     pager.choose_rowid(table.tree, next)
 }
 
-// These two change only the table and not its indexes. A statement changes rows through `Writer.change_row`.
+// These three change only the table and not its indexes. A statement changes rows through `Writer.change_row`.
 
 /// Adds a row with one value per column. Returns false, and changes nothing, if the rowid is taken.
-pub fn Table.insert(table: Table, mut pager: Pager, move row: Row) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+pub fn Table.insert(table: Table, mut pager: Pager, move row: Row) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved { table.tree.insert(mut pager, row.rowid, table.record_of(move row))? }
+
+/// Gives the row with this rowid other values. Returns false if the table does not have it.
+pub fn Table.replace(table: Table, mut pager: Pager, move row: Row) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved { table.tree.replace(mut pager, row.rowid, table.record_of(move row))? }
+
+/// The bytes that the file has for a row.
+fn Table.record_of(table: Table, move row: Row) -> std.bytes.Bytes {
     for i in 0..row.values.len() { row.values[i] = table.schema.columns[i].stored(row.values[i]) }
     if table.schema.rowid_column is .Some(i) { row.values[i] = .Null }
-    table.tree.insert(mut pager, row.rowid, encode_record(row.values))?
+    encode_record(row.values)
 }
 
 /// Removes a row. Returns false if the table does not have it.

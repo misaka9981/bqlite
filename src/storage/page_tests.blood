@@ -81,13 +81,13 @@ priv fn cell_size(leaf: bool, cell: Expected) -> u64 {
     if leaf { size + varint(cell.content.len()).len() } else { size }
 }
 
-test "random inserts and removes keep a page equal to a sorted list" {
+test "random inserts, changes, and removes keep a page equal to a sorted list" {
     for (leaf, start) in [(true, 0u64), (true, 100), (false, 0), (false, 100)] {
         for seed in 0..20 {
             let rng = std.rand.seeded(seed)
             let page = marked_page(leaf, start)
             let expected: Vec<Expected> = []
-            let refused: u64 = 0
+            let (refused, too_long): (u64, u64) = (0, 0)
             for _ in 0..400 {
                 if rng.below(5) < 3 {
                     // Records of 2 to 41 bytes, and rowids of every size, negative ones too.
@@ -110,12 +110,21 @@ test "random inserts and removes keep a page equal to a sorted list" {
                     assert try_remove(mut page, gone.rowid)?
                     assert !try_remove(mut page, gone.rowid)?
                 }
+                if leaf && !expected.is_empty() {
+                    let i = rng.below(expected.len())
+                    let content = std.rand.stream_bytes(rng.next(), 2 + rng.below(40))
+                    let (cell, old) = (row_cell(expected[i].rowid, content, 0, page.end), page.cell(i)?)
+                    let fits = cell.len() <= page.free + (old.to - old.from)
+                    assert page.fits_instead(old, cell) == fits
+                    if fits { page.replace(i, old, cell)?; expected[i].content = content } else { too_long += 1 }
+                }
                 let copy = checked_page(page.bytes.clone(), start, 12)?
                 assert content_of(copy)? == expected
                 assert copy.free == page.free
                 assert leaf || copy.child(copy.len()) == LAST_CHILD
             }
             assert refused > 0
+            assert too_long > 0 || !leaf
             // Taking all cells out and putting them back gives the same content.
             { let cells = cells_in(page)?; page.fill(leaf, cells, 0, cells.len()) }
             assert content_of(page)? == expected

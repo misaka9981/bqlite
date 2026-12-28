@@ -47,7 +47,10 @@ fn OpenTable.find_taken(t: OpenTable, mut pager: Pager, key: UniqueKey, old: Opt
 
 /// Whether two entries have the same bytes. 1 and 1.0 are equal, but they are not the same.
 fn same_entry(a: Option<Vec<Value>>, b: Option<Vec<Value>>) -> bool {
-    if a is .Some(x) && b is .Some(y) { encode_record(x).view_of() == encode_record(y).view_of() } else { a.is_none() && b.is_none() }
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    // Equal values have the same bytes, except 0.0 and -0.0.
+    x == y && !(x.view_of().any { value => value is .Real(_) }) || encode_record(x).view_of() == encode_record(y).view_of()
 }
 
 /// Whether an UPDATE of these columns can give a row another key.

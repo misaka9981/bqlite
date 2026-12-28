@@ -123,6 +123,13 @@ fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<
     }
 
     pager.note_row_change(w.tables[at].table.schema.name, old, added)
+    if w.keys.is_empty() && old is .Some(row) && added is .Some(next) && row.rowid == next.rowid {
+        // Without foreign keys, nobody looks at the table between the two steps. So the row changes where it is.
+        let _ = w.tables[at].table.replace(mut pager, next.clone())?
+        w.remove_entries(mut pager, at, before, after)?
+        w.add_entries(mut pager, at, before, after)?
+        return true
+    }
     // A row can refer to itself. So its parents are looked up while the row is there, and its children while it is not.
     if old is .Some(row) {
         w.count_missing_parents(mut pager, at, row, added, -1)?

@@ -44,6 +44,7 @@ pub fn Planner.bind_all(mut p: Planner, exprs: Vec<Expr>) -> Vec<Bound> fails { 
 pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
     match expr {
         .Literal { value, at } => Bound { literal: at, ..plain(.Constant(value.clone()), []) },
+        .Given(number) => plain(.Given(number), []),
         // -0.0 is a number of its own, and not 0 - 0.0.
         .Unary { op: .Negate, operand: .Literal { value: .Real(r), .. } } => plain(.Constant(.Real(-r)), []),
         .Column { table, name } => p.bind_name(table, name)?,

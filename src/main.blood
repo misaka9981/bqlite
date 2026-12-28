@@ -426,26 +426,30 @@ fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys
 /// Runs all statements of a text. As in sqlite3, one with wrong SQL ends it, but one that fails while it runs does not.
 fn Shell.run_statements(mut shell: Shell, sql: str, move statements: Vec<StatementTokens>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     for found in move statements {
-        let statement = parse_tokens(sql[found.from..found.to].clone(), found.tokens)?
-        if statement is .Some(statement) { shell.run_when_free(statement)? }
+        let typed = Typed.new(sql[found.from..found.to].clone(), found.tokens)
+        // If there is a plan for it, there is nothing to learn from its text.
+        if typed.shape is .Some(shape) && shell.session.known.has_plan(shape) { shell.run_when_free(typed)?; continue }
+        // Only a statement with a shape can need its tokens again.
+        typed.statement = parse_tokens(typed.sql, if typed.shape.is_some() { typed.tokens.clone() } else { std.mem.take(mut typed.tokens) })?
+        if typed.statement.is_some() { shell.run_when_free(typed)? }
     }
 }
 
 /// Runs a statement. If another program is in the way only for a moment, it tries again. Nothing was printed or changed then.
-fn Shell.run_when_free(mut shell: Shell, statement: Statement) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+fn Shell.run_when_free(mut shell: Shell, typed: Typed) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let waits: u64 = 0
     loop {
-        try { return shell.run_statement(statement)? } catch {
+        try { return shell.run_statement(typed)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => wait_a_moment(mut waits)?,
             _ => ?
         }
     }
 }
 
-fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let alone = !shell.session.in_transaction()
-    match statement {
-        .Begin(mode) => {
+    match typed.statement {
+        .Some(.Begin(mode)) => {
             if !alone { return shell.report("a transaction is open already. End it with COMMIT or ROLLBACK first.") }
             if mode == .Exclusive { fail Refused { reason: "bqlite does not support BEGIN EXCLUSIVE. Use BEGIN IMMEDIATE to keep other writers away." } }
             if mode == .Immediate { return shell.start(true)? }
@@ -457,18 +461,18 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
             shell.session.begun = .Some(mode)
             return
         }
-        .Commit | .Rollback => {
+        .Some(.Commit | .Rollback) => {
             if alone { return shell.report("no transaction is open. To start one, run: BEGIN;") }
             if shell.session.begun.is_some() {
                 shell.session.begun = .None
                 return
             }
-            if statement is .Rollback { return shell.session.pager.rollback() }
+            if typed.statement is .Some(.Rollback) { return shell.session.pager.rollback() }
             // If a rule is still broken, the transaction stays open.
             return try { shell.session.pager.commit()? } catch { Refused { reason } => shell.report(reason), _ => ? }
         }
-        .JournalMode(mode) => return shell.run_journal_mode(mode)?,
-        .Checkpoint(mode) => {
+        .Some(.JournalMode(mode)) => return shell.run_journal_mode(mode)?,
+        .Some(.Checkpoint(mode)) => {
             if shell.session.pager.in_transaction() { return shell.report("a checkpoint cannot run inside a transaction. End it with COMMIT or ROLLBACK first.") }
             let result = shell.session.pager.checkpoint(mode)?
             let counts = if result.frames is .Some((frames, copied)) { "$frames|$copied" } else { "-1|-1" }
@@ -479,15 +483,18 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
     // Without BEGIN, the statement is a transaction of its own.
     if !shell.session.pager.in_transaction() {
         // Taking the lock before anything is read means that another program cannot make a commit in between.
-        try { shell.start(!(statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_)))? } catch { Refused { reason } => return shell.report(reason), _ => ? }
+        try { shell.start(!typed.only_reads())? } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
     errdefer { if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() } }
-    let work = plan_statement(mut shell.session.pager, mut shell.session.known, statement, whole_second(std.sys.Clock.wall()), shell.joins)?
+    let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, whole_second(std.sys.Clock.wall()), shell.joins)?
     try {
         match move work {
-            .Print(plan) => shell.print_rows(move plan)?,
+            .Print(plan) => { shell.print_rows(mut plan)?; shell.session.known.keep(typed.shape, .Print(plan)) }
             .Insert(insert) => if run_plain_insert(mut shell.session.pager, mut shell.session.known, insert)? is .Some(reason) { shell.report(reason) },
-            .Change(plan) => if run_change(mut shell.session.pager, move plan)? is .Some(reason) { shell.report(reason) },
+            .Change(change) => {
+                if run_change(mut shell.session.pager, mut change)? is .Some(reason) { shell.report(reason) }
+                shell.session.known.keep(typed.shape, .Change(change))
+            }
             .Explain(text) => shell.print(text)?,
         }
         if alone { shell.session.pager.commit()? }
@@ -528,11 +535,39 @@ enum Work { Print(Plan), Insert(PlainInsert), Change(ChangePlan), Explain(str) }
 /// CURRENT_TIMESTAMP has no fractions of a second.
 fn whole_second(t: std.time.Timestamp) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: t.ns - t.ns % 1000000000 }) }
 
-fn plan_statement(mut pager: Pager, mut known: Known, statement: Statement, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// A statement as somebody typed it.
+struct Typed {
+    sql: str,
+    tokens: Vec<Token>,
+    shape: Option<Shape>,
+    /// `None` if nobody parsed it, because there is a plan for its shape.
+    statement: Option<Statement>,
+}
+
+fn Typed.new(move sql: str, move tokens: Vec<Token>) -> Typed { Typed { shape: shape_of(sql, tokens), sql, tokens, statement: .None } }
+
+/// Whether it needs no lock for writing.
+fn Typed.only_reads(typed: Typed) -> bool {
+    match typed.statement { .Some(statement) => statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_), .None => typed.tokens[0].reads(typed.sql, "SELECT") }
+}
+
+fn plan_statement(mut pager: Pager, mut known: Known, typed: Typed, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     known.refresh(mut pager)?
-    if statement is .Insert(insert) && known.plain_insert(insert, now)? is .Some(plain) { return .Insert(plain) }
+    if typed.statement is .Some(.Insert(insert)) && known.plain_insert(insert, now)? is .Some(plain) { return .Insert(plain) }
+    if typed.shape is .Some(shape) && known.take(mut pager, shape)? is .Some(work) { return work }
+    match typed.statement {
+        // No copy of it: an INSERT can have many rows.
+        .Some(statement) => plan_parsed(mut pager, mut known, statement, typed.shape, now, joins)?,
+        // The plan is gone since `Shell.run_statements` saw it. The text is good, because one of the same shape was.
+        .None => plan_parsed(mut pager, mut known, parse_tokens(typed.sql, typed.tokens.clone())? ?? fail Refused { reason: "this is no statement" }, typed.shape, now, joins)?,
+    }
+}
+
+/// `known` is right for this statement already.
+fn plan_parsed(mut pager: Pager, mut known: Known, statement: Statement, shape: Option<Shape>, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     known.catalog.joins = joins
     if (statement.reads_tables()) { known.catalog.read_statistics(mut pager, statement)? }
+    if shape is .Some(found) && known.plan_for_all(statement, found, now) is .Some(work) { return work }
     let catalog = known.catalog
     match statement {
         .Select(select) => .Print(plan_select(catalog, select, now)?),
@@ -563,7 +598,7 @@ fn Statement.reads_tables(statement: Statement) -> bool {
 }
 
 /// Prints the rows while it reads them, so that a long table does not fill the memory.
-fn Shell.print_rows(mut shell: Shell, move plan: Plan) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+fn Shell.print_rows(mut shell: Shell, mut plan: Plan) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let lines = std.bytes.Bytes.new()
     let row: Vec<Value> = []
     loop {

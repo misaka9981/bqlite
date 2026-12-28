@@ -106,3 +106,8 @@ test "an UPDATE writes only the indexes whose values change" {
         }
     }
 }
+
+test "an index entry stays only if the new one has the same bytes" {
+    let entries: Vec<Option<Vec<Value>>> = [.None, .Some([.Integer(1), .Integer(7)]), .Some([.Real(1.0), .Integer(7)]), .Some([.Text("1"), .Integer(7)]), .Some([.Real(0.0), .Integer(7)]), .Some([.Real(-0.0), .Integer(7)]), .Some([.Null, .Integer(7)]), .Some([.Null, .Integer(8)])]
+    for i in 0..entries.len() { for j in 0..entries.len() { assert same_entry(entries[i], entries[j]) == (i == j) } }
+}

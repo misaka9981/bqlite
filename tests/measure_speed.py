@@ -78,6 +78,17 @@ def finds(column):
     return one([f"SELECT v FROM n WHERE {column} = {r.randrange(1, BIG)};" for _ in range(20_000)])
 
 
+def changes(statement):
+    """The statement for 20,000 different rows. `ID` is the rowid."""
+    ids = random.Random(3).sample(range(1, BIG), 20_000)
+    return one([statement.replace("ID", str(i)) for i in ids])
+
+
+def inserts_and_finds():
+    r = random.Random(4)
+    return one([sql for row in inserts(1, count=20_000) for sql in (row, f"SELECT b FROM t WHERE a = {row.split(',')[1] if r.randrange(2) else r.randrange(10**9)};")])
+
+
 # name: (what it is, the tables before it, a function that makes the script)
 WORKLOADS = {
     "A": ("100,000 rows, 2 indexes, 1 row per INSERT", INDEXED, lambda: one(inserts(1))),
@@ -88,6 +99,9 @@ WORKLOADS = {
     "R": ("like A, but with random rowids", INDEXED, lambda: one(inserts(1, in_order=False))),
     "E": ("like A, but after 300,000 other rows", FULL, lambda: one(inserts(1, first=300_001))),
     "D": ("100 rows, 2 indexes, one commit each", INDEXED, lambda: "\n".join(inserts(1, count=100)) + "\n"),
+    "both": ("20,000 times INSERT, then find by index", INDEXED, inserts_and_finds),
+    "update1": ("UPDATE of 20,000 rows, one by one", LARGE, lambda: changes("UPDATE n SET v = ID WHERE id = ID;")),
+    "delete1": ("DELETE of 20,000 rows, one by one", LARGE, lambda: changes("DELETE FROM n WHERE id = ID;")),
     "update": ("UPDATE of 50,000 rows by index", LARGE, lambda: "UPDATE n SET v = v + 1 WHERE k BETWEEN 100000 AND 150000;\n"),
     "updatekey": ("UPDATE of 50,000 indexed values", LARGE, lambda: "UPDATE n SET k = k + 1000000 WHERE k BETWEEN 100000 AND 150000;\n"),
     "delete": ("DELETE of 50,000 rows by index", LARGE, lambda: "DELETE FROM n WHERE k BETWEEN 100000 AND 150000;\n"),
@@ -136,26 +150,28 @@ def measure(name, commands, runs, folder, start):
     script, for_sqlite, output, db = (folder / file for file in ("script.sql", "sqlite.sql", "output", "work.db"))
     script.write_text(sql)
     for_sqlite.write_text(FULL_SYNC + sql if name == "D" else sql)
+    # A workload that also changes something starts with a new copy each time, and both its answers and its rows are checked.
     is_query = "SELECT" in sql
+    changes_file = any(word in sql for word in ("INSERT", "UPDATE", "DELETE"))
     times = {program: [] for program in commands}
     right = None
     for turn in range(runs):
         # sqlite3 is the first one in the first round, because the others are compared with it.
         order = list(commands)[turn % len(commands):] + list(commands)[:turn % len(commands)]
         for program in order:
-            if not is_query:
+            if changes_file:
                 for old in folder.glob("work.db*"):
                     old.unlink()
                 shutil.copyfile(start, db)
-            command = [*commands[program], str(start if is_query else db)]
+            command = [*commands[program], str(db if changes_file else start)]
             if name == "D" and program == "sqlite3" and os.path.exists(OTHER_SQLITE):
                 command[0] = OTHER_SQLITE
             times[program].append(run(command, for_sqlite if program == "sqlite3" else script, output))
             if turn == 0:
-                found = hashlib.sha256(output.read_bytes()).hexdigest() if is_query else rows_of(db)
+                found = (hashlib.sha256(output.read_bytes()).hexdigest() if is_query else "", rows_of(db) if changes_file else "")
                 right = right or found
                 if found != right:
-                    sys.exit(f"{name}: {program} does not have the rows of sqlite3")
+                    sys.exit(f"{name}: {program} does not have the rows or the answers of sqlite3")
     return times
 
 
