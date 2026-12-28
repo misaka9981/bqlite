@@ -167,7 +167,7 @@ fn Pager.catch_up(mut p: Pager, newest: Option<Snapshot>) needs { std.sys.Fs } f
     if commits.is_empty() { return }
     let rows = std.mem.replace(mut p.changes, [])
     p.keeps_changes = false
-    p.changed = Map.new()
+    p.forget_changes()
     p.read_state()?
     p.repeat(rows)?
     p.changes = rows

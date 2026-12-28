@@ -87,15 +87,18 @@ fn Catalog.sample(catalog: Catalog, mut pager: Pager, listed: Listed) -> Option<
     if listed.page < 1 || listed.page > catalog.page_count { return .None }
     try {
         let path: Vec<Step> = [open_root(mut pager, listed.page.to_u32(), false)?]
-        while !path[path.len() - 1].page.is_leaf() {
-            let child = open_child(mut pager, path, path[path.len() - 1].page.len() / 2)?
+        let page = pager.tree_page(path[0].number)?
+        let children = if page.is_leaf() { 1.0 } else { page.len().to_f64() + 1.0 }
+        while !page.is_leaf() {
+            let middle = page.len() / 2
+            let child = open_child(mut pager, path, middle)?
             path.push(child)
+            page = pager.tree_page(child.number)?
         }
-        let leaf = path[path.len() - 1].page
         let overflow: u64 = 0
-        for i in 0..leaf.len() { overflow += leaf.cell(i)?.overflow_pages(pager.header.usable()) }
-        let rows = at_least_one(leaf.len().to_f64())
-        .Some(Sample { levels: path.len().to_f64(), children: if path.len() == 1 { 1.0 } else { path[0].page.len().to_f64() + 1.0 }, rows_in_leaf: rows, overflow: overflow.to_f64() / rows })
+        for i in 0..page.len() { overflow += page.cell(i)?.overflow_pages(pager.header.usable()) }
+        let rows = at_least_one(page.len().to_f64())
+        .Some(Sample { levels: path.len().to_f64(), children, rows_in_leaf: rows, overflow: overflow.to_f64() / rows })
     } catch { Refused { .. } => .None, _ => ? }
 }
 

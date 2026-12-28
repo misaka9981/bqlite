@@ -30,8 +30,12 @@ pub struct Page {
     start: u64,
     /// Where the reserved bytes start. Cells end here.
     end: u64,
-    /// How many bytes nothing uses, gaps between cells included.
+    /// How many bytes nothing uses, gaps between cells included. `check` finds it out.
     free: u64,
+    /// Whether `check` saw these bytes and refused nothing. Until then, nobody may use the cells.
+    checked: bool,
+    /// Whether the cells lie side by side up to `end`. A page that another program wrote can have gaps.
+    packed: bool,
 }
 
 /// Where one cell and its parts lie in the page.
@@ -49,32 +53,43 @@ pub struct Cell {
     to: u64,
 }
 
-/// A cell outside any page, on its way into one.
-pub struct LooseCell {
-    /// Only for an interior page.
-    child: u32,
-    /// Only for a row of a table.
-    pub rowid: i64,
-    /// What follows the child page in the cell.
-    bytes: std.bytes.Bytes,
+/// Cells on their way from some pages into others, in the order of their keys. Their bytes lie one after another in one
+/// buffer. So a page with a hundred cells gives them away in one piece, and not as a hundred small copies.
+///
+/// `Page.add_to` says which cells of a page these are.
+pub struct Cells { bytes: std.bytes.Bytes, pieces: Vec<Piece> }
+
+/// Where a cell lies in the buffer.
+@derive(Copy)
+struct Piece { from: u64, to: u64 }
+
+/// The bytes of a page. They can come from anywhere, so `check` must look at them before anybody uses the cells.
+pub fn Page.new(move bytes: std.bytes.Bytes, start: u64, reserved: u64) -> Page {
+    let (kind, end) = (bytes.byte(start), bytes.len() - reserved)
+    Page { bytes, of_index: kind == 10 || kind == 2, start, end, free: 0, checked: false, packed: false }
 }
 
 /// A leaf page with nothing in it.
 pub fn Page.empty(of_index: bool, start: u64, page_size: u64, reserved: u64) -> Page {
-    let page = Page { bytes: std.bytes.Bytes.zeroed(page_size), of_index, start, end: page_size - reserved, free: 0 }
-    if of_index { page.fill(true, [child_cell(0, no_key())]) } else { page.fill(true, []) }
+    let bytes = std.bytes.Bytes.zeroed(page_size)
+    bytes.set(start, if of_index { 10 } else { 13 })
+    let page = Page.new(move bytes, start, reserved)
+    page.set_header(0, page.end)
+    page.free = page.room(true)
+    page.checked = true
     page
 }
 
-/// Takes the bytes of a whole page and checks all of it, so that later steps can trust it.
-pub fn Page.load(move bytes: std.bytes.Bytes, start: u64, reserved: u64) -> Page fails { Refused } {
-    let end = bytes.len() - reserved
-    let kind = bytes.byte(start)
+/// Looks at everything in the page once, so that all later steps can trust it.
+///
+/// `insert`, `remove`, and `fill` keep a checked page right, so nobody looks at it again after them.
+pub fn Page.check(mut page: Page) fails { Refused } {
+    if page.checked { return }
+    let kind = page.bytes.byte(page.start)
     if kind != 13 && kind != 5 && kind != 10 && kind != 2 { fail Refused { reason: "the file is damaged: a page has the unknown kind $kind" } }
-    let page = Page { bytes, of_index: kind == 10 || kind == 2, start, end, free: 0 }
     let begin = page.cells_begin()
-    if page.positions_end() > begin || begin > end { fail Refused { reason: "the file is damaged: the parts of a page overlap" } }
-    let room = end - begin
+    if page.positions_end() > begin || begin > page.end { fail Refused { reason: "the file is damaged: the parts of a page overlap" } }
+    let room = page.end - begin
     let before: Option<i64> = .None
     for i in 0..page.len() {
         let cell = page.cell(i)?
@@ -85,7 +100,7 @@ pub fn Page.load(move bytes: std.bytes.Bytes, start: u64, reserved: u64) -> Page
         before = .Some(cell.rowid)
     }
     page.free = room + begin - page.positions_end()
-    page
+    page.checked = true
 }
 
 pub fn Page.is_leaf(page: Page) -> bool { page.bytes.byte(page.start) >= 10 }
@@ -135,70 +150,56 @@ pub fn Page.search(page: Page, rowid: i64) -> u64 fails { Refused } {
 }
 
 /// The cell of a row. `overflow` is what `Pager.write_overflow` returned for the record.
-pub fn row_cell(rowid: i64, record: [u8], overflow: u32, usable: u64) -> LooseCell {
-    let bytes = std.bytes.Bytes.new()
-    push_varint(mut bytes, record.len())
-    push_varint(mut bytes, rowid.cast_unsigned())
-    bytes.push_bytes(record[..local_size(record.len(), usable, false)])
-    if overflow != 0 { bytes.push_u32_be(overflow) }
-    LooseCell { child: 0, rowid, bytes }
+pub fn row_cell(rowid: i64, record: [u8], overflow: u32, usable: u64) -> std.bytes.Bytes {
+    let cell = std.bytes.Bytes.new()
+    push_varint(mut cell, record.len())
+    push_varint(mut cell, rowid.cast_unsigned())
+    cell.push_bytes(record[..local_size(record.len(), usable, false)])
+    if overflow != 0 { cell.push_u32_be(overflow) }
+    cell
 }
 
 /// The cell of an entry of an index.
-pub fn entry_cell(record: [u8], overflow: u32, usable: u64) -> LooseCell {
-    let bytes = std.bytes.Bytes.new()
-    push_varint(mut bytes, record.len())
-    bytes.push_bytes(record[..local_size(record.len(), usable, true)])
-    if overflow != 0 { bytes.push_u32_be(overflow) }
-    LooseCell { child: 0, rowid: 0, bytes }
+pub fn entry_cell(record: [u8], overflow: u32, usable: u64) -> std.bytes.Bytes {
+    let cell = std.bytes.Bytes.new()
+    push_varint(mut cell, record.len())
+    cell.push_bytes(record[..local_size(record.len(), usable, true)])
+    if overflow != 0 { cell.push_u32_be(overflow) }
+    cell
 }
 
-/// The cell of a child. `key` is what the page above keeps after this child. See `LooseCell.key`.
-pub fn child_cell(child: u32, move key: std.bytes.Bytes) -> LooseCell { LooseCell { child, rowid: 0, bytes: key } }
+/// What an interior page of a table has after a child: the largest rowid that the child may have.
+pub fn rowid_key(rowid: i64) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.new()
+    push_varint(mut key, rowid.cast_unsigned())
+    key
+}
 
 /// The key of the last child of a tree. It is never written, because nothing comes after this child.
-pub fn no_key() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+pub const NO_KEY: [u8; 0] = []
 
-pub fn rowid_key(rowid: i64) -> std.bytes.Bytes {
-    let bytes = std.bytes.Bytes.new()
-    push_varint(mut bytes, rowid.cast_unsigned())
-    bytes
-}
-
-/// The bytes that a cell needs in a page: its own, two for its position, and four for its child.
-pub fn LooseCell.size(cell: LooseCell, leaf: bool) -> u64 { cell.bytes.len() + if leaf { 2 } else { 6 } }
-
-/// Whether the page has a cell for each of its loose cells. If not, only the page above has the key of the last one.
-/// See `Page.loose_cells`.
+/// Whether all cells that belong to the page are written in it. If not, only the page above has the key of the last one.
+/// See `Page.add_to`.
 pub fn Page.keeps_last(page: Page, leaf: bool) -> bool { leaf && !page.of_index }
 
 /// The bytes that a page has for cells and their positions.
 pub fn Page.room(page: Page, leaf: bool) -> u64 { page.end - page.start - header_size(leaf) }
 
-/// Puts a cell before cell number `i`. Returns false, and changes nothing, if the page has no room.
-pub fn Page.insert(mut page: Page, i: u64, cell: LooseCell) -> bool fails { Refused } {
-    let size = cell.size(page.is_leaf())
-    if size > page.free { return false }
+/// Whether the page has room for this cell and its position.
+pub fn Page.fits(page: Page, cell: [u8]) -> bool { cell.len() + 2 <= page.free }
+
+/// Puts a cell before cell number `i`. It must fit.
+pub fn Page.insert(mut page: Page, i: u64, cell: [u8]) fails { Refused } requires page.fits(cell) {
     page.pack()?
     let count = page.len()
-    let from = page.cells_begin() + 2 - size
-    page.write_cell(from, cell, page.is_leaf())
+    let from = page.cells_begin() - cell.len()
+    page.bytes.copy_from_slice(from, cell, 0, cell.len())
     // Move the later positions right by one, and put the new one in the gap.
     let at = page.position_at(i)
     page.bytes.copy_within(at + 2, at, 2 * (count - i))
     page.bytes.put_u16_be(at, from.to_u16())
     page.set_header(count + 1, from)
-    page.free -= size
-    true
-}
-
-fn Page.write_cell(mut page: Page, from: u64, cell: LooseCell, leaf: bool) {
-    let at = from
-    if !leaf {
-        page.bytes.put_u32_be(at, cell.child)
-        at += 4
-    }
-    page.bytes.copy_from_slice(at, cell.bytes, 0, cell.bytes.len())
+    page.free -= cell.len() + 2
 }
 
 /// Removes cell number `i`. The caller frees the overflow pages of the cell.
@@ -220,48 +221,96 @@ pub fn Page.remove(mut page: Page, i: u64) fails { Refused } {
     page.free += size + 2
 }
 
-/// Copies cell number `i` out of the page.
-pub fn Page.loose_cell(page: Page, i: u64) -> LooseCell fails { Refused } {
-    let cell = page.cell(i)?
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_bytes(page.bytes.view_range(if page.is_leaf() { cell.from } else { cell.from + 4 }, cell.to))
-    LooseCell { child: if page.is_leaf() { 0 } else { page.child(i) }, rowid: cell.rowid, bytes }
-}
-
-/// Copies all cells out of the page, so that they can be shared out again.
+/// Adds all cells of the page to others, so that they can be shared out again.
 ///
 /// `above` is the key that the page above has after this page. It comes down as one more cell at the end. In an interior
 /// page it goes with the last child, which has no cell of its own. In a leaf page of an index it is an entry like the
 /// others. Only a leaf page of a table does not need it, because there the key is a copy.
-pub fn Page.loose_cells(page: Page, move above: std.bytes.Bytes) -> Vec<LooseCell> fails { Refused } {
-    let cells = [page.loose_cell(i)? for i in 0..page.len()]
-    if !page.keeps_last(page.is_leaf()) { cells.push(child_cell(if page.is_leaf() { 0 } else { page.child(page.len()) }, move above)) }
-    cells
+pub fn Page.add_to(page: Page, mut cells: Cells, above: [u8]) fails { Refused } {
+    // All bytes in one piece, and then where each cell lies in it.
+    let begin = page.cells_begin()
+    let shift = cells.bytes.len()
+    cells.bytes.push_bytes(page.bytes.view_range(begin, page.end))
+    for i in 0..page.len() {
+        let cell = page.cell(i)?
+        cells.pieces.push(Piece { from: shift + cell.from - begin, to: shift + cell.to - begin })
+    }
+    if !page.is_leaf() { cells.push_child(page.child(page.len()), above) } else if page.of_index { cells.push(above) }
 }
 
-/// Replaces the content of the page, the opposite of `loose_cells`. The cells must fit.
+/// Replaces the content of the page by the cells `from..to`, which are as `add_to` gives them. They must fit and be in order,
+/// and come from checked pages.
 /// The file header on page 1 and the reserved bytes stay.
-pub fn Page.fill(mut page: Page, leaf: bool, cells: [LooseCell]) {
-    for i in page.start..page.end { page.bytes.set(i, 0) }
+pub fn Page.fill(mut page: Page, leaf: bool, cells: Cells, from: u64, to: u64) {
     page.bytes.set(page.start, match (page.of_index, leaf) { (false, true) => 13, (false, false) => 5, (true, true) => 10, (true, false) => 2 })
-    let count = if page.keeps_last(leaf) { cells.len() } else { cells.len() - 1 }
-    if !leaf { page.bytes.put_u32_be(page.start + 8, cells[count].child) }
+    // The last cell is not written if only the page above has its key.
+    let last = if page.keeps_last(leaf) { to } else { to - 1 }
+    if !leaf { page.bytes.put_u32_be(page.start + 8, cells.child(last)) }
     let begin = page.end
-    for i in 0..count {
-        begin -= cells[i].size(leaf) - 2
-        page.write_cell(begin, cells[i], leaf)
-        page.bytes.put_u16_be(page.position_at(i), begin.to_u16())
+    for i in from..last {
+        let cell = cells.pieces[i]
+        begin -= cell.to - cell.from
+        page.bytes.copy_from_slice(begin, cells.bytes, cell.from, cell.to - cell.from)
+        page.bytes.put_u16_be(page.position_at(i - from), begin.to_u16())
     }
-    page.set_header(count, begin)
+    page.set_header(last - from, begin)
     page.free = begin - page.positions_end()
+    std.slice.fill(mut page.bytes.slice_mut(page.positions_end(), begin), 0)
+    page.checked = true
+    page.packed = true
 }
 
 /// Joins the gaps that sqlite3 left between cells with the free space in the middle.
+///
+/// Cells of a damaged page can also share a few bytes. After this, each one has its own.
 fn Page.pack(mut page: Page) fails { Refused } {
-    if page.free == page.cells_begin() - page.positions_end() { return }
-    let cells = page.loose_cells(no_key())?
-    page.fill(page.is_leaf(), cells)
+    if page.packed { return }
+    let cells = Cells.new()
+    page.add_to(mut cells, NO_KEY)?
+    page.fill(page.is_leaf(), cells, 0, cells.len())
 }
+
+// --- Cells between pages ---
+
+pub fn Cells.new() -> Cells { Cells { bytes: std.bytes.Bytes.new(), pieces: [] } }
+
+pub fn Cells.len(cells: Cells) -> u64 { cells.pieces.len() }
+
+/// Cell number `i`, as it lies in a page.
+pub fn Cells.cell(cells: Cells, i: u64) -> [u8] { cells.bytes.view_range(cells.pieces[i].from, cells.pieces[i].to) }
+
+/// The two parts of a cell of an interior page.
+pub fn Cells.child(cells: Cells, i: u64) -> u32 { std.bytes.load_u32_be(cells.bytes, cells.pieces[i].from) }
+
+pub fn Cells.key(cells: Cells, i: u64) -> [u8] { cells.bytes.view_range(cells.pieces[i].from + 4, cells.pieces[i].to) }
+
+/// The key in an interior page of a table.
+pub fn Cells.rowid(cells: Cells, i: u64) -> i64 fails { Refused } { read_varint(cells.key(i), 0)?.value.cast_signed() }
+
+pub fn Cells.push(mut cells: Cells, cell: [u8]) {
+    let from = cells.bytes.len()
+    cells.bytes.push_bytes(cell)
+    cells.pieces.push(Piece { from, to: cells.bytes.len() })
+}
+
+pub fn Cells.push_child(mut cells: Cells, child: u32, key: [u8]) {
+    let from = cells.bytes.len()
+    cells.bytes.push_u32_be(child)
+    cells.bytes.push_bytes(key)
+    cells.pieces.push(Piece { from, to: cells.bytes.len() })
+}
+
+/// Puts other cells in the place of the cells `from..to`. The old bytes stay in the buffer, but no piece has them.
+pub fn Cells.replace(mut cells: Cells, from: u64, to: u64, others: Cells) {
+    let shift = cells.bytes.len()
+    cells.bytes.push_bytes(others.bytes)
+    let after = cells.pieces.view_of()[to..].to_vec()
+    cells.pieces.truncate(from)
+    for piece in others.pieces { cells.pieces.push(Piece { from: piece.from + shift, to: piece.to + shift }) }
+    cells.pieces.append_move(move after)
+}
+
+// --- Bytes of the page header ---
 
 fn header_size(leaf: bool) -> u64 { if leaf { 8 } else { 12 } }
 
@@ -276,7 +325,10 @@ fn Page.cells_begin(page: Page) -> u64 {
     if stored == 0 { 65536 } else { stored }
 }
 
+/// Writes the header of a page without gaps between its cells.
 fn Page.set_header(mut page: Page, count: u64, begin: u64) {
+    page.bytes.put_u16_be(page.start + 1, 0)
+    page.bytes.set(page.start + 7, 0)
     page.bytes.put_u16_be(page.start + 3, count.to_u16())
     // For 65536, `to_u16` keeps the low 16 bits, which gives the 0 that the format wants.
     page.bytes.put_u16_be(page.start + 5, begin.to_u16())

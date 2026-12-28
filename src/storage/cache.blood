@@ -5,8 +5,10 @@ namespace bqlite
 /// there reads one page of the file.
 const CACHE_BYTES: u64 = 2048000
 
-/// Copies of pages, exactly as they are in the file. A changed page is not here: it stays in
-/// `Pager.changed` until the commit has written it.
+/// Copies of pages, exactly as they are in the file. A changed page is not here: `Pager.changed` has its own copy until the
+/// commit has written it.
+///
+/// With a page, the cache keeps whether it was checked. So each page is checked at most once after it came from the disk.
 ///
 /// The copies are valid as long as the database is in the state `of`.
 struct Cache {
@@ -25,37 +27,41 @@ enum FileState { Counter(u32), Log(Snapshot) }
 
 struct Slot {
     number: u32,
-    page: std.bytes.Bytes,
+    page: Page,
     /// Whether the page was read since the hand came by.
     used: bool,
 }
 
 fn Cache.new(of: FileState) -> Cache { Cache { slots: [], places: Map.new(), hand: 0, of } }
 
-fn Cache.get(mut cache: Cache, number: u32) -> Option<std.bytes.Bytes> {
+/// The number of the slot that has the page. It is right until the next `put`.
+fn Cache.find(mut cache: Cache, number: u32) -> Option<u64> {
     let .Some(place) = cache.places.get_cloned(number) else { return .None }
     cache.slots[place].used = true
-    .Some(cache.slots[place].page.clone())
+    .Some(place)
 }
 
-/// Adds a page, or replaces it. A full cache forgets a page that was not read for a while: the hand
+/// Adds a page, or replaces it, and returns its slot. A full cache forgets a page that was not read for a while: the hand
 /// goes around and takes the first page that was not read since its last visit.
-fn Cache.put(mut cache: Cache, number: u32, move page: std.bytes.Bytes) {
+fn Cache.put(mut cache: Cache, number: u32, move page: Page) -> u64 {
     if cache.places.get_cloned(number) is .Some(place) {
         cache.slots[place].page = page
-        return
+        return place
     }
-    if (cache.slots.len() + 1) * page.len() <= CACHE_BYTES {
-        cache.places.insert(number, cache.slots.len())
+    let place = cache.slots.len()
+    if (place + 1) * page.bytes.len() <= CACHE_BYTES {
+        cache.places.insert(number, place)
         cache.slots.push(Slot { number, page, used: false })
-        return
+        return place
     }
     while cache.slots[cache.hand].used {
         cache.slots[cache.hand].used = false
         cache.hand = (cache.hand + 1) % cache.slots.len()
     }
-    let _ = cache.places.remove(cache.slots[cache.hand].number)
-    cache.places.insert(number, cache.hand)
-    cache.slots[cache.hand] = Slot { number, page, used: false }
-    cache.hand = (cache.hand + 1) % cache.slots.len()
+    place = cache.hand
+    let _ = cache.places.remove(cache.slots[place].number)
+    cache.places.insert(number, place)
+    cache.slots[place] = Slot { number, page, used: false }
+    cache.hand = (place + 1) % cache.slots.len()
+    place
 }

@@ -339,7 +339,7 @@ pub fn Wal.grow(w: Wal, frames: u64) needs { std.sys.Fs } fails { std.sys.IoErro
 
 /// Adds one commit: these pages, after which the database has `page_count` pages. Nobody else sees it yet, and a power loss
 /// can still undo it.
-pub fn Wal.append(mut w: Wal, pages: Map<u32, std.bytes.Bytes>, page_count: u32) needs { std.sys.Fs } fails { std.sys.IoError } requires w.writes {
+pub fn Wal.append(mut w: Wal, pages: Map<u32, Page>, page_count: u32) needs { std.sys.Fs } fails { std.sys.IoError } requires w.writes {
     let numbers = pages.keys()
     let next = Snapshot { commits: w.now.commits.wrapping_add(1), frames: w.now.frames + numbers.len(), page_count, ..w.now }
     for i in 0..numbers.len() {
@@ -350,7 +350,7 @@ pub fn Wal.append(mut w: Wal, pages: Map<u32, std.bytes.Bytes>, page_count: u32)
             frame.put_u32_be(4, if i + 1 == numbers.len() { page_count } else { 0 })
             frame.put_u32_be(8, next.salt_1)
             frame.put_u32_be(12, next.salt_2)
-            frame.push_bytes(page.view_of())
+            frame.push_bytes(page.bytes)
             next.sum = next.sum.add_frame(frame, next.high_byte_first)
             frame.put_u32_be(16, next.sum.one)
             frame.put_u32_be(20, next.sum.two)

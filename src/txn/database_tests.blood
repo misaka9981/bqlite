@@ -354,3 +354,43 @@ test "a power loss during a commit on newer pages leaves the old state or the ne
         assert losses.all { n => n > 0 }
     }
 }
+
+test "a session does not see the changes in place of another one" {
+    for concurrent in [false, true] {
+        provide { std.sys.MemFs } {
+            let two = two_sessions()?
+            defer two.close()
+            commit_alone(mut two.a, ["DELETE FROM people"])?
+            for i in 1..300 { commit_alone(mut two.a, ["INSERT INTO people VALUES (${i * 10}, 'name $i', ${i * 7919 % 1009})"])? }
+            let query = "SELECT id, name, age FROM people ORDER BY id"
+            for round in 0i64..6 {
+                // They take turns, so each one has pages in memory that the other one changes.
+                let swap = round % 2 == 1
+                if swap { std.mem.swap(mut two.a, mut two.b) }
+                two.b.begin()?
+                let (rows, pages) = (run(mut two.b, query)?, image(mut two.b)?)
+                if concurrent { two.a.begin_concurrent()? } else { two.a.begin()? }
+                for sql in [
+                    "UPDATE people SET age = age + 1",
+                    "INSERT INTO people SELECT id + $round + 1, 'a new and longer name', age FROM people WHERE id % 10 = 0",
+                    "DELETE FROM people WHERE id BETWEEN ${round * 300} AND ${round * 300 + 200}",
+                ] {
+                    let _ = run(mut two.a, sql)?
+                    assert run(mut two.a, query)? != rows
+                    assert (run(mut two.b, query)? == rows, image(mut two.b)? == pages) == (true, true)
+                }
+                let (new_rows, new_pages) = (run(mut two.a, query)?, image(mut two.a)?)
+                two.a.commit()?
+                // The commit changes nothing for a snapshot that is still open.
+                assert (run(mut two.b, query)? == rows, image(mut two.b)? == pages) == (true, true)
+                two.b.rollback()
+                two.b.begin()?
+                assert run(mut two.b, query)? == new_rows
+                // The commit changed only the numbers in the header on page 1.
+                let seen = image(mut two.b)?
+                assert seen[4096..] == new_pages[4096..]
+                two.b.rollback()
+            }
+        }
+    }
+}

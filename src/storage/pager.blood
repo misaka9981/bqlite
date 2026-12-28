@@ -25,7 +25,14 @@ pub linear struct Pager {
     /// The header when the transaction began, and how many pages the file had.
     old_header: Header,
     old_page_count: u32,
-    changed: Map<u32, std.bytes.Bytes>,
+    /// The pages that this transaction changed, as they are now. They are changed here, in place. The old bytes have other owners:
+    ///
+    ///   cache    the page before the transaction. ROLLBACK only forgets `changed`. Readers with other snapshots do not even
+    ///            see the cache, because each session has its own.
+    ///   before   the page before the current operation, for `undo`.
+    ///
+    /// So a page is copied when a transaction changes it for the first time, and again when a later operation does.
+    changed: Map<u32, Page>,
     cache: Cache,
     /// How often `read_page` was called, and how often it had to read the file.
     pub pages_used: u64,
@@ -35,7 +42,7 @@ pub linear struct Pager {
     /// What `undo` needs: the header before the current operation, and what `changed` had then for
     /// each page that the operation wrote. `None` means that the page was not in `changed`.
     header_before: Header,
-    before: Map<u32, Option<std.bytes.Bytes>>,
+    before: Map<u32, Option<Page>>,
     free_list_checked: bool,
     /// The rules that this transaction breaks now and must repair before its commit, and how often it breaks each one.
     /// See `Writer.count`.
@@ -171,19 +178,37 @@ fn decode_or_refuse(start: std.bytes.Bytes) -> Header fails { Refused } {
 
 pub fn Pager.in_transaction(p: Pager) -> bool { p.lock != .None }
 
-/// The page as this transaction sees it.
+/// A copy of the page as this transaction sees it. Nobody checked these bytes. For a page of a tree, see `tree_page`.
 pub fn Pager.read_page(mut p: Pager, number: u32) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
     p.pages_used += 1
     p.has_read = true
-    if p.changed.get_cloned(number) is .Some(page) { return page }
-    if p.cache.get(number) is .Some(page) { return page }
+    if p.changed.get_view(number) is .Some(page) { return page.bytes.clone() }
+    let slot = p.cached(number)?
+    p.cache.slots[slot].page.bytes.clone()
+}
+
+/// The page of a tree as this transaction sees it, checked. This is the only way to the cells of a page in memory.
+/// It is no copy, so it ends with the next use of the pager that can change the memory. The compiler makes sure of that.
+fn Pager.tree_page(mut p: Pager, number: u32) -> view Page needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.has_read = true
+    let _ = p.changed.modify(number) { mut page => page.check()? }?
+    if p.changed.get_view(number) is .Some(page) { return page }
+    let slot = p.cached(number)?
+    p.cache.slots[slot].page.check()?
+    p.cache.slots[slot].page
+}
+
+/// The slot of the cache that has the committed version of the page. Reads it if there is none.
+fn Pager.cached(mut p: Pager, number: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.cache.find(number) is .Some(slot) { return slot }
     p.pages_read += 1
     let size = p.header.page_size.to_u64()
-    let page = std.bytes.Bytes.with_capacity(size)
-    if p.read_newest(number, size, mut page)? != size { fail std.sys.io(.UnexpectedEof, "") }
-    p.cache.put(number, page.clone())
-    page
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    if p.read_newest(number, size, mut bytes)? != size { fail std.sys.io(.UnexpectedEof, "") }
+    p.cache.put(number, p.page_of(number, move bytes))
 }
+
+fn Pager.page_of(p: Pager, number: u32, move bytes: std.bytes.Bytes) -> Page { Page.new(move bytes, page_start(number), p.header.reserved.to_u64()) }
 
 /// Reads the first `size` bytes of the newest committed version of a page, and returns how many there were.
 fn Pager.read_newest(p: Pager, number: u32, size: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -239,12 +264,25 @@ pub fn Pager.undo(mut p: Pager) {
     p.changes.truncate(p.changes_before)
 }
 
-/// Changes a page, or adds the page `next_page`. This changes only memory, so it cannot fail.
-pub fn Pager.write_page(mut p: Pager, number: u32, move page: std.bytes.Bytes) requires p.lock == .Reserved {
+/// Replaces a whole page, or adds the page `next_page`. This changes only memory, so it cannot fail.
+pub fn Pager.write_page(mut p: Pager, number: u32, move bytes: std.bytes.Bytes) requires p.lock == .Reserved {
     if !p.before.contains(number) { p.before.insert(number, p.changed.remove(number)) }
-    p.changed.insert(number, move page)
+    p.changed.insert(number, p.page_of(number, move bytes))
     p.pages_changed += 1
     p.header.page_count = std.num.max(p.header.page_count, number)
+}
+
+/// Lets `change` change a page of a tree in place. See `Pager.changed` for who keeps the old bytes.
+fn Pager.change_page(mut p: Pager, number: u32, change: |mut Page| -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, Refused, E } requires p.lock == .Reserved {
+    if !p.before.contains(number) {
+        let page = p.tree_page(number)?.to_owned()
+        if p.changed.contains(number) { p.before.insert(number, .Some(page)) } else {
+            p.before.insert(number, .None)
+            p.changed.insert(number, page)
+        }
+    }
+    p.changed.modify(number) { mut page => page.check()?; change(mut page)? }?
+    p.pages_changed += 1
 }
 
 /// The number for a new page at the end of the file.
@@ -252,10 +290,15 @@ pub fn next_page(page_count: u32, page_size: u32) -> u32 {
     if page_count + 1 == lock_page(page_size) { page_count + 2 } else { page_count + 1 }
 }
 
-/// Forgets the changes and ends the transaction. The file was never touched.
-pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
+/// The pages are as before the transaction again. The cache still has them.
+fn Pager.forget_changes(mut p: Pager) {
     p.changed = Map.new()
     p.before = Map.new()
+}
+
+/// Forgets the changes and ends the transaction. The file was never touched.
+pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
+    p.forget_changes()
     p.unmet = Map.new()
     // OR ROLLBACK ends the transaction inside a statement. An `undo` after it must not bring anything back.
     p.unmet_before = Map.new()
@@ -303,7 +346,7 @@ fn Pager.commit_with_journal(mut p: Pager) needs { std.sys.Fs } fails { std.sys.
 /// After a commit, the new pages are clean, and the count of changes in the file is the new one.
 fn Pager.keep_new_pages(mut p: Pager) {
     for number in p.changed.keys() {
-        if p.changed.remove(number) is .Some(page) { p.cache.put(number, page) }
+        if p.changed.remove(number) is .Some(page) { let _ = p.cache.put(number, page) }
     }
     p.cache.of = if p.wal.is_open() { .Log(p.wal.now) } else { .Counter(p.header.change_counter) }
 }
@@ -319,7 +362,7 @@ fn Pager.count_change(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError
     first.put_u32_be(32, p.header.first_trunk)
     first.put_u32_be(36, p.header.free_pages)
     first.put_u32_be(92, changes)
-    p.changed.insert(1, move first)
+    p.changed.insert(1, p.page_of(1, move first))
 }
 
 /// Step 1 of a commit. After it, the old pages survive a power loss.
@@ -349,7 +392,7 @@ fn Pager.save_old_pages(p: Pager) needs { std.sys.Fs } fails { std.sys.IoError }
 fn Pager.write_new_pages(p: Pager) needs { std.sys.Fs } fails { std.sys.IoError } {
     for number in p.changed.keys_view() {
         if p.changed.get_view(number) is .Some(page) {
-            let _ = std.sys.Fs.write_at(p.file, p.place_of(number), page.view_of())?
+            let _ = std.sys.Fs.write_at(p.file, p.place_of(number), page.bytes)?
         }
     }
     std.sys.Fs.sync(p.file, .Stable)?

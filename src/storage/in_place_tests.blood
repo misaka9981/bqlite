@@ -1,0 +1,129 @@
+namespace bqlite
+
+// Pages are changed in place. So every way back must find the old bytes somewhere else: see `Pager.changed`.
+
+/// All pages of the database, one after another, as this transaction sees them.
+priv fn image(mut db: Pager) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    for number in 1u32..=db.header.page_count { all.push_bytes(db.read_page(number)?) }
+    all.into_vec()
+}
+
+/// Checks all pages in memory again. A page that was only changed in place must still pass, with the same free space.
+priv fn check_memory(db: Pager) fails { Refused } {
+    let pages = [page.clone() for page in db.changed.values_view()]
+    for slot in db.cache.slots { pages.push(slot.page.clone()) }
+    for page in pages {
+        if !page.checked { continue }
+        let again = checked_page(page.bytes.clone(), page.start, page.bytes.len() - page.end)?
+        assert (again.free, again.of_index) == (page.free, page.of_index)
+    }
+}
+
+/// What row `rowid` has. Every tenth is longer than a page.
+priv fn words_of(rowid: i64) -> Value { .Text("${rowid * 7919 % 1009}/".repeat(if rowid % 10 == 0 { 150 } else { 1 + rowid.to_u64() % 17 })) }
+
+/// Checks that the table and its index have exactly these rows.
+priv fn check_rows(mut db: Pager, table: Tree, index: IndexTree, expected: Vec<i64>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let rows = rows_between(mut db, table, std.i64.MIN, std.i64.MAX)?
+    assert [row.rowid for row in rows] == expected
+    for row in rows { assert decode_record(row.content)? == [words_of(row.rowid)] }
+    let entries = entries_from(mut db, index, [], .Before, .Forward)?
+    assert entries.len() == expected.len()
+    for i in 0..entries.len() {
+        let .Integer(rowid) = entries[i][1] else { fail Refused { reason: "no rowid" } }
+        assert entries[i][0] == words_of(rowid)
+        assert i == 0 || compare_keys(entries[i - 1], entries[i], index.order) == .Less
+    }
+}
+
+test "undo and ROLLBACK bring back every page, also after splits and merges" {
+    let (splits, merges): (u64, u64) = (0, 0)
+    for seed in 0..12 {
+        provide { std.sys.MemFs } {
+            let rng = std.rand.seeded(seed)
+            let db = new_tree_file(512, if seed % 3 == 0 { 32 } else { 0 })?
+            defer db.close()
+            let table = Tree { root: new_tree(mut db, false)? }
+            let index = IndexTree { root: new_tree(mut db, true)?, order: [PLAIN] }
+            db.commit()?
+            // The rowids in the table, in order: after the last commit, and now.
+            let saved: Vec<i64> = []
+            for _ in 0..12 {
+                db.begin()?
+                let committed = image(mut db)?
+                let rowids = saved.clone()
+                for _ in 0..1 + rng.below(6) {
+                    let (before, header, rowids_before) = (image(mut db)?, db.header, rowids.clone())
+                    // One statement: many new rows, or a gap where rows next to each other were.
+                    db.start_writing()?
+                    let first = rng.below(400).to_i64()
+                    if rng.below(3) > 0 {
+                        for rowid in first..first + rng.below(60).to_i64() {
+                            if !table.insert(mut db, rowid, encode_record([words_of(rowid)]))? { continue }
+                            index.insert(mut db, [words_of(rowid), .Integer(rowid)])?
+                            rowids.push(rowid)
+                        }
+                        rowids.sort_by { a, b => a.cmp(b) }
+                    } else {
+                        for rowid in first..first + 150 {
+                            if !table.delete(mut db, rowid)? { continue }
+                            assert index.delete(mut db, [words_of(rowid), .Integer(rowid)])?
+                        }
+                        rowids.retain({ rowid => rowid < first || rowid >= first + 150 })
+                    }
+                    check_memory(db)?
+                    if rng.below(2) == 0 { continue }
+                    if db.header.page_count > header.page_count { splits += 1 }
+                    if db.header.free_pages > header.free_pages { merges += 1 }
+                    db.undo()
+                    assert db.header == header
+                    assert image(mut db)? == before
+                    check_memory(db)?
+                    rowids = rowids_before
+                }
+                check_rows(mut db, table, index, rowids)?
+                if rng.below(2) == 0 { db.rollback() } else {
+                    db.commit()?
+                    saved = rowids
+                    committed = std.sys.Fs.read(TREE_DB)?
+                }
+                db.begin()?
+                assert image(mut db)? == committed
+                check_rows(mut db, table, index, saved)?
+                check_memory(db)?
+                db.rollback()
+            }
+        }
+    }
+    assert splits > 20
+    assert merges > 20
+}
+
+test "a statement that fails after many rows leaves every page as it was" {
+    provide { std.sys.MemFs } {
+        for with_log in [false, true] {
+            let db = new_tree_file(512, 0)?
+            defer db.close()
+            db.commit()?
+            db.use_log(with_log)?
+            db.begin()?
+            let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER UNIQUE, b TEXT)")?
+            let _ = run(mut db, "CREATE INDEX t_b ON t(b)")?
+            for i in 1..200 { let _ = run(mut db, "INSERT INTO t VALUES ($i, ${i * 10}, 'some text ${i * 7919 % 1009}')")? }
+            for sql in [
+                // Each one meets a value that is there already, but only after 190 rows.
+                "INSERT INTO t(a, b) SELECT CASE id WHEN 190 THEN 10 ELSE a + 5 END, b || ' again' FROM t",
+                "UPDATE t SET b = b || ' and more', a = CASE id WHEN 190 THEN 1990 ELSE a + 1 END",
+                "UPDATE t SET id = CASE id WHEN 190 THEN 199 ELSE id - 1000 END",
+            ] {
+                let before = image(mut db)?
+                let failed = try { let _ = run(mut db, sql)?; false } catch { Refused { reason } => { assert reason.contains("UNIQUE"); true }, _ => ? }
+                assert failed
+                assert image(mut db)? == before
+                check_memory(db)?
+            }
+            db.rollback()
+        }
+    }
+}

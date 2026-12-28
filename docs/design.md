@@ -490,3 +490,21 @@ The goal: 100,000 INSERTs into a table with two indexes take at most as long as 
 | 12b | The prepared table is kept until the schema changes. Keys are compared with the bytes in the page. The tokenizer reads bytes | Each INSERT parses the CREATE statements again, and its own text three times |
 | 12c | New index entries wait in memory, and go into the index in order | Random entries touch a random page each. In order, one page takes many entries at once |
 | 12d | A query decodes only the columns that it needs, sorts small numbers instead of rows, and counts by page | Every scan makes a value of every column |
+
+### 12a: pages and splits
+
+| File | Owns |
+|---|---|
+| `src/storage/page.blood` | One page: `check` looks at everything in it once, and `insert`, `remove`, and `fill` change it in place. `Cells` moves many cells as one piece of bytes |
+| `src/storage/pager.blood` | `tree_page` gives a checked page without a copy, and `change_page` changes one and keeps the old bytes |
+| `src/storage/damage_tests.blood`, `tests/damage_pages.py` | Damaged files give the same answers as at block 11 |
+| `tests/measure_speed.py` | The benchmark for block 12 |
+
+- **A page is checked once,** when its bytes come from the file or the log. What depends on the way to the page, such as the rowids that the page above allows, is checked at each visit.
+- **Who has the old bytes:** the cache has the page before the transaction, for `ROLLBACK`. `before` has the page before the statement, for `undo`. So a page is copied once per statement that changes it, and not once per change.
+- **`tree_page` returns a view,** and the compiler refuses to use it after the next change of the memory. So nobody can read a page that has left the cache.
+- **Pages of sqlite3 can have gaps between their cells.** Such a page is packed once before its first change.
+- **Measured,** in ms, middle of several runs: 100,000 INSERTs with two indexes 2476 before, 1470 after, sqlite3 248. With 500 rows per INSERT: 1735, 663, and 305. An UPDATE of 50,000 rows: 535, 219, and 107. The pages are as full as before. Queries did not get faster.
+- **Damage:** 1,766,720 damaged versions of a small file, every value of every byte among them, give the same rows or the same refusal as at block 11, except for 50 that are refused only now.
+- **Two errors of block 11 with damaged files were repaired:** a page that is in use and also in the list of free pages could cost a row, and two equal keys could make good rows unreadable after a merge. Now both are refused.
+- **Not covered:** a free page that is in use in another part of the tree is not noticed. `PRAGMA integrity_check` of sqlite3 finds it.

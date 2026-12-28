@@ -101,6 +101,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 
 `python3 -I tests/postgres_types.py` compares enums and domains with PostgreSQL 18: about 14,000 random statements must give the same rows and the same refusals. It also has the list of all differences on purpose, with their reasons. It needs Docker, so `tools/test-all` does not run it, and it takes about 15 seconds.
 
+`python3 -I tests/damage_pages.py` damages a small file in thousands of ways. This version must answer each one like the version at the tag `block-11`, with the same rows or the same refusal. The only difference allowed is a new refusal where the old version made the damage worse. It takes about 20 seconds, and with `--all`, for every value of every byte, about 7 minutes. `tools/test-all` has a smaller unit test for it.
+
 `python3 -I tests/measure_indexes.py` is not a check. It shows on a million rows how many pages and how much time an index saves, and when it is slower than reading the whole table. It takes about a minute.
 
 `python3 -I tests/measure_wal.py` is not a check either. It counts the commits per second and the syncs per commit, with a journal and with a log, next to SQLite. It needs the C compiler `cc`.
@@ -110,6 +112,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 `python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, next to SQLite, and how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute.
 
 `python3 -I tests/measure_joins.py` shows the pages and the time of large and small joins, next to SQLite. With `BQLITE_BEFORE=PATH`, it also runs another build of bqlite. It takes a few seconds.
+
+`python3 -I tests/measure_speed.py` shows how long inserts, changes, and queries take next to SQLite, and checks that they did the work. `python3 -I tests/measure_speed.py old=PATH new=PATH` compares builds of bqlite, and `--only A,update` picks workloads. It takes about 70 seconds.
 
 With the variable `BQLITE_TEST_JOINS=hashes` or `loops`, bqlite joins only in this way wherever it can. With a number, it takes random orders and ways, and the same number gives the same ones. The rows must never change.
 

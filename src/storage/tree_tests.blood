@@ -33,7 +33,7 @@ priv fn shape_of(mut db: Pager, tree: Tree) -> Shape needs { std.sys.Fs } fails 
         let (number, level, min, max) = todo[todo.len() - 1]
         todo.truncate(todo.len() - 1)
         shape.pages.push(number)
-        let page = Page.load(db.read_page(number)?, page_start(number), db.header.reserved.to_u64())?
+        let page = checked_page(db.read_page(number)?, page_start(number), db.header.reserved.to_u64())?
         assert page.len() > 0 || level == 1
         let from = min
         for i in 0..page.len() {
@@ -281,7 +281,7 @@ test "page 1 keeps a single child that is too long for it" {
         defer db.close()
         // Page 1 has 372 bytes for cells, and a child has 472.
         assert LIST.insert(mut db, 1, Vec.filled<u8>(400, 7))?
-        let first = Page.load(db.read_page(1)?, HEADER_SIZE, 32)?
+        let first = checked_page(db.read_page(1)?, HEADER_SIZE, 32)?
         assert (first.is_leaf(), first.len()) == (false, 0)
         assert check_file(mut db, [LIST])? == 2
         assert rows_between(mut db, LIST, 1, 1)?.len() == 1
@@ -350,7 +350,7 @@ priv fn check_cache(db: Pager) needs { std.sys.Fs } fails { std.sys.IoError } {
     let size = db.header.page_size.to_u64()
     for slot in db.cache.slots {
         let from = (slot.number - 1).to_u64() * size
-        assert slot.page.view_of() == file.view_of()[from..from + size]
+        assert slot.page.bytes.view_of() == file.view_of()[from..from + size]
     }
     assert db.cache.slots.len() == db.cache.places.len()
     assert db.cache.slots.len() * size <= CACHE_BYTES
@@ -436,7 +436,7 @@ priv fn try_on_tree(bytes: std.bytes.Bytes, what: u64) -> str needs { std.sys.Fs
 priv fn page_of(file: std.bytes.Bytes, number: u32) -> Page fails { Refused } {
     let bytes = std.bytes.Bytes.new()
     bytes.push_bytes(file.view_range(place(number), place(number) + 512))
-    Page.load(move bytes, 0, 0)?
+    checked_page(move bytes, 0, 0)?
 }
 
 test "a damaged tree is refused" {
@@ -475,14 +475,106 @@ test "a damaged tree is refused" {
         // Rowids out of order inside a page, and outside the range of the page above.
         for number in [2u32, first, leaf] {
             let page = page_of(good, number)?
-            let cells = page.loose_cells(no_key())?
             // The last byte of a rowid in an interior page, or the only one in the first leaf page.
-            cells[0].bytes.set(if page.is_leaf() { 1 } else { cells[0].bytes.len() - 1 }, 127)
-            page.fill(page.is_leaf(), cells)
+            let cell = page.cell(0)?
+            page.bytes.set(if page.is_leaf() { cell.from + 1 } else { cell.to - 1 }, 127)
             let bytes = good.clone()
             bytes.copy_from_slice(place(number), page.bytes, 0, 512)
             for what in 0..3 { assert try_on_tree(bytes, what)?.starts_with("the file is damaged") }
         }
+    }
+}
+
+/// What a search for each of these rowids finds: the record, nothing, or a refusal.
+priv fn find_each(bytes: std.bytes.Bytes, tree: Tree, rowids: Vec<i64>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.write(TREE_DB, bytes.view_of().to_vec())?
+    let db = Pager.open(TREE_DB)?
+    defer db.close()
+    db.begin()?
+    [try { "${[row.content.clone() for row in all_of(mut db, tree.rows(mut db, rowid, rowid, .Forward)?)?]}" } catch { Refused { .. } => "refused", _ => ? } for rowid in rowids]
+}
+
+/// The file after one transaction that adds or deletes these rows. If a row is refused, only that one is undone, and the
+/// second result is the reason.
+priv fn after_changes(bytes: std.bytes.Bytes, tree: Tree, rowids: Vec<i64>, record: Option<Vec<u8>>) -> (std.bytes.Bytes, str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.write(TREE_DB, bytes.view_of().to_vec())?
+    let db = Pager.open(TREE_DB)?
+    let why = ""
+    {
+        defer db.close()
+        db.begin()?
+        for rowid in rowids {
+            db.start_writing()?
+            try { let _ = if record is .Some(new) { tree.insert(mut db, rowid, new)? } else { tree.delete(mut db, rowid)? } } catch { Refused { reason } => { why = reason; db.undo() }, _ => ? }
+        }
+        db.commit()?
+    }
+    (std.bytes.Bytes.from_vec(std.sys.Fs.read(TREE_DB)?), why)
+}
+
+/// The same file, but its list of free pages begins with a page that is in use.
+priv fn with_free_page(good: std.bytes.Bytes, number: u32) -> std.bytes.Bytes {
+    let bytes = good.clone()
+    let trunk = std.bytes.load_u32_be(good, 28) + 1
+    bytes.put_u32_be(28, trunk)
+    bytes.put_u32_be(36, std.bytes.load_u32_be(good, 36) + 2)
+    bytes.push_u32_be(std.bytes.load_u32_be(good, 32))
+    bytes.put_u32_be(32, trunk)
+    bytes.push_u32_be(1)
+    bytes.push_u32_be(number)
+    bytes.push_bytes(std.bytes.Bytes.zeroed(500))
+    bytes
+}
+
+test "a page that is in use and free at once does not cost a row" {
+    provide { std.sys.MemFs } {
+        let good = make_three_levels()?
+        let (tree, rowids) = (Tree { root: 2 }, [rowid * 2 for rowid in 1i64..=600])
+        let before = find_each(good, tree, rowids)?
+        let root = page_of(good, 2)?
+        for at_end in [false, true] {
+            let middle = root.child(if at_end { root.len() } else { 0 })
+            let leaf = page_of(good, middle)?.child(if at_end { page_of(good, middle)?.len() } else { 3 })
+            let first = page_of(good, leaf)?.cell(0)?.rowid
+            let new = if at_end { [1200 + i for i in 1i64..=8] } else { [first + 1 + 2 * i for i in 0i64..8] }
+            for number in [2u32, middle, leaf] {
+                // Rows of 60 bytes, and one that needs overflow pages.
+                for (some, size) in [(new.clone(), 60u64), ([new[0]], 1000)] {
+                    let (bytes, why) = after_changes(with_free_page(good, number), tree, some, .Some(encode_record([.Blob(Vec.filled<u8>(size, 7))]).into_vec()))?
+                    assert find_each(bytes, tree, rowids)? == before
+                    assert why.starts_with("the file is damaged")
+                }
+            }
+        }
+    }
+}
+
+test "a damaged key does not spread when pages merge" {
+    provide { std.sys.MemFs } {
+        let bytes = make_three_levels()?
+        let (tree, rowids) = (Tree { root: 2 }, [rowid * 2 for rowid in 1i64..=600])
+        // The last key in the first child of the root says the same as the key after this child. So nothing can be in between.
+        let root = page_of(bytes, 2)?
+        let first = page_of(bytes, root.child(0))?
+        let (last, key) = (first.cell(first.len() - 1)?, root.cell(0)?)
+        assert last.to - last.from == key.to - key.from
+        bytes.copy_from_slice(place(root.child(0)) + last.from + 4, root.bytes, key.from + 4, key.to - key.from - 4)
+        let before = find_each(bytes, tree, rowids)?
+        // A search does not find the rows of the last child any more, but it finds all others.
+        let lost = [text.clone() for text in before if text == "[]"].len()
+        // 51 rows are not in the table at all.
+        assert lost > 51 && lost < 70
+        // Delete the rows after this child, until its page and the next one share their cells.
+        for rowid in rowids {
+            if rowid <= key.rowid { continue }
+            let (after, why) = after_changes(bytes, tree, [rowid], .None)?
+            let now = find_each(after, tree, rowids)?
+            for i in 0..rowids.len() { assert now[i] == if why == "" && rowids[i] == rowid { "[]" } else { before[i] } }
+            if why != "" { assert why.contains("two children of a table end with rowid ${key.rowid}"); return }
+            bytes = after
+            before = now
+        }
+        assert false
     }
 }
 

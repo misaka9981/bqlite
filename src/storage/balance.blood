@@ -10,13 +10,13 @@ namespace bqlite
 //                  / \          ->                / \
 //     | a b c d e f |  | l |           | a b |   | d e f k l |
 //
-// A leaf page of a table is the exception. It keeps its last row, and only a copy of the rowid goes up. `Page.loose_cells`,
+// A leaf page of a table is the exception. It keeps its last row, and only a copy of the rowid goes up. `Page.add_to`,
 // `Page.fill`, and `Page.keeps_last` know this difference. The rest of this file does not.
 
-/// A page on the way from the root down to a cell.
+/// A page on the way from the root down to a cell. Its content stays in the memory of the pager: see `Pager.tree_page`.
+@derive(Copy)
 struct Step {
     number: u32,
-    page: Page,
     /// In a leaf page, the next cell. In an interior page, the child that the way goes through.
     at: u64,
     /// The smallest and the largest rowid that the pages above allow here. An index does not use them.
@@ -30,185 +30,259 @@ pub enum Direction { Forward, Backward }
 
 // --- The way down ---
 
-fn open_root(mut p: Pager, root: u32, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } { open_page(mut p, [], root, of_index, std.i64.MIN, std.i64.MAX)? }
+fn open_root(mut p: Pager, root: u32, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } { open_page(mut p, [], Step { number: root, at: 0, min: std.i64.MIN, max: std.i64.MAX }, of_index)? }
 
-/// Reads child `i` of the last page of the path.
+/// Opens child `i` of the last page of the path.
 fn open_child(mut p: Pager, path: [Step], i: u64) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let parent = path[path.len() - 1]
-    let number = parent.page.child(i)
-    if !p.has_page(number) { fail damaged("page ${parent.number} has the child $number, which does not exist") }
-    if parent.page.of_index { return open_page(mut p, path, number, true, parent.min, parent.max)? }
-    let min = parent.min
-    if i > 0 {
-        let before = parent.page.cell(i - 1)?.rowid
-        if before == std.i64.MAX { fail damaged("page ${parent.number} has a child after the largest possible rowid") }
-        min = before + 1
-    }
-    let max = if i < parent.page.len() { parent.page.cell(i)?.rowid } else { parent.max }
-    open_page(mut p, path, number, false, min, max)?
+    let page = p.tree_page(parent.number)?
+    let of_index = page.of_index
+    let child = p.child_of(parent, page, i)?
+    open_page(mut p, path, child, of_index)?
 }
 
-/// Reads a page below the pages of the path and checks that it can be there.
-fn open_page(mut p: Pager, path: [Step], number: u32, of_index: bool, min: i64, max: i64) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// Where child `i` of a page is, and which rowids it may have.
+fn Pager.child_of(p: Pager, parent: Step, page: Page, i: u64) -> Step fails { Refused } {
+    let child = Step { number: page.child(i), at: 0, min: parent.min, max: parent.max }
+    if !p.has_page(child.number) { fail damaged("page ${parent.number} has the child ${child.number}, which does not exist") }
+    if page.of_index { return child }
+    if i > 0 {
+        let before = page.cell(i - 1)?.rowid
+        if before == std.i64.MAX { fail damaged("page ${parent.number} has a child after the largest possible rowid") }
+        child.min = before + 1
+    }
+    if i < page.len() { child.max = page.cell(i)?.rowid }
+    child
+}
+
+/// Checks that a page can be at this place, below the pages of the path. `Pager.tree_page` checks what is inside the page, but
+/// only once. Another tree or another path can lead to the same page, so this looks at each visit.
+fn open_page(mut p: Pager, path: [Step], step: Step, of_index: bool) -> Step needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let number = step.number
     // Without this check, a page that is its own ancestor would be an endless way down.
-    for step in path { if step.number == number { fail damaged("page $number is below itself") } }
-    let page = Page.load(p.read_page(number)?, page_start(number), p.header.reserved.to_u64())?
+    for above in path { if above.number == number { fail damaged("page $number is below itself") } }
+    p.pages_used += 1
+    let page = p.tree_page(number)?
     if page.of_index != of_index {
         fail Refused { reason: if of_index { "the file is damaged: page $number should belong to an index, but it belongs to a table" } else { "this table is stored as an index (WITHOUT ROWID), which bqlite cannot read" } }
     }
     let count = page.len()
     if count == 0 && !path.is_empty() { fail damaged("page $number is empty") }
-    if count > 0 && !of_index && (page.cell(0)?.rowid < min || page.cell(count - 1)?.rowid > max) {
+    if count > 0 && !of_index && (page.cell(0)?.rowid < step.min || page.cell(count - 1)?.rowid > step.max) {
         fail damaged("page $number has rowids that the page above it does not allow")
     }
-    Step { number, page, at: 0, min, max }
+    step
+}
+
+/// The path of a cursor, with a copy of each page on it. Between two rows, others use the pager, and then a page can leave its memory.
+struct Way { steps: Vec<Step>, pages: Vec<Page> }
+
+fn Way.new(mut p: Pager, move steps: Vec<Step>) -> Way needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let pages = [p.tree_page(step.number)?.to_owned() for step in steps]
+    Way { steps, pages }
+}
+
+/// Goes back to the page above the last one.
+fn Way.go_up(mut way: Way) {
+    way.steps.truncate(way.steps.len() - 1)
+    way.pages.truncate(way.pages.len() - 1)
+}
+
+/// Goes from an interior page to the first leaf page of the child where the way is, or backward to the last one.
+fn Way.go_down(mut way: Way, mut p: Pager, direction: Direction) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        let last = way.steps.len() - 1
+        if way.pages[last].is_leaf() { return }
+        let child = open_page(mut p, way.steps, p.child_of(way.steps[last], way.pages[last], way.steps[last].at)?, way.pages[last].of_index)?
+        let page = p.tree_page(child.number)?.to_owned()
+        if direction == .Backward { child.at = page.len() }
+        way.steps.push(child)
+        way.pages.push(page)
+    }
 }
 
 /// The key after the last page of the path, from the closest page above that has one. Everything in the page comes before it.
-fn key_above(path: [Step]) -> std.bytes.Bytes fails { Refused } {
+fn key_above(mut p: Pager, path: [Step]) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let key = std.bytes.Bytes.new()
     let i = path.len() - 1
     while i > 0 {
         i -= 1
-        if path[i].at < path[i].page.len() { return path[i].page.loose_cell(path[i].at)?.bytes.clone() }
+        let page = p.tree_page(path[i].number)?
+        if path[i].at < page.len() {
+            let cell = page.cell(path[i].at)?
+            key.push_bytes(page.bytes.view_range(cell.from + 4, cell.to))
+            break
+        }
     }
-    no_key()
+    key
+}
+
+/// All cells of the last page of the path.
+fn cells_of(mut p: Pager, path: [Step]) -> Cells needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let above = key_above(mut p, path)?
+    let cells = Cells.new()
+    p.tree_page(path[path.len() - 1].number)?.add_to(mut cells, above)?
+    cells
 }
 
 // --- Changing one leaf page ---
 
 /// Puts a cell where the path ends, in a leaf page.
-fn insert_cell(mut p: Pager, mut path: Vec<Step>, move cell: LooseCell) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let last = path.len() - 1
-    let at = path[last].at
-    if path[last].page.insert(at, cell)? { return p.write_page(path[last].number, path[last].page.bytes.clone()) }
-    let at_end = path.view_of().all { step => step.at == step.page.len() }
-    let cells = path[last].page.loose_cells(key_above(path)?)?
-    cells.insert(at, cell) ?? fail damaged("page ${path[last].number} has no place for a new cell")
-    store(mut p, mut path, mut cells, at_end)?
+fn insert_cell(mut p: Pager, mut path: Vec<Step>, cell: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let leaf = path[path.len() - 1]
+    if p.tree_page(leaf.number)?.fits(cell) { return p.change_page(leaf.number) { mut page => page.insert(leaf.at, cell)? }? }
+    let at_end = true
+    for step in path { at_end = at_end && step.at == p.tree_page(step.number)?.len() }
+    let cells = cells_of(mut p, path)?
+    let new = Cells.new()
+    new.push(cell)
+    cells.replace(leaf.at, leaf.at, new)
+    store(mut p, mut path, move cells, at_end)?
 }
 
 /// Removes the cell where the path ends, in a leaf page. The caller takes care of its overflow pages.
 fn remove_cell(mut p: Pager, mut path: Vec<Step>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let last = path.len() - 1
-    path[last].page.remove(path[last].at)?
-    let room = path[last].page.room(true)
-    if last == 0 || !too_empty(room - path[last].page.free, room) { return p.write_page(path[last].number, path[last].page.bytes.clone()) }
-    let cells = path[last].page.loose_cells(key_above(path)?)?
-    store(mut p, mut path, mut cells, false)?
+    let leaf = path[path.len() - 1]
+    p.change_page(leaf.number) { mut page => page.remove(leaf.at)? }?
+    let page = p.tree_page(leaf.number)?
+    if path.len() == 1 || !too_empty(page.room(true) - page.free, page.room(true)) { return }
+    let cells = cells_of(mut p, path)?
+    store(mut p, mut path, move cells, false)?
 }
 
 // --- Splits and merges ---
 
 /// Gives the last page of the path new content: any number of cells, even too many for one page. They are as
-/// `Page.loose_cells` gives them.
+/// `Page.add_to` gives them.
 ///
 /// If the page is too full or too empty, it shares its cells with its neighbors. That changes the
 /// cells of the page above, so the same question comes up there, and so on up to the root.
-fn store(mut p: Pager, mut path: Vec<Step>, mut cells: Vec<LooseCell>, at_end: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+fn store(mut p: Pager, mut path: Vec<Step>, move cells: Cells, at_end: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     while path.len() > 1 {
-        let last = path.len() - 1
-        let leaf = path[last].page.is_leaf()
-        let size = path[last].page.needs(cells, leaf)
-        let room = path[last].page.room(leaf)
+        let number = path[path.len() - 1].number
+        let page = p.tree_page(number)?
+        let leaf = page.is_leaf()
+        let (size, room) = (page.needs(cells, leaf), page.room(leaf))
         // A tree that grows at its end fills an empty page soon.
-        if size <= room && (at_end || !too_empty(size, room)) {
-            path[last].page.fill(leaf, cells)
-            p.write_page(path[last].number, path[last].page.bytes.clone())
-            return
-        }
-        cells = share_out(mut p, mut path, std.mem.take(mut cells), leaf, at_end)?
+        if size <= room && (at_end || !too_empty(size, room)) { return p.change_page(number) { mut page => page.fill(leaf, cells, 0, cells.len()) }? }
+        cells = share_out(mut p, mut path, move cells, leaf, at_end)?
     }
-    store_root(mut p, mut path, mut cells, at_end)?
+    store_root(mut p, mut path, move cells, at_end)?
 }
 
 /// The root keeps its page number. So a full root moves its cells into a new child, and the tree
 /// gets one more level. A root with only one child takes back the cells of the child.
-fn store_root(mut p: Pager, mut path: Vec<Step>, mut cells: Vec<LooseCell>, at_end: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let leaf = path[0].page.is_leaf() || cells.is_empty()
-    if path[0].page.needs(cells, leaf) > path[0].page.room(leaf) {
-        let number = p.allocate_page()?
-        let page = p.empty_page(path[0].page.of_index)
-        path[0].page.fill(false, [child_cell(number, no_key())])
+fn store_root(mut p: Pager, mut path: Vec<Step>, move cells: Cells, at_end: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let root = path[0].number
+    let page = p.tree_page(root)?
+    let of_index = page.of_index
+    let leaf = page.is_leaf() || cells.len() == 0
+    if page.needs(cells, leaf) > page.room(leaf) {
+        let child = new_tree(mut p, of_index)?
+        let only = Cells.new()
+        only.push_child(child, NO_KEY)
+        p.change_page(root) { mut page => page.fill(false, only, 0, 1) }?
         path[0].at = 0
-        path.push(Step { number, page, at: 0, min: std.i64.MIN, max: std.i64.MAX })
-        cells = share_out(mut p, mut path, std.mem.take(mut cells), leaf, at_end)?
+        path.push(Step { number: child, at: 0, min: std.i64.MIN, max: std.i64.MAX })
+        cells = share_out(mut p, mut path, move cells, leaf, at_end)?
         leaf = false
     }
-    path[0].page.fill(leaf, cells)
-    if !leaf && cells.len() == 1 {
-        let child = open_child(mut p, path, 0)?
-        let below = child.page.loose_cells(no_key())?
-        // Page 1 has less room than its child, because of the file header. Then it keeps the one child.
-        if child.page.needs(below, child.page.is_leaf()) <= path[0].page.room(child.page.is_leaf()) {
-            path[0].page.fill(child.page.is_leaf(), below)
-            p.free_page(child.number)?
-        }
-    }
-    p.write_page(path[0].number, path[0].page.bytes.clone())
+    p.change_page(root) { mut page => page.fill(leaf, cells, 0, cells.len()) }?
+    if leaf || cells.len() > 1 { return }
+    let child = open_child(mut p, path, 0)?.number
+    let below = Cells.new()
+    let page = p.tree_page(child)?
+    page.add_to(mut below, NO_KEY)?
+    let leaf = page.is_leaf()
+    // Page 1 has less room than its child, because of the file header. Then it keeps the one child.
+    if page.needs(below, leaf) > p.tree_page(root)?.room(leaf) { return }
+    p.change_page(root) { mut page => page.fill(leaf, below, 0, below.len()) }?
+    p.free_page(child)?
 }
 
 /// Shares out the cells of the last page of the path and of its neighbors, over as many pages as they
 /// need. Takes the page off the path, and returns the new cells of the page above it.
-priv fn share_out(mut p: Pager, mut path: Vec<Step>, move cells: Vec<LooseCell>, leaf: bool, at_end: bool) -> Vec<LooseCell> needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+priv fn share_out(mut p: Pager, mut path: Vec<Step>, move cells: Cells, leaf: bool, at_end: bool) -> Cells needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let page = path.pop() ?? fail damaged("a page to share out has no page above it")
-    let parent = path.len() - 1
     // Cell `i` of the page above has child `i` and the key after it.
-    let old = path[parent].page.loose_cells(key_above(path)?)?
-    let from = path[parent].at
+    let above = cells_of(mut p, path)?
+    let from = path[path.len() - 1].at
     let to = from
-    let pages: Vec<Step> = []
-    let all: Vec<LooseCell> = []
+    let pages: Vec<u32> = []
     // At the end of the tree, the full page stays as it is, and only the new cell goes into a new page.
     // So a tree that grows at its end has full pages.
     if from > 0 && !at_end {
         from -= 1
-        pages.push(open_child(mut p, path, from)?)
-        all = pages[0].page.loose_cells(old[from].bytes.clone())?
+        let all = Cells.new()
+        pages.push(add_neighbor(mut p, path, from, above.key(from), leaf, mut all)?)
+        all.replace(all.len(), all.len(), cells)
+        cells = all
     }
-    all.append_move(move cells)
-    let changed = page.number
-    pages.push(page)
-    if to < path[parent].page.len() && !at_end {
+    pages.push(page.number)
+    if to + 1 < above.len() && !at_end {
         to += 1
-        let right = open_child(mut p, path, to)?
-        all.append_move(right.page.loose_cells(old[to].bytes.clone())?)
-        pages.push(right)
+        pages.push(add_neighbor(mut p, path, to, above.key(to), leaf, mut cells)?)
     }
-    for page in pages { if page.number != changed && page.page.is_leaf() != leaf { fail damaged("page ${page.number} is of another kind than the page next to it") } }
-
-    let above = [cell.clone() for cell in old.view_of()[..from]]
-    above.append_move(write_pages(mut p, mut pages, all, leaf, old[to].bytes, at_end)?)
-    for cell in old.view_of()[to + 1..] { above.push(cell.clone()) }
+    let children = write_pages(mut p, mut pages, cells, leaf, above.key(to), at_end)?
+    // The list of free pages in a damaged file can have a page that is in use here. Then `write_pages` wrote two things into it.
+    let used: Set<u32> = Set.new<u32>()
+    for step in path { let _ = used.insert(step.number) }
+    for number in pages { if !used.insert(number) { fail damaged("page $number is in use, but it is also in the list of free pages") } }
+    above.replace(from, to + 1, children)
     above
+}
+
+/// Adds the cells of child `i` of the last page of the path to others, and returns the number of the child.
+priv fn add_neighbor(mut p: Pager, path: [Step], i: u64, above: [u8], leaf: bool, mut cells: Cells) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let number = open_child(mut p, path, i)?.number
+    let page = p.tree_page(number)?
+    if page.is_leaf() != leaf { fail damaged("page $number is of another kind than the page next to it") }
+    page.add_to(mut cells, above)?
+    number
 }
 
 /// Divides cells over pages: first over `pages`, and then over new ones. Pages that are not needed become free.
 /// Returns the cells of the page above. `above` is the key after the last page.
-priv fn write_pages(mut p: Pager, mut pages: Vec<Step>, cells: [LooseCell], leaf: bool, above: std.bytes.Bytes, at_end: bool) -> Vec<LooseCell> needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let of_index = pages[0].page.of_index
-    let keeps_last = pages[0].page.keeps_last(leaf)
-    let ends = divide(cells, leaf, pages[0].page.room(leaf), keeps_last, at_end)
-    let children: Vec<LooseCell> = []
+priv fn write_pages(mut p: Pager, mut pages: Vec<u32>, cells: Cells, leaf: bool, above: [u8], at_end: bool) -> Cells needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let first = p.tree_page(pages[0])?
+    let (of_index, keeps_last) = (first.of_index, first.keeps_last(leaf))
+    if !leaf && !of_index { check_keys(cells)? }
+    let ends = divide(cells, first.room(leaf), keeps_last, at_end)
+    let children = Cells.new()
     let begin: u64 = 0
     for i in 0..ends.len() {
-        if i == pages.len() { pages.push(Step { number: p.allocate_page()?, page: p.empty_page(of_index), at: 0, min: 0, max: 0 }) }
-        pages[i].page.fill(leaf, cells[begin..ends[i]])
-        p.write_page(pages[i].number, pages[i].page.bytes.clone())
-        let last = cells[ends[i] - 1]
-        // The last page may still have everything up to the next page.
-        children.push(child_cell(pages[i].number, if i + 1 == ends.len() { above.clone() } else if keeps_last { rowid_key(last.rowid) } else { last.bytes.clone() }))
-        begin = ends[i]
+        let end = ends[i]
+        if i == pages.len() { pages.push(new_tree(mut p, of_index)?) }
+        p.change_page(pages[i]) { mut page => page.fill(leaf, cells, begin, end) }?
+        begin = end
+        if i + 1 == ends.len() {
+            // The last page may still have everything up to the next page.
+            children.push_child(pages[i], above)
+        } else if keeps_last {
+            let page = p.tree_page(pages[i])?
+            children.push_child(pages[i], rowid_key(page.cell(page.len() - 1)?.rowid))
+        } else {
+            children.push_child(pages[i], if leaf { cells.cell(end - 1) } else { cells.key(end - 1) })
+        }
     }
-    for i in ends.len()..pages.len() { p.free_page(pages[i].number)? }
+    for i in ends.len()..pages.len() { p.free_page(pages[i])? }
     children
 }
 
+/// Checks that the keys of several interior pages of a table are in order. Each of these pages is, and `open_page` compared its
+/// rowids with the page above. But in a damaged file, the last key of a page can be equal to the key above it, which comes next.
+/// Leaf pages have no such key, and `IndexCursor` checks the order in an index.
+priv fn check_keys(cells: Cells) fails { Refused } {
+    // The last key stays above these pages.
+    for i in 0..cells.len() { if i > 0 && i + 1 < cells.len() && cells.rowid(i - 1)? >= cells.rowid(i)? { fail damaged("two children of a table end with rowid ${cells.rowid(i)?}") } }
+}
+
 /// Divides cells into pages. Returns for each page the number of the cell after its last one.
-priv fn divide(cells: [LooseCell], leaf: bool, room: u64, keeps_last: bool, at_end: bool) -> Vec<u64> {
+priv fn divide(cells: Cells, room: u64, keeps_last: bool, at_end: bool) -> Vec<u64> {
     if cells.len() == 0 { return [] }
     // sums[i] is the size of the first `i` cells.
     let sums: Vec<u64> = [0]
-    for i in 0..cells.len() { sums.push(sums[i] + cells[i].size(leaf)) }
+    for i in 0..cells.len() { sums.push(sums[i] + cells.cell(i).len() + 2) }
 
     // First fill each page before the next one starts.
     let ends: Vec<u64> = []
@@ -244,9 +318,9 @@ fn needed(sums: [u64], from: u64, to: u64, keeps_last: bool) -> u64 {
 }
 
 /// The bytes that all these cells need in this page.
-fn Page.needs(page: Page, cells: [LooseCell], leaf: bool) -> u64 {
+fn Page.needs(page: Page, cells: Cells, leaf: bool) -> u64 {
     let size: u64 = 0
-    for i in 0..cells.len() { if page.keeps_last(leaf) || i + 1 < cells.len() { size += cells[i].size(leaf) } }
+    for i in 0..cells.len() { if page.keeps_last(leaf) || i + 1 < cells.len() { size += cells.cell(i).len() + 2 } }
     size
 }
 
@@ -255,28 +329,26 @@ fn too_empty(used: u64, room: u64) -> bool { used * 3 < room }
 
 // --- Whole trees ---
 
-/// A page with nothing in it, for any place but page 1.
-fn Pager.empty_page(p: Pager, of_index: bool) -> Page { Page.empty(of_index, 0, p.header.page_size.to_u64(), p.header.reserved.to_u64()) }
-
 /// Adds a tree with nothing in it, and returns its root.
 pub fn new_tree(mut p: Pager, of_index: bool) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
     let root = p.allocate_page()?
-    let empty = p.empty_page(of_index)
+    let empty = Page.empty(of_index, 0, p.header.page_size.to_u64(), p.header.reserved.to_u64())
     p.write_page(root, move empty.bytes)
     root
 }
 
 /// Fills an empty tree with cells that are in order. This writes each page once, level by level from the leaves up.
-fn fill_tree(mut p: Pager, root: u32, move cells: Vec<LooseCell>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
-    let step = open_root(mut p, root, true)?
+fn fill_tree(mut p: Pager, root: u32, move cells: Cells) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    let _ = open_root(mut p, root, true)?
     let leaf = true
-    while step.page.needs(cells, leaf) > step.page.room(leaf) {
-        let first = Step { number: p.allocate_page()?, page: p.empty_page(true), at: 0, min: 0, max: 0 }
-        cells = write_pages(mut p, mut [first], cells, leaf, no_key(), true)?
+    loop {
+        let page = p.tree_page(root)?
+        if page.needs(cells, leaf) <= page.room(leaf) { break }
+        let first = new_tree(mut p, true)?
+        cells = write_pages(mut p, mut [first], cells, leaf, NO_KEY, true)?
         leaf = false
     }
-    step.page.fill(leaf, cells)
-    p.write_page(root, step.page.bytes)
+    p.change_page(root) { mut page => page.fill(leaf, cells, 0, cells.len()) }?
 }
 
 /// Gives back all pages of a tree, the root and the overflow pages too.
@@ -286,17 +358,19 @@ pub fn free_tree(mut p: Pager, root: u32, of_index: bool) needs { std.sys.Fs } f
     let seen: Set<u32> = Set.new<u32>()
     while !path.is_empty() {
         let last = path.len() - 1
-        let i = path[last].at
+        let step = path[last]
         path[last].at += 1
-        if !path[last].page.is_leaf() && i <= path[last].page.len() {
+        let page = p.tree_page(step.number)?
+        let (leaf, count) = (page.is_leaf(), page.len())
+        if !leaf && step.at <= count {
             // Everything below a page goes before the page itself.
-            let child = open_child(mut p, path, i)?
+            let child = open_child(mut p, path, step.at)?
             if !seen.insert(child.number) { fail damaged("page ${child.number} has two pages above it") }
             path.push(child)
             continue
         }
-        if path[last].page.is_leaf() || of_index { for j in 0..path[last].page.len() { p.free_overflow(path[last].page.cell(j)?)? } }
-        p.free_page(path[last].number)?
+        if leaf || of_index { for i in 0..count { p.free_overflow(p.tree_page(step.number)?.cell(i)?)? } }
+        p.free_page(step.number)?
         path.truncate(last)
     }
 }
