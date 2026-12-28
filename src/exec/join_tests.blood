@@ -84,13 +84,13 @@ test "EXPLAIN shows where each condition of a join runs" {
         let db = new_database()?
         defer db.close()
         make_people_and_pets(mut db)?
-        assert run(mut db, "EXPLAIN SELECT pet FROM pets JOIN people ON id = owner AND pet <> 'cat' WHERE name = 'Ann'")? == [
+        assert steps(mut db, "SELECT pet FROM pets JOIN people ON id = owner AND pet <> 'cat' WHERE name = 'Ann'")? == [
             "project pet", "`-- join: for each row of the first input, run the second one",
             "    |-- filter (pet <> 'cat')", "    |   `-- scan pets: all rows",
             "    `-- filter (id = owner) AND (name = 'Ann')", "        `-- scan people: all rows, only where (id = owner)",
         ]
         // The conditions of LEFT JOIN stay on its right side, and WHERE stays above for that side.
-        assert run(mut db, "EXPLAIN SELECT pet FROM people LEFT JOIN pets ON owner = id AND name = 'Ann' AND pet = 'cat' WHERE id = 1 AND pets.city IS NULL")? == [
+        assert steps(mut db, "SELECT pet FROM people LEFT JOIN pets ON owner = id AND name = 'Ann' AND pet = 'cat' WHERE id = 1 AND pets.city IS NULL")? == [
             "project pet", "`-- filter (pets.city IS NULL)",
             "    `-- left join: for each row of the first input, run the second one. Without a match, use NULLs",
             "        |-- filter (id = 1)", "        |   `-- scan people: only rowid 1",

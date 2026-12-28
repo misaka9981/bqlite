@@ -7,8 +7,8 @@ The order of the rows is compared only if ORDER BY fixes it. If equal values loo
 may keep any of them in a group. So such values count as the same here.
 
 Half of the databases have random indexes. sqlite3 gets only the unique ones, and NOT INDEXED after each table, so its
-answers come from the tables alone. bqlite answers twice: with NOT INDEXED, and with its indexes. The script counts how
-many queries used an index.
+answers come from the tables alone. bqlite answers twice: with NOT INDEXED, and with its indexes. Then it has no statistics,
+right ones, or random wrong ones, which may only change the plans. The script counts how many queries used an index.
 
 Run from the repository root: python3 -I tests/compare_queries.py [--full]
 """
@@ -345,14 +345,16 @@ def compare(folder, seed):
         ours = folder / f"{seed}-{use_indexes}.db"
         programs.create(ours)
         given = [(sql.replace(NOT_INDEXED, ""), ordered) for sql, ordered in statements] if use_indexes else statements
-        counts += compare_answers(ours, seed, given, answers)
+        counts += compare_answers(ours, seed, given, answers, use_indexes)
         if use_indexes:
             counts += plans(ours, [sql for sql, _ in given if sql.startswith("SELECT") and not sql.startswith("SELECT rowid")])
     return counts
 
 
-def compare_answers(ours, seed, statements, answers):
+def compare_answers(ours, seed, statements, answers, use_indexes):
     texts = [sql for sql, _ in statements]
+    if use_indexes:
+        texts = programs.with_statistics(seed, texts)
     one, our_errors = run([programs.bqlite, "shell", str(ours)], texts)
     other, their_errors = answers
     counts = collections.Counter(statements=len(statements))

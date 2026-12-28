@@ -107,6 +107,22 @@ test "a commit in between is a conflict only if it touches something that was re
     }
 }
 
+test "a transaction that plans with the numbers of ANALYZE still writes down what it reads" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        commit_alone(mut two.a, ["ANALYZE"])?
+        // Planning reads the numbers too. They are not a part of the answer, so new ones are no conflict.
+        for (sql, conflict) in [("UPDATE people SET name = 'x' WHERE id = 5", true), ("DELETE FROM sqlite_stat1", false)] {
+            two.a.begin_concurrent()?
+            let _ = run(mut two.a, "SELECT count(*), max(name) FROM people")?
+            let _ = run(mut two.a, "INSERT INTO notes VALUES (1)")?
+            commit_alone(mut two.b, [sql.clone()])?
+            assert why_no_commit(mut two.a)?.contains("had read all rows of people") == conflict
+        }
+    }
+}
+
 test "a commit on newer pages keeps the table and its indexes together" {
     provide { std.sys.MemFs } {
         let two = two_sessions()?

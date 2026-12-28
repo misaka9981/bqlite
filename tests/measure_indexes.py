@@ -77,7 +77,8 @@ def main():
         pages = dict(line.split("|") for line in programs.sqlite(db, "SELECT name, count(*) FROM dbstat GROUP BY name;"))
         print(f"{ROWS:,} rows in {int(pages['people']):,} pages. The index on a has {int(pages['people_a']):,} pages, the one on (b, a) has {int(pages['people_b_a']):,}.\n")
         print("| Query | pages visited | from file | bqlite ms | sqlite3 ms |\n|---|---:|---:|---:|---:|")
-        both = lambda title, sql: [measure(db, f"{title}, {how}", sql.replace("@", hint)) for how, hint in (("index", ""), ("no index", "NOT INDEXED"))]
+        # bqlite chooses the cheaper way by itself, so each way is forced here.
+        both = lambda title, sql, index="people_a": [measure(db, f"{title}, {how}", sql.replace("@", hint)) for how, hint in (("index", f"INDEXED BY {index}"), ("no index", "NOT INDEXED"))]
         both("one row by a", f"SELECT name FROM people @ WHERE a = {ROWS // 3};")
         slower = None
         for percent in (0.1, 1, 2, 5, 10, 20, 50):
@@ -87,9 +88,9 @@ def main():
         both("10%, only column a", f"SELECT sum(a) FROM people @ WHERE a < {ROWS // 10};")
         both("the largest a", "SELECT max(a) FROM people @;")
         both("ORDER BY a LIMIT 10", "SELECT name FROM people @ ORDER BY a LIMIT 10;")
-        both("b = 7 ORDER BY a DESC LIMIT 10", "SELECT name FROM people @ WHERE b = 7 ORDER BY a DESC LIMIT 10;")
+        both("b = 7 ORDER BY a DESC LIMIT 10", "SELECT name FROM people @ WHERE b = 7 ORDER BY a DESC LIMIT 10;", "people_b_a")
         both("ORDER BY a, all rows", "SELECT count(*), sum(n) FROM (SELECT length(name) AS n FROM people @ ORDER BY a LIMIT -1);")
-        both(f"join of {JOINED:,} and {JOINED:,} rows", "SELECT count(*), max(word) FROM l JOIN r @ ON y = x;")
+        both(f"join of {JOINED:,} and {JOINED:,} rows", "SELECT count(*), max(word) FROM l JOIN r @ ON y = x;", "r_y")
         print(f"\nIn bqlite, the index is slower than reading the whole table from {slower}% of the rows on." if slower else "\nThe index was never slower.")
         print("Without the index, sqlite3 makes one of its own for the join, and forgets it after the query. bqlite compares each row with each.")
 

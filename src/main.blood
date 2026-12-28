@@ -120,7 +120,8 @@ A line that starts with a dot is a command of this shell:
   .output FILE  write the answers into this file from now on, or .output to show them again
   .help         show this list
   .exit         leave the shell
-To see the steps of a query, put EXPLAIN before it.
+To see the steps of a query, put EXPLAIN before it. EXPLAIN ANALYZE also runs it, and shows what each step really did.
+ANALYZE counts the rows and values, so that bqlite can choose better steps.
 "#
 
 /// One person at the shell. Each session has its own transaction.
@@ -476,7 +477,7 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
     // Without BEGIN, the statement is a transaction of its own.
     if !shell.session.pager.in_transaction() {
         // Taking the lock before anything is read means that another program cannot make a commit in between.
-        try { shell.start(!(statement is .Select(_) | .Explain(_)))? } catch { Refused { reason } => return shell.report(reason), _ => ? }
+        try { shell.start(!(statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_)))? } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
     errdefer { if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() } }
     let work = plan_statement(mut shell.session.pager, statement, whole_second(std.sys.Clock.wall()))?
@@ -526,17 +527,32 @@ fn whole_second(t: std.time.Timestamp) -> std.time.DateTime { std.time.utc(std.t
 
 fn plan_statement(mut pager: Pager, statement: Statement, now: std.time.DateTime) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let catalog = read_catalog(mut pager)?
+    if (statement.reads_tables()) { catalog.read_statistics(mut pager, statement)? }
     match statement {
         .Select(select) => .Print(plan_select(move catalog, select, now)?),
         .Explain(.Select(select)) => {
             let plan = plan_select(move catalog, select, now)?
-            .Explain(plan.tree(mut pager, "")?)
+            .Explain(plan.tree(mut pager, "", false)?)
+        }
+        .ExplainAnalyze(select) => {
+            let plan = plan_select(move catalog, select, now)?
+            .Explain(plan.analyzed_tree(mut pager)?)
         }
         .Explain(inner) => {
             let change = plan_change(move catalog, inner, now)?
             .Explain(change.tree(mut pager)?)
         }
         _ => .Change(plan_change(move catalog, statement, now)?),
+    }
+}
+
+/// Whether the statement can choose how to read a table. INSERT with VALUES cannot, and it must stay fast.
+fn Statement.reads_tables(statement: Statement) -> bool {
+    match statement {
+        .Select(_) | .ExplainAnalyze(_) | .Update(_) | .Delete(_) => true,
+        .Insert(insert) => insert.rows is .Some(select) && select.first is .Query(_),
+        .Explain(inner) => inner.reads_tables(),
+        _ => false,
     }
 }
 

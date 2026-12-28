@@ -110,6 +110,9 @@ pub fn Page.cell(page: Page, i: u64) -> Cell fails { Refused } {
     Cell { rowid: rowid.value.cast_signed(), size, overflow, from, record: rowid.next, record_end, to }
 }
 
+/// How many overflow pages the record of the cell has.
+pub fn Cell.overflow_pages(cell: Cell, usable: u64) -> u64 { (cell.size - (cell.record_end - cell.record) + usable - 5) / (usable - 4) }
+
 /// The record of a cell that `cell` returned, or the first part of a long one.
 pub fn Page.record(page: Page, cell: Cell) -> [u8] { page.bytes.view_range(cell.record, cell.record_end) }
 

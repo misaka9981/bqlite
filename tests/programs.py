@@ -4,6 +4,7 @@ import concurrent.futures
 import fcntl
 import os
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -202,6 +203,27 @@ def sqlite_session(db):
 
 def bqlite_session(db):
     return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite)
+
+
+def with_statistics(seed, statements):
+    """Puts statistics before two of the queries: none, right ones, or random wrong ones. They must not change any answer."""
+    rng = random.Random(f"numbers {seed}")
+    names = [(table, index) for _, index, table in re.findall(r"CREATE (UNIQUE )?INDEX (\w+) ON (\w+)", "\n".join(statements))]
+    names += [(table, None) for table, _ in names] + [("t", "gone"), ("gone", None), (None, None)]
+    number = lambda: rng.choice(["0", "1", "2", "7", "1000", "1000000", str(10 ** rng.randint(7, 40)), "9" * 400, "-5", "1.5", "x", ""])
+    stat = lambda: rng.choice([None, 12, 1.5, b"3 1", *[" ".join(number() for _ in range(rng.randint(0, 5))) + rng.choice(["", " unordered", " sz=0", " noskipscan"])] * 12])
+    quoted = lambda value: "NULL" if value is None else f"X'{value.hex()}'" if isinstance(value, bytes) else f"'{value}'" if isinstance(value, str) else str(value)
+
+    def numbers():
+        rows = [(table, index, stat()) for table, index in names for _ in range(rng.choice([0, 1, 1, 2]))] or [("t", None, "5")]
+        return f"ANALYZE; DELETE FROM sqlite_stat1; INSERT INTO sqlite_stat1 VALUES {', '.join(f'({', '.join(map(quoted, row))})' for row in rows)}; "
+
+    kind = rng.choice(["none", "right", "wrong", "wrong"])
+    queries = [i for i, sql in enumerate(statements) if sql.startswith("SELECT")]
+    changed = [*statements]
+    for i in {queries[0], queries[len(queries) // 2]} if kind != "none" else ():
+        changed[i] = ("ANALYZE; " if kind == "right" else numbers()) + changed[i]
+    return changed
 
 
 # Both take SQL that changes a file, so one test can let the two programs take turns.

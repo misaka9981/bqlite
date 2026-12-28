@@ -1,6 +1,6 @@
 namespace bqlite
 
-// Reads the rows of a table in the way that `choose_access` chose.
+// Reads the rows of a table in the way that `TableSource.choose` chose.
 
 /// Where a scan of a table is.
 struct TableScan {

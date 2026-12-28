@@ -49,12 +49,17 @@ fn ChangePlan.run(mut change: ChangePlan, mut pager: Pager, rows: Vec<Vec<Value>
         },
         .Create(create) => create_table(mut pager, create)?,
         .CreateIndex(sql) => change.writer.tables[0].create_last_index(mut pager, sql)?,
-        .DropIndex(i) => change.writer.tables[0].table.indexes[i].drop(mut pager)?,
+        .DropIndex(i) => {
+            forget_statistics(mut pager, .Index(change.writer.tables[0].table.indexes[i].name.clone()))?
+            change.writer.tables[0].table.indexes[i].drop(mut pager)?
+        }
         .Drop => {
             change.writer.empty_table(mut pager)?
             change.writer.finish()?
+            forget_statistics(mut pager, .Table(change.writer.tables[0].table.schema.name.clone()))?
             change.writer.tables[0].table.drop(mut pager)?
         }
+        .Analyze(analysis) => analysis.run(mut pager)?,
     }
 }
 
@@ -73,7 +78,7 @@ pub struct ChangePlan {
 /// What EXPLAIN shows: the rules for each row, and where the rows come from.
 pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let event: RowEvent = match change.kind {
-        .Nothing | .Create(_) | .CreateIndex(_) | .DropIndex(_) => return "${change.label}\n",
+        .Nothing | .Create(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) => return "${change.label}\n",
         .Insert(_) => .Insert,
         .Update(set) => .Update([assignment.0 for assignment in set]),
         .Delete | .Drop => .Delete,
@@ -82,7 +87,7 @@ pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { 
     change.writer.push_rules(mut lines, 0, event, change.chosen, "")
     let rules = std.text.join(["|-- check: $line\n" for line in lines], "")
     if change.kind is .Drop { return "${change.label}\n$rules" }
-    "${change.label}\n$rules`-- ${change.source.tree(mut pager, "    ")?}"
+    "${change.label}\n$rules`-- ${change.source.tree(mut pager, "    ", false)?}"
 }
 
 enum ChangeKind {
@@ -97,6 +102,7 @@ enum ChangeKind {
     /// The number of an index of the table of the writer.
     DropIndex(u64),
     Drop,
+    Analyze(Analysis),
 }
 
 pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.DateTime) -> ChangePlan fails { Refused } {
@@ -106,13 +112,13 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
         .Update(update) => {
             let writer = p.writer(update.table.text, false)?
             let schema = writer.tables[0].table.schema.clone()
-            let rows = p.rows_to_change(update.table, update.alias, update.not_indexed, update.where)?
+            let rows = p.rows_to_change(update.table, update.alias, update.indexing, update.where)?
             let set = [(target(schema, assignment.column)?, p.bind(assignment.value)?.formula) for assignment in update.set]
             ChangePlan { label: "update ${schema.name}", source: p.finish(rows), writer, chosen: update.on_conflict, kind: .Update(set) }
         }
         .Delete(delete) => {
             let writer = p.writer(delete.table.text, false)?
-            let rows = p.rows_to_change(delete.table, delete.alias, delete.not_indexed, delete.where)?
+            let rows = p.rows_to_change(delete.table, delete.alias, delete.indexing, delete.where)?
             ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", source: p.finish(rows), writer, chosen: .None, kind: .Delete }
         }
         .CreateTable(create) => {
@@ -147,6 +153,7 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
             plan.kind = .DropIndex(at ?? fail Refused { reason: "there is no index ${name.text}" })
             plan
         }
+        .Analyze(name) => without_rows("count the rows and values of ${if name is .Some(one) { one.text.clone() } else { "all tables" }}", .Analyze(p.catalog.analysis(name)?)),
         _ => fail Refused { reason: "this statement changes no table" },
     }
 }

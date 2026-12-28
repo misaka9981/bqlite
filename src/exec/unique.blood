@@ -67,6 +67,7 @@ fn OpenTable.failure(t: OpenTable, key: UniqueKey, rowid: i64) -> str {
 /// Plans CREATE INDEX. The table gets the new index already here, but without pages. See `OpenTable.create_last_index`.
 fn Planner.new_index(mut p: Planner, create: CreateIndex) -> OpenTable fails { Refused } {
     let open = p.open_table(create.table.text)?
+    if is_reserved_name(open.table.schema.name) { fail Refused { reason: "the table ${open.table.schema.name} belongs to SQLite and may not have an index" } }
     let index = index_of(create, open.table.schema)?
     p.catalog.choose_order(mut index)
     open.table.indexes.push(index)

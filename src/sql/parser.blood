@@ -280,7 +280,7 @@ fn Parser.members(mut p: Parser, move value: Expr) -> Expr fails { Refused } {
     if !p.sees("(") {
         let name = p.table_name()?
         if p.sees("(") { fail p.unsupported("functions that give a table") }
-        let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None, not_indexed: false }, joins: [] }), where: .None, group_by: [], having: .None }
+        let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None, indexing: .Any }, joins: [] }), where: .None, group_by: [], having: .None }
         return .InSelect { value: move value, select: Select { first: .Query(all), rest: [], order_by: [], limit: .None } }
     }
     p.at += 1
@@ -601,15 +601,18 @@ fn Parser.source(mut p: Parser) -> Source fails { Refused } {
     let name = p.table_name()?
     if p.sees("(") { fail p.unsupported("functions that give a table") }
     let alias = p.alias()?
-    .Table { name, alias, not_indexed: p.not_indexed()? }
+    .Table { name, alias, indexing: p.indexing()? }
 }
 
-/// `NOT INDEXED` after a table forbids its indexes. The rows are the same without them.
-fn Parser.not_indexed(mut p: Parser) -> bool fails { Refused } {
-    if p.sees("INDEXED") { fail p.unsupported("INDEXED BY") }
-    if !p.take("NOT") { return false }
+/// `NOT INDEXED` or `INDEXED BY name` after a table. The rows are the same with every index and without one.
+fn Parser.indexing(mut p: Parser) -> Indexing fails { Refused } {
+    if p.take("INDEXED") {
+        p.expect("BY")?
+        return .By(p.name()?)
+    }
+    if !p.take("NOT") { return .Any }
     p.expect("INDEXED")?
-    true
+    .None
 }
 
 // --- Statements ---
@@ -649,13 +652,20 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
         return .Rollback
     }
     if p.take("EXPLAIN") {
+        // `EXPLAIN ANALYZE people` is a plan too: that of the statement `ANALYZE people`.
+        if p.sees("ANALYZE") && (["SELECT", "VALUES", "INSERT", "UPDATE", "DELETE"].any { word => p.sees_second(word) }) {
+            p.at += 1
+            if !p.sees_select() { fail p.unsupported("EXPLAIN ANALYZE for a change, because it would run the change. EXPLAIN alone shows its plan") }
+            return .ExplainAnalyze(p.select()?)
+        }
         if p.take("QUERY") { p.expect("PLAN")? }
         if p.sees("EXPLAIN") { fail p.expected("the statement to explain") }
         if p.sees("PRAGMA") { fail p.unsupported("EXPLAIN PRAGMA") }
         return .Explain(p.statement()?)
     }
     if p.take("PRAGMA") { return p.pragma()? }
-    for word in ["ALTER", "ANALYZE", "ATTACH", "DETACH", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
+    if p.take("ANALYZE") { return .Analyze(if p.is_name(p.next()) { .Some(p.table_name()?) } else { .None }) }
+    for word in ["ALTER", "ATTACH", "DETACH", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
         if p.sees(word) { fail p.unsupported(word) }
     }
     fail p.expected("a statement such as SELECT")
@@ -729,14 +739,14 @@ fn Parser.insert(mut p: Parser, on_conflict: Option<OnConflict>) -> Insert fails
 
 fn Parser.update(mut p: Parser) -> Update fails { Refused } {
     let on_conflict = p.or_action()?
-    let (table, alias, not_indexed) = p.changed_table()?
+    let (table, alias, indexing) = p.changed_table()?
     p.expect("SET")?
     let set: Vec<Assignment> = [p.assignment()?]
     while p.take(",") { set.push(p.assignment()?) }
     if p.sees("FROM") { fail p.unsupported("FROM in an UPDATE") }
     let where = p.where()?
     p.refuse_returning()?
-    Update { on_conflict, table, alias, not_indexed, set, where }
+    Update { on_conflict, table, alias, indexing, set, where }
 }
 
 fn Parser.assignment(mut p: Parser) -> Assignment fails { Refused } {
@@ -748,17 +758,17 @@ fn Parser.assignment(mut p: Parser) -> Assignment fails { Refused } {
 
 fn Parser.delete(mut p: Parser) -> Delete fails { Refused } {
     p.expect("FROM")?
-    let (table, alias, not_indexed) = p.changed_table()?
+    let (table, alias, indexing) = p.changed_table()?
     let where = p.where()?
     p.refuse_returning()?
-    Delete { table, alias, not_indexed, where }
+    Delete { table, alias, indexing, where }
 }
 
 /// The table that an UPDATE or a DELETE changes. Here another name needs AS.
-fn Parser.changed_table(mut p: Parser) -> (Name, Option<Name>, bool) fails { Refused } {
+fn Parser.changed_table(mut p: Parser) -> (Name, Option<Name>, Indexing) fails { Refused } {
     let table = p.table_name()?
     let alias: Option<Name> = if p.take("AS") { .Some(p.name()?) } else { .None }
-    (table, alias, p.not_indexed()?)
+    (table, alias, p.indexing()?)
 }
 
 fn Parser.refuse_returning(p: Parser) fails { Refused } {

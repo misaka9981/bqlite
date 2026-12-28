@@ -5,9 +5,15 @@ namespace bqlite
 pub struct Operator {
     /// What EXPLAIN shows.
     pub label: str,
+    /// What the planner thinks that this step and those below it do.
+    pub estimate: Estimate,
     kind: Kind,
     inputs: Vec<Operator>,
     state: State,
+    /// What it really did, for EXPLAIN ANALYZE: how often it started from its first row, and all rows that it gave.
+    running: bool,
+    starts: u64,
+    rows: u64,
 }
 
 enum Kind {
@@ -76,10 +82,11 @@ struct State {
 
 fn State.new() -> State { State { count: 0, in_table: .None, in_index: .None, seen: Set.new(), kept: .None, current: .None, matched: false, partners: [], checked: 0, bounds: .None } }
 
-fn operator(move label: str, move kind: Kind, move inputs: Vec<Operator>) -> Operator { Operator { label, kind, inputs, state: State.new() } }
+fn operator(move label: str, move kind: Kind, move inputs: Vec<Operator>, estimate: Estimate) -> Operator { Operator { label, estimate, kind, inputs, state: State.new(), running: false, starts: 0, rows: 0 } }
 
 /// Goes back to before the first row. Kept rows stay right, unless a row of an outer query changed.
 fn Operator.restart(mut op: Operator, outer_changed: bool) {
+    op.running = false
     if op.kind is .Keep && !outer_changed {
         op.state.count = 0
         return
@@ -90,6 +97,16 @@ fn Operator.restart(mut op: Operator, outer_changed: bool) {
 
 /// The next row, or `None` after the last one. `outer` holds the values of the outer rows.
 fn Operator.next(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !op.running {
+        op.running = true
+        op.starts += 1
+    }
+    let row = op.next_row(mut pager, mut queries, outer)?
+    if row.is_some() { op.rows += 1 }
+    row
+}
+
+fn Operator.next_row(mut op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     match op.kind {
         .Values(rows) => {
             if op.state.count == rows.len() { return .None }
@@ -222,13 +239,24 @@ fn limit_value(limit: Formula, mut pager: Pager, mut queries: Vec<Subquery>) -> 
 }
 
 /// The operators as a tree. The rows flow from the bottom to the top. Each line after the first starts with `indent`.
-fn Operator.tree(op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, indent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Operator.tree(op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, indent: str, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let text = op.label.clone()
     if op.kind is .Scan { access, .. } { text.push(access.description(mut pager, mut queries)?) }
-    text.push("\n")
+    text.push(" -- ${if real { op.reality() } else { "about ${counted(op.estimate.rows)}, cost ${op.estimate.cost.ceil().to_i64()}" }}\n")
     for i in 0..op.inputs.len() {
         let (branch, more) = if i + 1 < op.inputs.len() { ("|-- ", "|   ") } else { ("`-- ", "    ") }
-        text.push("$indent$branch${op.inputs[i].tree(mut pager, mut queries, "$indent$more")?}")
+        text.push("$indent$branch${op.inputs[i].tree(mut pager, mut queries, "$indent$more", real)?}")
     }
     text
+}
+
+/// The estimated rows and the real ones.
+fn Operator.reality(op: Operator) -> str {
+    let guess = "about ${counted(op.estimate.rows)}"
+    if op.starts == 0 { "$guess, never started" } else if op.starts == 1 { "$guess, really ${op.rows}" } else { "$guess for each start, really ${op.rows} in ${op.starts} starts" }
+}
+
+fn counted(rows: f64) -> str {
+    let n = rows.round().to_i64()
+    if n == 1 { "1 row" } else { "$n rows" }
 }

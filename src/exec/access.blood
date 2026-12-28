@@ -2,7 +2,7 @@ namespace bqlite
 
 // How to read the rows of one table: from the table itself, or through one of its indexes. An index is sorted like a
 // phone book: by the last name, and for equal last names by the first name. So it finds a last name fast, or a last name
-// with a range of first names, but a first name alone is spread over the whole book.
+// with a range of first names, but a first name alone is spread over the whole book. cost.blood chooses one of the ways.
 
 /// A condition on one column that says where to start and where to stop. What the column is compared with is known before
 /// the scan starts: it is constant, or it comes from an outer row, or from a table to the left in a join.
@@ -42,14 +42,21 @@ struct Access {
     in_order: bool,
     /// Whether the index has all values that the query needs, so that the table is not read.
     covers: bool,
+    /// The rows that this way finds, and how many of them fulfil all conditions. `TableSource.choose` sets both.
+    estimate: Estimate,
+    left: f64,
 }
 
 /// The order that a step above wants, with positions in the whole row. It wants none if there are no keys.
 struct RowOrder {
     keys: Vec<SortKey>,
-    /// Whether a row with NULL in the first key does not matter.
-    skip_nulls: bool,
+    /// Whether only the first row that is not NULL in the first key matters, as for min and max.
+    first_only: bool,
+    /// How many rows the query wants, if this is known and no step above needs more of them.
+    limit: Option<f64>,
 }
+
+fn RowOrder.any() -> RowOrder { RowOrder { keys: [], first_only: false, limit: .None } }
 
 /// A table of FROM.
 struct TableSource {
@@ -58,34 +65,39 @@ struct TableSource {
     name: str,
     /// The indexes that a query may use, each with its WHERE.
     indexes: Vec<(Index, Vec<Condition>)>,
+    /// The name after INDEXED BY. Then only this index may be used, and not the table alone.
+    forced: Option<str>,
 }
 
 // --- Which ways there are ---
 
-/// All ways to read the table that help. The table itself is always one of them. The values of a row start at `first`, and
+/// All ways to read the table that can help. The table itself comes first. The values of a row start at `first`, and
 /// `used` has the positions of all values that the query uses.
 fn TableSource.accesses(source: TableSource, first: u64, conditions: Vec<Condition>, used: Vec<u64>, order: RowOrder) -> Vec<Access> {
     let schema = source.table.schema
     let limits = column_limits(schema, first, conditions)
     let rowid = first + schema.columns.len()
     let last = KeyColumn { at: rowid, part: KeyPart { collation: .Binary, descending: false } }
-    let found = [access_by(.None, [last], schema, first, limits, order)]
+    let found = if source.forced.is_some() { [] } else { [access_by(.None, [last], schema, first, limits, order)] }
     for (index, where) in source.indexes {
         // An index with a WHERE has only some of the rows. The query must want no others.
         if !(where.view_of().all { needed => conditions.view_of().any { condition => condition.formula.implies(needed.formula) } }) { continue }
-        let parts = [KeyColumn { at: if schema.rowid_column == .Some(index.columns[i].at) { rowid } else { first + index.columns[i].at }, part: index.tree.order[i] } for i in 0..index.columns.len()]
+        let parts = [KeyColumn { at: index.position(i, schema, first), part: index.tree.order[i] } for i in 0..index.columns.len()]
         parts.push(last)
         let access = access_by(.Some(index.clone()), parts, schema, first, limits, order)
         access.covers = used.view_of().all { at => at < first || at > rowid || (parts.view_of().any { part => part.at == at }) }
-        if !access.equal.is_empty() || !access.range.is_empty() || access.in_order || !where.is_empty() { found.push(access) }
+        if !access.equal.is_empty() || !access.range.is_empty() || access.in_order || access.covers || !where.is_empty() || source.forced.is_some() { found.push(access) }
     }
     found
 }
 
+/// The position of a column of the index in the row. A column that is the rowid has the position of the rowid.
+fn Index.position(index: Index, i: u64, schema: Schema, first: u64) -> u64 { if schema.rowid_column == .Some(index.columns[i].at) { first + schema.columns.len() } else { first + index.columns[i].at } }
+
 /// This way to read the table, with all limits that it can use.
 fn access_by(move index: Option<Index>, parts: Vec<KeyColumn>, schema: Schema, first: u64, limits: Vec<ColumnLimit>, order: RowOrder) -> Access {
     let rowid = first + schema.columns.len()
-    let access = Access { index, parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, covers: false }
+    let access = Access { index, parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, covers: false, estimate: Estimate.new(1.0, 0.0), left: 1.0 }
     for part in parts {
         // Another collation has another order, so the rows with equal texts would not stand together. Rowids have no texts.
         let fitting = [limit.clone() for limit in limits if limit.at == part.at && (part.at == rowid || limit.rule.collation == part.part.collation)]
@@ -101,7 +113,7 @@ fn access_by(move index: Option<Index>, parts: Vec<KeyColumn>, schema: Schema, f
     let .Some(direction) = access.direction_for(order.keys, rowid) else { return access }
     access.direction = direction
     access.in_order = true
-    if order.skip_nulls && access.range.is_empty() && access.equal.len() < parts.len() {
+    if order.first_only && access.range.is_empty() && access.equal.len() < parts.len() {
         let at = parts[access.equal.len()].at
         if at == order.keys[0].position && at != rowid {
             access.range.push(ColumnLimit { at, wanted: .NotNull, rule: Rule { affinity: .Blob, collation: .Binary }, text: "${schema.columns[at - first].name} IS NOT NULL", from_left: false })
@@ -205,44 +217,6 @@ fn Access.fixed(access: Access) -> Vec<KeyColumn> {
         fixed.push(access.parts[i])
     }
     fixed
-}
-
-// --- The choice ---
-
-/// Chooses one way to read a table. This is a fixed rule that knows nothing about the values in the table. Block 10 will
-/// estimate how many pages each way reads.
-fn choose_access(move accesses: Vec<Access>) -> Access {
-    let best: u64 = 0
-    for i in 1..accesses.len() { if accesses[i].is_better(accesses[best]) { best = i } }
-    accesses.swap_remove(best) ?? accesses[0].clone()
-}
-
-fn Access.is_better(a: Access, b: Access) -> bool {
-    let (x, y) = (a.merits(), b.merits())
-    for i in 0..x.len() { if x[i] != y[i] { return x[i] > y[i] } }
-    false
-}
-
-/// What counts for a way to read a table. The first number that differs decides.
-fn Access.merits(access: Access) -> Vec<u64> {
-    let ends: u64 = 0
-    for ops in [(BinaryOp.Greater, BinaryOp.GreaterOrEqual), (.Less, .LessOrEqual)] {
-        if (access.range.view_of().any { limit => limit.wanted is .Compare { op, .. } && (op == ops.0 || op == ops.1) }) { ends += 1 }
-    }
-    let of_table = access.index.is_none()
-    [
-        // It finds at most one row. In the table itself, this reads the fewest pages.
-        if !access.finds_one() { 0 } else if of_table { 2 } else { 1 },
-        // More columns with known values leave fewer rows, and one value leaves fewer than a list.
-        access.equal.len(),
-        access.fixed().len(),
-        // A range with two ends is smaller than one with one end. An index with a WHERE has fewer rows from the start.
-        ends + (if access.index is .Some(index) && index.where.is_some() { 1 } else { 0 }),
-        // No sort.
-        if access.in_order { 1 } else { 0 },
-        // Through an index, each row costs a search in the table, unless the index has all that the query needs.
-        if of_table { 2 } else if access.covers { 1 } else { 0 },
-    ]
 }
 
 /// Whether there can be only one row.

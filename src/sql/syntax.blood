@@ -19,8 +19,12 @@ pub enum Statement {
     JournalMode(Option<JournalMode>),
     /// `PRAGMA wal_checkpoint`.
     Checkpoint(CheckpointMode),
+    /// `ANALYZE`, with the name of a table or an index, or without one for everything.
+    Analyze(Option<Name>),
     /// `EXPLAIN` and `EXPLAIN QUERY PLAN` both ask for the plan of a statement.
     Explain(Statement),
+    /// `EXPLAIN ANALYZE` runs the query and compares the plan with what happened. sqlite3 does not have it.
+    ExplainAnalyze(Select),
 }
 
 @derive(Copy, Eq)
@@ -163,10 +167,19 @@ pub enum JoinCondition {
 
 /// Where rows come from.
 pub enum Source {
-    Table { name: Name, alias: Option<Name>, not_indexed: bool },
+    Table { name: Name, alias: Option<Name>, indexing: Indexing },
     Select { select: Select, alias: Option<Name> },
     /// A join in parentheses.
     Joined(From),
+}
+
+/// Which indexes of a table a statement may use.
+pub enum Indexing {
+    Any,
+    /// `NOT INDEXED`
+    None,
+    /// `INDEXED BY name`: this one, or the statement is refused.
+    By(Name),
 }
 
 pub struct OrderTerm { pub value: Expr, pub descending: bool, pub nulls_first: bool }
@@ -189,14 +202,14 @@ pub struct Update {
     pub on_conflict: Option<OnConflict>,
     pub table: Name,
     pub alias: Option<Name>,
-    pub not_indexed: bool,
+    pub indexing: Indexing,
     pub set: Vec<Assignment>,
     pub where: Option<Expr>,
 }
 
 pub struct Assignment { pub column: Name, pub value: Expr }
 
-pub struct Delete { pub table: Name, pub alias: Option<Name>, pub not_indexed: bool, pub where: Option<Expr> }
+pub struct Delete { pub table: Name, pub alias: Option<Name>, pub indexing: Indexing, pub where: Option<Expr> }
 
 /// What to do with a row that breaks a constraint.
 @derive(Copy, Eq)
@@ -398,11 +411,15 @@ impl Show for From {
 impl Show for Source {
     fn show(x: Self, mut s: str) {
         s.push(match x {
-            .Table { name, alias, not_indexed } => "$name${after(" AS ", alias)}${flag(" NOT INDEXED", not_indexed)}",
+            .Table { name, alias, indexing } => "$name${after(" AS ", alias)}$indexing",
             .Select { select, alias } => "($select)${after(" AS ", alias)}",
             .Joined(from) => "($from)",
         })
     }
+}
+
+impl Show for Indexing {
+    fn show(x: Self, mut s: str) { s.push(match x { .Any => "", .None => " NOT INDEXED", .By(name) => " INDEXED BY $name" }) }
 }
 
 impl Show for OrderTerm {
@@ -422,8 +439,8 @@ impl Show for Statement {
                 let rows = if i.rows is .Some(select) { "$select" } else { "DEFAULT VALUES" }
                 "INSERT${after(" OR ", i.on_conflict)} INTO ${i.table}$columns $rows"
             }
-            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)}${flag(" NOT INDEXED", u.not_indexed)} SET ${commas(u.set)}${after(" WHERE ", u.where)}",
-            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${flag(" NOT INDEXED", d.not_indexed)}${after(" WHERE ", d.where)}",
+            .Update(u) => "UPDATE${after(" OR ", u.on_conflict)} ${u.table}${after(" AS ", u.alias)}${u.indexing} SET ${commas(u.set)}${after(" WHERE ", u.where)}",
+            .Delete(d) => "DELETE FROM ${d.table}${after(" AS ", d.alias)}${d.indexing}${after(" WHERE ", d.where)}",
             .CreateTable(t) => "$t",
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
@@ -438,7 +455,9 @@ impl Show for Statement {
                 .Restart => "PRAGMA wal_checkpoint(RESTART)",
                 .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
             },
+            .Analyze(name) => "ANALYZE${after(" ", name)}",
             .Explain(statement) => "EXPLAIN QUERY PLAN $statement",
+            .ExplainAnalyze(select) => "EXPLAIN ANALYZE $select",
         })
     }
 }

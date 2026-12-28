@@ -37,6 +37,10 @@ test "different spellings give the same tree" {
         ("END TRANSACTION", "COMMIT"),
         ("begin concurrent transaction", "BEGIN CONCURRENT"),
         ("EXPLAIN DELETE FROM t", "EXPLAIN QUERY PLAN DELETE FROM t"),
+        // Only before a query, ANALYZE asks for what really happened.
+        ("EXPLAIN ANALYZE t", "EXPLAIN QUERY PLAN ANALYZE t"),
+        ("explain analyze VALUES (1)", "EXPLAIN ANALYZE VALUES (1)"),
+        ("EXPLAIN ANALYZE DELETE FROM t", "line 1, column 17: bqlite does not support EXPLAIN ANALYZE for a change, because it would run the change. EXPLAIN alone shows its plan"),
         (" ; -- nothing\n;", "nothing"),
     ])
 }

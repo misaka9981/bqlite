@@ -21,13 +21,21 @@ pub fn Plan.next(mut plan: Plan, mut pager: Pager) -> Option<Vec<Value>> needs {
     plan.top.next(mut pager, mut plan.queries, [])?
 }
 
-/// What EXPLAIN shows. The queries inside expressions come after the operators.
-pub fn Plan.tree(mut plan: Plan, mut pager: Pager, indent: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let text = plan.top.tree(mut pager, mut plan.queries, indent)?
+/// What EXPLAIN ANALYZE shows: it runs the query, and puts what really happened next to the estimates.
+pub fn Plan.analyzed_tree(mut plan: Plan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let (used, read) = (pager.pages_used, pager.pages_read)
+    while plan.next(mut pager)?.is_some() {}
+    let pages = "pages used: ${pager.pages_used - used}, read from the file: ${pager.pages_read - read}\n"
+    "${plan.tree(mut pager, "", true)?}$pages"
+}
+
+/// What EXPLAIN shows. The queries inside expressions come after the operators. After a run, `real` adds what they really did.
+pub fn Plan.tree(mut plan: Plan, mut pager: Pager, indent: str, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let text = plan.top.tree(mut pager, mut plan.queries, indent, real)?
     for i in 0..plan.queries.len() {
         if std.mem.take(mut plan.queries[i].plan) is .Some(inner) {
             let when = if plan.queries[i].correlated { "runs again for each outer row" } else { "runs once" }
-            text.push("(${plan.queries[i].text}) $when:\n`-- ${inner.tree(mut pager, mut plan.queries, "    ")?}")
+            text.push("(${plan.queries[i].text}) $when:\n`-- ${inner.tree(mut pager, mut plan.queries, "    ", real)?}")
             plan.queries[i].plan = .Some(move inner)
         }
     }
@@ -63,11 +71,11 @@ pub struct QueryPlan {
 
 /// Plans a query. Its rows start after the values of all scopes that are open now.
 pub fn Planner.query(mut p: Planner, select: Select) -> QueryPlan fails { Refused } {
-    let part = p.part(select.first, select.order_by, select.rest.is_empty())?
+    let part = p.part(select.first, select.order_by, select.rest.is_empty(), if select.limit is .Some(limit) { limit.constant() } else { .None })?
     let QueryPart { plan, columns, names, matches, correlated } = move part
     let parts: Vec<Vec<Bound>> = [columns]
     for next in select.rest {
-        let QueryPart { plan: right, columns, matches: more, correlated: also, .. } = p.part(next.part, select.order_by, false)?
+        let QueryPart { plan: right, columns, matches: more, correlated: also, .. } = p.part(next.part, select.order_by, false, .None)?
         if columns.len() != names.len() { fail Refused { reason: "the queries to the left and to the right of ${next.op} have ${names.len()} and ${columns.len()} result columns, but they need the same number" } }
         parts.push(columns)
         for i in 0..matches.len() { if matches[i].is_none() { matches[i] = more[i] } }
@@ -84,8 +92,16 @@ pub fn Planner.query(mut p: Planner, select: Select) -> QueryPlan fails { Refuse
         }
         plan = plan.sort(keys, names.len(), commas(select.order_by))
     }
-    if select.limit is .Some(limit) { plan = plan.limit(p.limit_formula(limit.count)?, if limit.offset is .Some(e) { .Some(p.limit_formula(e)?) } else { .None }, limit) }
+    if select.limit is .Some(limit) { plan = plan.limit(limit.constant(), p.limit_formula(limit.count)?, if limit.offset is .Some(e) { .Some(p.limit_formula(e)?) } else { .None }, limit) }
     QueryPlan { plan, correlated, names, parts }
+}
+
+/// How many rows the query needs until LIMIT stops it. `None` if there is no end, or if this is not just a number.
+fn Limit.constant(limit: Limit) -> Option<f64> {
+    let .Some(.Integer(count)) = plain_value(limit.count) else { return .None }
+    let skip: i64 = 0
+    if limit.offset is .Some(offset) { if plain_value(offset) is .Some(.Integer(n)) { skip = std.num.max(n, 0) } else { return .None } }
+    if count < 0 { .None } else { .Some(at_least_one(count.to_f64() + skip.to_f64())) }
 }
 
 /// LIMIT and OFFSET see no column at all, not even those of an outer query.
@@ -164,12 +180,12 @@ struct QueryPart {
 /// A column after SELECT. `*` was replaced by all columns that it means. `text` is for EXPLAIN.
 struct ResultItem { value: Expr, name: str, alias: Option<Name>, text: str }
 
-/// Plans one part. It orders the rows only if it is `alone`, without UNION or the like next to it.
-fn Planner.part(mut p: Planner, part: SelectPart, order_by: Vec<OrderTerm>, alone: bool) -> QueryPart fails { Refused } {
+/// Plans one part. It orders the rows only if it is `alone`, without UNION or the like next to it. `limit` is only for estimates.
+fn Planner.part(mut p: Planner, part: SelectPart, order_by: Vec<OrderTerm>, alone: bool, limit: Option<f64>) -> QueryPart fails { Refused } {
     p.scopes.push(Scope.new(p.end()))
     let planned = match part {
         .Values(rows) => p.values(rows)?,
-        .Query(query) => p.simple_query(query, order_by, alone)?,
+        .Query(query) => p.simple_query(query, order_by, alone, limit)?,
     }
     let last = p.scopes.len() - 1
     planned.correlated = p.scopes[last].uses_outer
@@ -187,7 +203,7 @@ fn Planner.values(mut p: Planner, rows: Vec<Vec<Expr>>) -> QueryPart fails { Ref
 
 /// First every name gets its meaning. Only then is it known which columns the query uses and which order it wants, and
 /// this decides how the tables are read. The operators come last.
-fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, alone: bool) -> QueryPart fails { Refused } {
+fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, alone: bool, limit: Option<f64>) -> QueryPart fails { Refused } {
     let top = p.scopes.len() - 1
     // Every expression can use the aliases, except those of the result columns.
     let aliases: Vec<Alias> = []
@@ -240,16 +256,18 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
         matches.push(position)
     }
 
-    let order = RowOrder { keys: keys_in_row(keys, formulas), skip_nulls: false }
+    let order = RowOrder { keys: keys_in_row(keys, formulas), first_only: false, limit }
     let sorted = keys.is_empty()
+    // DISTINCT, or a sort that no index can save, needs more rows than LIMIT says.
+    if query.distinct || !sorted && order.keys.is_empty() { order.limit = .None }
     let plan: Operator = if move groups is .Some(groups) {
         // If ORDER BY has only columns of GROUP BY, the groups can come in this order.
         if groups.sort_as(order.keys) { sorted = true }
         // If no other column is used, the smallest or largest value is all that matters.
         if p.scopes[top].used.len() == used_by_calls { groups.find_best(p.scopes[top].first) }
-        p.group(move steps, move groups, query.group_by).filter(having)
+        p.group(move steps, move groups, query.group_by)?.filter(having)
     } else {
-        let (rows, in_order) = p.join_steps(move steps, order)
+        let (rows, in_order) = p.join_steps(move steps, order)?
         if in_order { sorted = true }
         rows
     }
@@ -283,8 +301,6 @@ struct Groups {
     label: str,
     /// The order in which the rows must come, with positions in the whole row. All rows of a group stand together then.
     order: RowOrder,
-    /// Whether the first value that is not NULL is the answer, if the rows come in this order.
-    first_only: bool,
 }
 
 /// Reads GROUP BY and the aggregate functions. The scope gets their results as more values of the row.
@@ -333,7 +349,7 @@ fn Planner.groups(mut p: Planner, group_by: Vec<Expr>, results: Vec<ResultItem>,
     p.scopes[top].end += bounds.len()
     let label = std.text.join([call.0.clone() for call in bounds], ", ")
     p.scopes[top].calls = bounds
-    Groups { keys, more, aggregates, width, label, order: RowOrder { keys: sorted, skip_nulls: false }, first_only: false }
+    Groups { keys, more, aggregates, width, label, order: RowOrder { keys: sorted, first_only: false, limit: .None } }
 }
 
 /// Changes the order of the groups to the order of ORDER BY. Returns false if ORDER BY uses something else than the keys.
@@ -354,18 +370,17 @@ fn Groups.find_best(mut groups: Groups, first: u64) {
     let .Column(at) = call.arguments[0] else { return }
     if at < first { return }
     let largest = call.function == .Max
-    groups.order = RowOrder { keys: [SortKey { position: at, collation: call.collation, descending: largest, nulls_first: !largest }], skip_nulls: true }
-    groups.first_only = true
+    groups.order = RowOrder { keys: [SortKey { position: at, collation: call.collation, descending: largest, nulls_first: !largest }], first_only: true, limit: .Some(1.0) }
 }
 
 /// The groups of the joined rows.
-fn Planner.group(p: Planner, move steps: Vec<JoinStep>, move groups: Groups, group_by: Vec<Expr>) -> Operator {
-    let Groups { keys, more, aggregates, width, label, order, first_only } = move groups
+fn Planner.group(p: Planner, move steps: Vec<JoinStep>, move groups: Groups, group_by: Vec<Expr>) -> Operator fails { Refused } {
+    let Groups { keys, more, aggregates, width, label, order } = move groups
     let first = p.scopes[p.scopes.len() - 1].first
-    let (plan, in_order) = p.join_steps(move steps, order)
+    let (plan, in_order) = p.join_steps(move steps, order)?
     if !more.is_empty() { plan = plan.extend(move more, commas(group_by)) }
     if !keys.is_empty() && !in_order { plan = plan.sort([SortKey { position: key.position - first, ..key } for key in order.keys], width, commas(group_by)) }
-    plan.group(keys, aggregates, width, first_only && in_order, group_by, label)
+    plan.group(keys, aggregates, width, order.first_only && in_order, group_by, label)
 }
 
 /// Collects the calls of aggregate functions in an expression. Those inside a query belong to that query.
@@ -396,10 +411,10 @@ fn Expr.push_aggregates(expr: Expr, mut calls: Vec<Expr>) {
 }
 
 /// Plans the rows that UPDATE or DELETE changes. Their rowid is the last value. The scope of the table stays open.
-pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, not_indexed: bool, where: Option<Expr>) -> Operator fails { Refused } {
+pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, indexing: Indexing, where: Option<Expr>) -> Operator fails { Refused } {
     p.scopes.push(Scope.new(0))
-    let steps = p.steps_of(.Some(From { first: .Table { name: table.clone(), alias: alias.clone(), not_indexed }, joins: [] }), where)?
-    p.join_steps(move steps, RowOrder { keys: [], skip_nulls: false }).0
+    let steps = p.steps_of(.Some(From { first: .Table { name: table.clone(), alias: alias.clone(), indexing: indexing.clone() }, joins: [] }), where)?
+    p.join_steps(move steps, RowOrder.any())?.0
 }
 
 pub fn formulas_of(bounds: Vec<Bound>) -> Vec<Formula> { [bound.formula.clone() for bound in bounds] }

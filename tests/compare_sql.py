@@ -4,7 +4,8 @@ Each file has a table with random columns, and then queries and changes on it. B
 and refuse the same statements. At the end, each one must read the same rows from the file of the other.
 
 Most tables have random indexes. Then sqlite3 gets NOT INDEXED after each table, so its answers come from the table alone.
-bqlite answers twice: with NOT INDEXED, and with its indexes. The script counts how many queries really used an index.
+bqlite answers twice: with NOT INDEXED, and with its indexes. Then it has no statistics, right ones, or random wrong ones,
+which may only change the plans. The script counts how many queries really used an index.
 
 Run from the repository root: python3 -I tests/compare_sql.py [--full]
 """
@@ -295,15 +296,17 @@ def compare(folder, seed):
         # Half of the files have a write-ahead log, and half of these get concurrent transactions. The answers must not depend on it.
         programs.use_wal(ours, always=seed % 2 == 0)
         texts = [sql.replace(" NOT INDEXED", "") for sql in statements] if indexed else statements
-        counts += compare_answers(ours, theirs, seed, texts, other, bool(writer.indexes))
+        given = programs.with_statistics(seed, texts) if indexed else texts
+        counts += compare_answers(ours, theirs, seed, texts, other, bool(writer.indexes), given)
         if indexed:
             counts += plans(ours, [sql for sql in texts if sql.startswith("SELECT") and "FROM t" in sql and sql != DUMP])
     return counts
 
 
-def compare_answers(ours, theirs, seed, statements, answers, any_order):
+def compare_answers(ours, theirs, seed, statements, answers, any_order, given):
+    """bqlite gets `given`: the same statements, but some have statistics before them."""
     bqlite_shell, sqlite_shell = [programs.bqlite, "shell"], [part for part in SQLITE if part != "-bail"]
-    one, our_errors = run([*bqlite_shell, str(ours)], statements, concurrent=seed % 4 == 0)
+    one, our_errors = run([*bqlite_shell, str(ours)], given, concurrent=seed % 4 == 0)
     other, their_errors = answers
     counts = collections.Counter(statements=len(statements))
     for number, sql in enumerate(statements):
@@ -319,7 +322,7 @@ def compare_answers(ours, theirs, seed, statements, answers, any_order):
             if "ORDER BY" not in sql:
                 a, b = sorted(a), sorted(b)
         same = a == b and (reason is None) == (wanted is None)
-        check(same, f"seed {seed}, statement {number}", *[text for text in statements if text.startswith("CREATE")], sql, f"bqlite:  {one[number][-1500:]} {reason}", f"sqlite3: {other[number][-1500:]} {wanted}")
+        check(same, f"seed {seed}, statement {number}", *[text for text in given if text.startswith(("CREATE", "ANALYZE"))], sql, f"bqlite:  {one[number][-1500:]} {reason}", f"sqlite3: {other[number][-1500:]} {wanted}")
         counts["refused by both"] += reason is not None
         counts["printed bytes"] += len(one[number])
     # Each program reads the file of the other.

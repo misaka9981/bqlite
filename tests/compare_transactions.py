@@ -37,7 +37,8 @@ from programs import check
 HISTORIES = 120
 WITH_THREADS = 80
 TABLES = ("p", "c", "k")
-DUMPS = [*(f"SELECT rowid, * FROM {table} ORDER BY rowid" for table in TABLES), "SELECT name FROM sqlite_master ORDER BY name"]
+# Only some builds of SQLite have `sqlite_stat4`, for more numbers of ANALYZE.
+DUMPS = [*(f"SELECT rowid, * FROM {table} ORDER BY rowid" for table in TABLES), "SELECT name FROM sqlite_master WHERE name <> 'sqlite_stat4' ORDER BY name"]
 
 # What bqlite says when a statement or a commit could not run now. It has no result then, and the transaction stays as it was.
 NOT_NOW = ("somebody else is changing the file", "changed the file after this transaction began to read it")
@@ -315,7 +316,11 @@ class History:
                 self.serial.execute(sql)
         # SQLite refused some of the random rows. bqlite gets the others in one commit.
         rows = [f"INSERT INTO {table}({columns}) VALUES ({', '.join('NULL' if v is None else repr(v) for v in row)})" for table, columns in (("p", "id, token, a, name"), ("c", "id, token, p, b"), ("k", "rowid, token, x, y")) for row in self.serial.execute(f"SELECT {columns} FROM {table}")]
-        self.say(1, "".join(f"{sql};\n" for sql in ["BEGIN", *(sql for sql in schema if sql.startswith("CREATE")), *rows, "COMMIT"]))
+        # The numbers of ANALYZE change the plans, and so what bqlite writes down about reads.
+        analyze = ["ANALYZE"] if self.rng.random() < 0.5 else []
+        for sql in analyze:
+            self.serial.execute(sql)
+        self.say(1, "".join(f"{sql};\n" for sql in ["BEGIN", *(sql for sql in schema if sql.startswith("CREATE")), *rows, *analyze, "COMMIT"]))
         self.last = self.newest()
 
     def play(self):

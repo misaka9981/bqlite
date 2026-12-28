@@ -256,6 +256,12 @@ CREATE TABLE b4(a INT) STRICT -- a comment that sqlite3 stores
 CREATE TABLE b5(key, action, "select", [from], 'where', replace TEXT, "a""b")
 CREATE TABLE b6(a INTEGER, PRIMARY KEY (a AUTOINCREMENT))
 CREATE INDEX i1 ON t(a, b DESC, c COLLATE nocase ASC)
+SELECT x.a FROM t AS x INDEXED BY i1 JOIN u NOT INDEXED ON 1 WHERE x.a = 1
+UPDATE t INDEXED BY i1 SET b = b || '!' WHERE a = 1
+DELETE FROM t INDEXED BY 'i1' WHERE a = 2
+ANALYZE
+ANALYZE t
+ANALYZE "i1"
 create unique  index IF NOT EXISTS i2 on u ( e ) where e is not null  
 DROP INDEX i1
 DROP INDEX IF EXISTS i1
@@ -350,6 +356,10 @@ BEGIN COMMIT
 EXPLAIN
 EXPLAIN EXPLAIN SELECT 1
 EXPLAIN QUERY SELECT 1
+SELECT * FROM t INDEXED i1
+SELECT * FROM t INDEXED BY
+ANALYZE 5
+ANALYZE t, u
 """
 
 # bqlite refuses each of these and names the part. SQLite can read all of them.
@@ -360,7 +370,6 @@ SELECT ?
 SELECT :name
 SELECT main.t.a FROM t
 SELECT * FROM main.t
-SELECT * FROM t INDEXED BY i
 SELECT * FROM (t JOIN u) AS x
 SELECT * FROM generate_series(1, 2)
 SELECT count(*) OVER () FROM t
@@ -386,7 +395,6 @@ PRAGMA journal_mode = PERSIST
 PRAGMA wal_checkpoint(anything)
 EXPLAIN PRAGMA journal_mode
 SAVEPOINT x
-ANALYZE
 VACUUM
 """
 
@@ -607,7 +615,8 @@ def compare_broken(bqlite, seed, count, originals):
     while len(texts) < count:
         sql = broken(rng, rng.choice(originals) if rng.random() < 0.8 else f"SELECT {expression(rng, 4)} FROM t")
         # A `;` would make two statements, and a text without any token is none. EXPLAIN goes before the text, so QUERY must not come first.
-        if ";" not in sql and re.search(r"\w", sql) and not re.match(r"\s*(--|/\*|QUERY)", sql):
+        # sqlite3 does not have EXPLAIN ANALYZE for a query.
+        if ";" not in sql and re.search(r"\w", sql) and not re.match(r"\s*(--|/\*|QUERY|EXPLAIN\s+ANALYZE)", sql):
             texts.append(sql)
     count, unsupported = compare_acceptance(bqlite, new_database(SETUP), texts)
     return {"broken texts": count, "broken texts, refused as unsupported": unsupported}

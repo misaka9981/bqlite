@@ -7,7 +7,8 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Write-ahead log:** after `PRAGMA journal_mode = WAL`, a commit adds the new pages to a second file, `school.db-wal`, with one sync instead of five. `PRAGMA wal_checkpoint` copies them into the database. bqlite also does that when the log is long, and when it closes the file. Several programs, `sqlite3` too, can read such a file while one of them writes. Each transaction sees one state of the data until it ends.
 - **Concurrent transactions:** with such a log, `BEGIN CONCURRENT` starts a transaction that waits for nobody and that nobody waits for. At `COMMIT`, bqlite checks whether another commit changed something that the transaction read. If not, both count, even if they changed the same page. If so, the transaction fails, and the message says what happened. Then run it again. The result is always as if the transactions ran one after another.
 - **Threads:** each session can run in its own thread. When several of them commit `BEGIN CONCURRENT` transactions at the same time, one sync saves all of them. So 8 writers make about 4 times as many commits per second as one.
-- **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `EXPLAIN` shows which index a query uses, and `NOT INDEXED` after a table forbids them.
+- **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `NOT INDEXED` after a table forbids them, and `INDEXED BY name` forces one.
+- **Plans by cost:** for each table, bqlite estimates how many pages and rows the scan and each index would read, and takes the cheapest way. `ANALYZE` counts the rows and values, into the same table `sqlite_stat1` as `sqlite3`. `EXPLAIN` shows the steps with the estimated rows. `EXPLAIN ANALYZE` also runs the query, and shows the real rows next to them. Wrong or old numbers make a query slower, but never wrong.
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -27,6 +28,8 @@ INSERT INTO people(name, age) VALUES ('Ann', 30), ('Bob', 25);
 SELECT name FROM people WHERE age > 26 ORDER BY name;
 CREATE INDEX by_age ON people(age);
 EXPLAIN SELECT name FROM people WHERE age = 30;  -- the steps of the query, with the index
+ANALYZE;                                          -- count the rows and values
+EXPLAIN ANALYZE SELECT name FROM people WHERE age = 30;  -- run it, and compare the estimate with the real rows
 ```
 
 Two transactions at the same time need two sessions, and `.session 2` goes on as another one. `.sessions` shows them all.
@@ -60,12 +63,13 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | Script | Compares |
 |---|---|
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
-| `tests/compare_sql.py` | Random statements on random tables, most with random indexes, print the same and leave the same rows. It fails if too few queries use an index |
+| `tests/compare_sql.py` | Random statements on random tables, most with random indexes and some with random wrong statistics, print the same and leave the same rows. It fails if too few queries use an index |
 | `tests/compare_constraints.py` | Both accept and refuse the same random changes to tables with rules and unique indexes, name the same rule, and keep the same rows |
-| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows, with and without indexes |
+| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows, with and without indexes, and with wrong statistics |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_indexes.py` | The same for indexes, each checked after every kind of change. It also prints how long a large index takes |
+| `tests/compare_statistics.py` | `ANALYZE` of both programs writes the same numbers, and each one uses those of the other. Random queries on 100,000 rows give the same rows with every index that can be forced. The plan that bqlite chooses seldom reads more than twice the pages of the best one, and the script prints the worst case |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

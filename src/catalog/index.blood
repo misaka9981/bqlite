@@ -12,6 +12,9 @@ pub struct Index {
     pub is_primary: bool,
     /// Only the rows for which this is true have an entry.
     pub where: Option<Expr>,
+    /// What ANALYZE counted: all entries, then how many of them share the value of the first column, the values of the first two,
+    /// and so on. It can have too few numbers, or none.
+    pub counts: Vec<f64>,
     pub tree: IndexTree,
     /// The rowid of the index in the list of tables.
     listed_at: i64,
@@ -21,7 +24,7 @@ pub struct Index {
 pub fn index_of(create: CreateIndex, schema: Schema) -> Index fails { Refused } {
     let columns = schema.key_columns(create.columns)?
     Index {
-        name: create.name.text.clone(), columns, unique: create.unique, on_conflict: .Abort, is_primary: false, where: create.where.clone(),
+        name: create.name.text.clone(), columns, unique: create.unique, on_conflict: .Abort, is_primary: false, where: create.where.clone(), counts: [],
         tree: IndexTree { root: 0, order: [column.part for column in columns] }, listed_at: 0,
     }
 }
@@ -29,7 +32,7 @@ pub fn index_of(create: CreateIndex, schema: Schema) -> Index fails { Refused } 
 /// The index of a UNIQUE or PRIMARY KEY. SQLite counts them from 1 for each table.
 fn index_of_rule(rule: UniqueRule, number: u64, table: str) -> Index {
     Index {
-        name: "sqlite_autoindex_${table}_$number", columns: rule.columns.clone(), unique: true, on_conflict: rule.on_conflict ?? .Abort, is_primary: rule.is_primary, where: .None,
+        name: "sqlite_autoindex_${table}_$number", columns: rule.columns.clone(), unique: true, on_conflict: rule.on_conflict ?? .Abort, is_primary: rule.is_primary, where: .None, counts: [],
         tree: IndexTree { root: 0, order: [column.part for column in rule.columns] }, listed_at: 0,
     }
 }
@@ -63,6 +66,7 @@ fn Catalog.add_index(catalog: Catalog, mut schema: Schema, mut found: Vec<Index>
             index_of(create, schema)?
         }
         catalog.place(mut index, listed)?
+        index.counts = catalog.statistics.counts.get_cloned(std.text.ascii_lower_str(name)) ?? []
         found.push(index)
     } catch {
         Refused { reason } => { if schema.read_only.is_none() { schema.read_only = .Some("bqlite cannot keep the index $name up to date: $reason") } },

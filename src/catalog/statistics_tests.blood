@@ -1,0 +1,73 @@
+namespace bqlite
+
+priv const STORED: str = "SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY 1, 2"
+
+test "ANALYZE counts how many rows have the same values" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in [
+            "CREATE TABLE t(a, b TEXT COLLATE NOCASE)", "CREATE INDEX ab ON t(a, b)", "CREATE INDEX b ON t(b DESC)", "CREATE INDEX some ON t(b) WHERE a = 1", "CREATE INDEX none ON t(b) WHERE a = 9",
+            "CREATE TABLE plain(x)", "CREATE TABLE empty(x UNIQUE)", "INSERT INTO plain VALUES (1), (1), (1)",
+            // Two values of a, NULL included, and three of b. 1 and 1.0 are equal, and so are x and X.
+            "INSERT INTO t VALUES (1, 'x'), (1.0, 'X'), (1, 'y'), (NULL, 'x'), (NULL, NULL)", "ANALYZE",
+        ] { let _ = run(mut db, sql)? }
+        assert run(mut db, STORED)? == ["plain|NULL|3", "t|ab|5 3 2", "t|b|5 2", "t|none|0 0", "t|some|3 2"]
+
+        // The numbers stay as they are until the next ANALYZE, and that can be for one table or one index.
+        let _ = run(mut db, "DELETE FROM t WHERE a IS NULL")?
+        let _ = run(mut db, "INSERT INTO plain VALUES (1)")?
+        let _ = run(mut db, "ANALYZE B")?
+        assert run(mut db, STORED)? == ["plain|NULL|3", "t|ab|5 3 2", "t|b|3 2", "t|none|0 0", "t|some|3 2"]
+        let _ = run(mut db, "ANALYZE Plain")?
+        let _ = run(mut db, "DROP INDEX some")?
+        assert run(mut db, STORED)? == ["plain|NULL|4", "t|ab|5 3 2", "t|b|3 2", "t|none|0 0"]
+        let _ = run(mut db, "DROP TABLE t")?
+        assert run(mut db, STORED)? == ["plain|NULL|4"]
+        let _ = run(mut db, "ANALYZE main")?
+        assert run(mut db, STORED)? == ["plain|NULL|4"]
+        assert why_not(mut db, "ANALYZE t")? == "there is no table t"
+        assert why_not(mut db, "CREATE INDEX i ON sqlite_stat1(tbl)")? == "the table sqlite_stat1 belongs to SQLite and may not have an index"
+        let _ = run(mut db, "DROP TABLE sqlite_stat1")?
+        assert run(mut db, "SELECT x FROM plain LIMIT 1")? == ["1"]
+    }
+}
+
+test "wrong numbers change neither the answer nor whether there is one" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(a, b)", "CREATE INDEX ab ON t(a, b)", "CREATE INDEX b ON t(b) WHERE a > 0", "INSERT INTO t VALUES (1, 5), (2, 4), (3, 3), (4, NULL)", "ANALYZE"] { let _ = run(mut db, sql)? }
+        let queries = ["b FROM t WHERE a > 1 AND b < 9 ORDER BY b", "a FROM t WHERE a IN (1, 2, 7) ORDER BY b LIMIT 1", "count(*), max(b) FROM t", "x.a FROM t AS x JOIN t AS y ON x.a = y.b WHERE y.a > 0 ORDER BY 1"]
+        let right = ["3 4", "2", "4|5", "3 4"]
+        for stat in ["'0 0 0'", "'-5 -1 0'", "'1'", "''", "'x 3 3'", "'${"9".repeat(400)} ${"9".repeat(400)} 1'", "'1 1000000 0 7 7 7'", "NULL", "4", "X'00FF'", "'4 1 1 unordered noskipscan sz=0'"] {
+            let _ = run(mut db, "DELETE FROM sqlite_stat1")?
+            let _ = run(mut db, "INSERT INTO sqlite_stat1 VALUES ('t', 'ab', $stat), ('T', 'B', $stat), ('t', NULL, $stat), ('t', 'gone', $stat), ('gone', 'ab', $stat), (NULL, NULL, NULL)")?
+            for i in 0..queries.len() {
+                assert std.text.join(run(mut db, "SELECT ${queries[i]}")?, " ") == right[i]
+                assert run(mut db, "EXPLAIN SELECT ${queries[i]}")?.len() > 1
+            }
+        }
+    }
+}
+
+test "without numbers, planning reads only the list of tables" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_spread(mut db)?
+        let _ = run(mut db, "CREATE INDEX by_n ON spread(n)")?
+        let query = "EXPLAIN SELECT * FROM spread WHERE n > 5 ORDER BY g"
+        db.pages_used = 0
+        let _ = run(mut db, "SELECT 1")?
+        let list = db.pages_used
+        db.pages_used = 0
+        let _ = run(mut db, query)?
+        assert db.pages_used == list
+        // With numbers, it is also the page with them, and the way down to one leaf page of the table.
+        let _ = run(mut db, "ANALYZE")?
+        db.pages_used = 0
+        let _ = run(mut db, query)?
+        assert db.pages_used == list + 3
+    }
+}

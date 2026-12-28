@@ -86,12 +86,11 @@ fn place_condition(mut steps: Vec<JoinStep>, last: u64, move condition: Conditio
 // --- The plan ---
 
 /// Joins the steps from left to right, in the order of the text. This is the place where another way to join, or another
-/// order of the tables, would be chosen. Every name of the query must have its position before.
-/// Also returns whether the rows come in the wanted order.
-fn Planner.join_steps(p: Planner, move steps: Vec<JoinStep>, order: RowOrder) -> (Operator, bool) {
+/// order of the tables, would be chosen. The estimate of each operator says what the plan costs up to there.
+/// Every name of the query must have its position before. Also returns whether the rows come in the wanted order.
+fn Planner.join_steps(p: Planner, move steps: Vec<JoinStep>, order: RowOrder) -> (Operator, bool) fails { Refused } {
     let start = steps[0].first
     // A join keeps the order of its left input. But RIGHT and FULL add more rows at the end.
-    let any_order = RowOrder { keys: [], skip_nulls: false }
     let keeps_order = !(steps.view_of().any { step => step.kind == .Right || step.kind == .Full })
     let plan: Option<Operator> = .None
     let in_order = false
@@ -100,16 +99,17 @@ fn Planner.join_steps(p: Planner, move steps: Vec<JoinStep>, order: RowOrder) ->
         let next = if move plan is .Some(left) {
             if kind == .Right || kind == .Full {
                 let formulas = [condition.formula.clone() for condition in inside]
-                left.full_join(p.rows_of(move source, first, []), FullJoin { on: formulas, full: kind == .Full, left_width: first - start, right_width: end - first }, inside)
+                left.full_join(p.rows_of(move source, first, [])?, FullJoin { on: formulas, full: kind == .Full, left_width: first - start, right_width: end - first }, inside)
             } else {
-                left.join(p.right_input(move source, first, inside), kind == .Left, end - first)
+                let right = p.right_input(move source, first, inside, left.estimate.rows)?
+                left.join(right, kind == .Left, end - first)
             }
         } else if source is .Table(table) {
-            let access = p.access_of(table, first, inside, if keeps_order { order } else { any_order })
+            let access = p.access_of(table, first, inside, if keeps_order { order } else { RowOrder.any() })?
             in_order = access.in_order
             table.scan(move access, inside)
         } else {
-            p.rows_of(move source, first, inside)
+            p.rows_of(move source, first, inside)?
         }
         plan = .Some(next.filter(above))
     }
@@ -117,33 +117,46 @@ fn Planner.join_steps(p: Planner, move steps: Vec<JoinStep>, order: RowOrder) ->
 }
 
 /// The best way to read a table of the current query.
-fn Planner.access_of(p: Planner, source: TableSource, first: u64, conditions: Vec<Condition>, order: RowOrder) -> Access {
-    choose_access(source.accesses(first, conditions, p.scopes[p.scopes.len() - 1].used, order))
+fn Planner.access_of(p: Planner, source: TableSource, first: u64, conditions: Vec<Condition>, order: RowOrder) -> Access fails { Refused } {
+    source.choose(first, conditions, p.scopes[p.scopes.len() - 1].used, order)?
 }
 
 /// The conditions stay in a filter, so the access may give too many rows, but never too few.
-fn TableSource.scan(source: TableSource, move access: Access, conditions: Vec<Condition>) -> Operator { Operator.scan(source.table.clone(), source.name.clone(), move access).filter(conditions) }
+fn TableSource.scan(source: TableSource, move access: Access, conditions: Vec<Condition>) -> Operator {
+    let left = access.left
+    Operator.scan(source.table.clone(), source.name.clone(), move access).filter_to(conditions, left)
+}
 
-/// The right input of a join. It runs again for each row on the left.
-fn Planner.right_input(p: Planner, move source: StepSource, first: u64, conditions: Vec<Condition>) -> Operator {
+/// The right input of a join. It starts again for each of the `starts` rows on the left.
+fn Planner.right_input(p: Planner, move source: StepSource, first: u64, conditions: Vec<Condition>, starts: f64) -> Operator fails { Refused } {
     // Conditions that use nothing from the left give the same rows each time. So they run once, and the rows stay in memory.
     let alone = [condition.clone() for condition in conditions if condition.least >= first]
     let with_left = [condition.clone() for condition in conditions if condition.least < first]
-    if source is .Table(table) {
-        let access = p.access_of(table, first, conditions, RowOrder { keys: [], skip_nulls: false })
-        // But a whole table does not stay in memory, and a search for the values on the left finds its rows faster.
-        if alone.is_empty() || access.uses_left() { return table.scan(move access, conditions) }
+    let .Table(table) = source else {
+        let input = p.rows_of(move source, first, alone)?.keep()
+        return input.filter(with_left)
     }
-    p.rows_of(move source, first, alone).keep().filter(with_left)
+    let access = p.access_of(table, first, conditions, RowOrder.any())?
+    let (left, uses_left) = (access.left, access.uses_left())
+    let direct = table.scan(move access, conditions)
+    // But a whole table does not stay in memory.
+    if alone.is_empty() { return direct }
+    let kept = try { table.scan(p.access_of(table, first, alone, RowOrder.any())?, alone).keep() } catch {
+        // Only a condition with the left allows the index after INDEXED BY.
+        Refused { .. } => return direct,
+    }
+    left = std.f64.min(left, kept.estimate.rows)
+    kept = kept.filter_to(with_left, left)
+    // A search for the values on the left finds its rows faster, unless there are only a few rows to keep.
+    if uses_left && direct.estimate.cost_of(starts) <= kept.estimate.cost_of(starts) { direct } else { kept }
 }
 
 /// The rows of a step for which the conditions are true.
-fn Planner.rows_of(p: Planner, move source: StepSource, first: u64, conditions: Vec<Condition>) -> Operator {
-    let any_order = RowOrder { keys: [], skip_nulls: false }
+fn Planner.rows_of(p: Planner, move source: StepSource, first: u64, conditions: Vec<Condition>) -> Operator fails { Refused } {
     match move source {
-        .Table(table) => table.scan(p.access_of(table, first, conditions, any_order), conditions),
+        .Table(table) => table.scan(p.access_of(table, first, conditions, RowOrder.any())?, conditions),
         .Rows(rows) => rows.filter(conditions),
-        .Joined(steps) => p.join_steps(move steps, any_order).0.filter(conditions),
+        .Joined(steps) => p.join_steps(move steps, RowOrder.any())?.0.filter(conditions),
     }
 }
 
@@ -179,12 +192,18 @@ fn Planner.source(mut p: Planner, source: Source) -> JoinStep fails { Refused } 
     let top = p.scopes.len() - 1
     let first = p.end()
     let rows: StepSource = match source {
-        .Table { name, alias, not_indexed } => {
+        .Table { name, alias, indexing } => {
             let table = p.catalog.open(name.text)?
             let shown = if alias is .Some(other) { other.text.clone() } else { name.text.clone() }
             p.scopes[top].add_table(shown, table.schema)
-            let indexes: Vec<(Index, Vec<Condition>)> = if not_indexed { [] } else { p.usable_indexes(table, first) }
-            .Table(TableSource { name: if alias is .Some(other) { "${table.schema.name} AS ${other.text}" } else { table.schema.name.clone() }, table, indexes })
+            let indexes = if indexing is .None { [] } else { p.usable_indexes(table, first) }
+            let forced: Option<str> = .None
+            if indexing is .By(wanted) {
+                if !(table.indexes.view_of().any { index => std.text.eq_ignore_ascii_case(index.name, wanted.text) }) { fail Refused { reason: "the table ${table.schema.name} has no index ${wanted.text}" } }
+                indexes = [usable.clone() for usable in indexes if std.text.eq_ignore_ascii_case(usable.0.name, wanted.text)]
+                forced = .Some(wanted.text.clone())
+            }
+            .Table(TableSource { name: if alias is .Some(other) { "${table.schema.name} AS ${other.text}" } else { table.schema.name.clone() }, table, indexes, forced })
         }
         .Select { select, alias } => {
             p.scopes[top].hidden = true

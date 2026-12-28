@@ -5,6 +5,8 @@ pub struct Table {
     pub schema: Schema,
     /// In the order in which they are checked. If bqlite does not understand one, it is not here, and the table is read-only.
     pub indexes: Vec<Index>,
+    /// `None` if ANALYZE did not count the table, or if this statement does not need to know.
+    pub size: Option<Size>,
     tree: Tree,
     /// The rowid of the table in the list of tables.
     listed_at: i64,
@@ -97,13 +99,15 @@ pub struct Catalog {
     page_count: i64,
     /// The schema format of the file. See `Catalog.choose_order`.
     format: u32,
+    /// Empty until `Catalog.read_statistics`.
+    statistics: Statistics,
 }
 
 /// Reads the list of tables and checks that bqlite understands the file.
 pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let first = pager.read_page(1)?
     if std.bytes.load_u32_be(first, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
-    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44) }
+    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44), statistics: Statistics.new() }
     let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     while cursor.next(mut pager)? is .Some(raw) {
         let row = decode_record(raw.record)?
@@ -123,7 +127,7 @@ pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { st
 /// Finds a table by its name. `None` if there is none.
 pub fn Catalog.find(catalog: Catalog, name: str) -> Option<Table> fails { Refused } {
     if std.text.eq_ignore_ascii_case(name, "sqlite_master") || std.text.eq_ignore_ascii_case(name, "sqlite_schema") {
-        return .Some(Table { schema: stored_schema(LIST_SQL)?, indexes: [], tree: LIST, listed_at: 0 })
+        return .Some(Table { schema: stored_schema(LIST_SQL)?, indexes: [], size: .None, tree: LIST, listed_at: 0 })
     }
     for listed in catalog.list {
         if !std.text.eq_ignore_ascii_case(listed.name, name) { continue }
@@ -137,7 +141,7 @@ pub fn Catalog.find(catalog: Catalog, name: str) -> Option<Table> fails { Refuse
             }
         }
         let indexes = catalog.indexes(mut schema)
-        return .Some(Table { schema, indexes, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid })
+        return .Some(Table { schema, size: catalog.statistics.size_of(listed.name, indexes), indexes, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid })
     }
     .None
 }
@@ -174,7 +178,8 @@ pub fn Catalog.foreign_keys(catalog: Catalog, wanted: str) -> Vec<KeyRule> fails
 
 /// Refuses a table that bqlite must not change.
 pub fn Table.check_writable(table: Table) fails { Refused } {
-    if is_reserved_name(table.schema.name) { fail Refused { reason: "the table ${table.schema.name} belongs to SQLite and may not be changed" } }
+    // As in SQLite, everybody may change the numbers of ANALYZE.
+    if is_reserved_name(table.schema.name) && !std.text.eq_ignore_ascii_case(table.schema.name, "sqlite_stat1") { fail Refused { reason: "the table ${table.schema.name} belongs to SQLite and may not be changed" } }
     if table.schema.read_only is .Some(reason) { fail only_for_reading(table.schema.name, reason) }
 }
 

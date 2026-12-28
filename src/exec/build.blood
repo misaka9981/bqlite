@@ -3,57 +3,93 @@ namespace bqlite
 // Makes operators with the texts that EXPLAIN shows for them. The first argument is the step below.
 
 pub fn Operator.values(move rows: Vec<Vec<Formula>>) -> Operator {
-    operator("${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }} without a table", .Values(rows), [])
+    let count = rows.len().to_f64()
+    operator("${rows.len()} ${if rows.len() == 1 { "row" } else { "rows" }} without a table", .Values(rows), [], Estimate.new(count, count * ROW_COST))
 }
 
-fn Operator.scan(move table: Table, move name: str, move access: Access) -> Operator { operator("scan $name", .Scan { table, access }, []) }
+fn Operator.scan(move table: Table, move name: str, move access: Access) -> Operator {
+    let estimate = access.estimate
+    operator("scan $name", .Scan { table, access }, [], estimate)
+}
 
 /// Without a condition, this changes nothing.
 fn Operator.filter(move input: Operator, conditions: Vec<Condition>) -> Operator {
+    let rows = input.estimate.rows * guess_all(conditions)
+    input.filter_to(conditions, rows)
+}
+
+/// For a table, statistics can say more about how many rows are left.
+fn Operator.filter_to(move input: Operator, conditions: Vec<Condition>, rows: f64) -> Operator {
     if conditions.is_empty() { return input }
-    operator("filter ${texts_of(conditions)}", .Filter([condition.formula.clone() for condition in conditions]), [input])
+    let estimate = input.estimate.with_rows(rows)
+    operator("filter ${texts_of(conditions)}", .Filter([condition.formula.clone() for condition in conditions]), [input], estimate)
 }
 
 fn texts_of(conditions: Vec<Condition>) -> str { std.text.join([condition.text.clone() for condition in conditions], " AND ") }
 
-fn Operator.project(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator { operator("project $text", .Project(formulas), [input]) }
+fn Operator.project(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator {
+    let estimate = input.estimate
+    operator("project $text", .Project(formulas), [input], estimate)
+}
 
-fn Operator.extend(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator { operator("add the values of $text to each row", .Extend(formulas), [input]) }
+fn Operator.extend(move input: Operator, move formulas: Vec<Formula>, text: str) -> Operator {
+    let estimate = input.estimate
+    operator("add the values of $text to each row", .Extend(formulas), [input], estimate)
+}
 
 fn Operator.join(move left: Operator, move right: Operator, optional: bool, width: u64) -> Operator {
-    operator(if optional { "left join: for each row of the first input, run the second one. Without a match, use NULLs" } else { "join: for each row of the first input, run the second one" }, .Join { optional, width }, [left, right])
+    let estimate = left.estimate.join(right.estimate, optional)
+    operator(if optional { "left join: for each row of the first input, run the second one. Without a match, use NULLs" } else { "join: for each row of the first input, run the second one" }, .Join { optional, width }, [left, right], estimate)
 }
 
 fn Operator.full_join(move left: Operator, move right: Operator, move join: FullJoin, on: Vec<Condition>) -> Operator {
+    // The right input is read once, and then each row on the left is compared with all its rows.
+    let pairs = left.estimate.join(right.estimate.kept(), join.full)
+    let estimate = pairs.with_rows(std.f64.max(pairs.rows * guess_all(on), if join.full { std.f64.max(left.estimate.rows, right.estimate.rows) } else { right.estimate.rows }))
     let condition = if on.is_empty() { "" } else { " on ${texts_of(on)}" }
-    operator("${if join.full { "full" } else { "right" }} join$condition. Then the rows of the second input without a match", .FullJoin(join), [left, right])
+    operator("${if join.full { "full" } else { "right" }} join$condition. Then the rows of the second input without a match", .FullJoin(join), [left, right], estimate)
 }
 
-fn Operator.keep(move input: Operator) -> Operator { operator("keep the rows in memory", .Keep, [input]) }
+fn Operator.keep(move input: Operator) -> Operator {
+    let estimate = input.estimate.kept()
+    operator("keep the rows in memory", .Keep, [input], estimate)
+}
 
 /// With `first_only`, the rows are in the order that the only call, a min or max, needs.
 fn Operator.group(move input: Operator, move keys: Vec<GroupKey>, move calls: Vec<Aggregate>, width: u64, first_only: bool, group_by: Vec<Expr>, results: str) -> Operator {
+    // PostgreSQL also takes a tenth of the rows, if it does not know the number of groups.
+    let estimate = input.estimate.with_work(ROW_COST).with_rows(if keys.is_empty() { 1.0 } else { input.estimate.rows / 10.0 })
     let groups = if first_only { "stop at the first value that is not NULL" } else if group_by.is_empty() { "all rows are one group" } else { "group by ${commas(group_by)}" }
-    operator(if results.is_empty() { groups } else { "$groups: compute $results" }, .Group { keys, calls, width, first_only }, [input])
+    operator(if results.is_empty() { groups } else { "$groups: compute $results" }, .Group { keys, calls, width, first_only }, [input], estimate)
 }
 
-/// UNION and its relatives.
+/// UNION and its relatives. How many rows are in both inputs is not known, so the estimates are the largest possible numbers.
 fn Operator.combine(move left: Operator, op: CompoundOp, move right: Operator, move collations: Vec<Collation>) -> Operator {
+    let (a, b) = (left.estimate, right.estimate)
+    let both = Estimate { rows: at_least_one(a.rows + b.rows), cost: bounded(a.cost + b.cost), again: bounded(a.again + b.again) }
     match op {
-        .UnionAll => operator("all rows of the first input, then all of the second one", .Append { second_first: false }, [left, right]),
+        .UnionAll => operator("all rows of the first input, then all of the second one", .Append { second_first: false }, [left, right], both),
         // If 1 and 1.0 meet, SQLite keeps the one from the right.
-        .Union => operator("the rows of both inputs", .Append { second_first: true }, [left, right]).distinct(collations),
-        .Intersect => operator("the rows of the first input that are in the second one", .Lookup { wanted: true, collations: collations.clone() }, [left, right]).distinct(collations),
-        .Except => operator("the rows of the first input that are not in the second one", .Lookup { wanted: false, collations: collations.clone() }, [left, right]).distinct(collations),
+        .Union => operator("the rows of both inputs", .Append { second_first: true }, [left, right], both).distinct(collations),
+        .Intersect => operator("the rows of the first input that are in the second one", .Lookup { wanted: true, collations: collations.clone() }, [left, right], both.with_work(ROW_COST).with_rows(a.rows)).distinct(collations),
+        .Except => operator("the rows of the first input that are not in the second one", .Lookup { wanted: false, collations: collations.clone() }, [left, right], both.with_work(ROW_COST).with_rows(a.rows)).distinct(collations),
     }
 }
 
-fn Operator.distinct(move input: Operator, move collations: Vec<Collation>) -> Operator { operator("distinct", .Distinct(collations), [input]) }
+fn Operator.distinct(move input: Operator, move collations: Vec<Collation>) -> Operator {
+    let estimate = input.estimate.with_work(ROW_COST)
+    operator("distinct", .Distinct(collations), [input], estimate)
+}
 
-fn Operator.sort(move input: Operator, move keys: Vec<SortKey>, width: u64, text: str) -> Operator { operator("sort by $text", .Sort { keys, width }, [input]) }
+fn Operator.sort(move input: Operator, move keys: Vec<SortKey>, width: u64, text: str) -> Operator {
+    let estimate = input.estimate.with_work(input.estimate.rows.log2() * COMPARE_COST)
+    operator("sort by $text", .Sort { keys, width }, [input], estimate)
+}
 
-fn Operator.limit(move input: Operator, move count: Formula, move offset: Option<Formula>, limit: Limit) -> Operator {
-    operator("limit ${limit.count}${after(", offset ", limit.offset)}", .Limit { count, offset }, [input])
+/// `most` is the number of rows, if it is known.
+fn Operator.limit(move input: Operator, most: Option<f64>, move count: Formula, move offset: Option<Formula>, limit: Limit) -> Operator {
+    let estimate = input.estimate.with_rows(std.f64.min(input.estimate.rows, most ?? input.estimate.rows))
+    operator("limit ${limit.count}${after(", offset ", limit.offset)}", .Limit { count, offset }, [input], estimate)
 }
 
 /// Adds a query inside an expression to the plan. The formula is its answer.

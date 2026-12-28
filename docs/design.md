@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 9.
+Done: blocks 1 to 9, and 10a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -292,13 +292,13 @@ index on people(age):   ... | 29, rowid 7 | 30, rowid 2 | 30, rowid 9 | 31, rowi
 
 | File | Owns |
 |---|---|
-| `src/exec/access.blood` | All ways to read one table, and `choose_access`, which picks one |
+| `src/exec/access.blood` | All ways to read one table. `cost.blood` of block 10 picks one |
 | `src/exec/scan.blood`, `range.blood` | Reading a table or an index in the chosen way |
 | `tests/measure_indexes.py` | When an index is faster than a scan, and when it is slower |
 
 - **The scan gets its rows from an index** if a condition compares its first columns: `=`, `IS`, `IN`, `<`, `BETWEEN`. A join uses an index of the inner table in the same way.
 - **An index gives an order,** so a sort can go away. If the index has all the columns that a query needs, the table is not read.
-- **The choice is a fixed rule** without statistics: the rowid first, then a unique index with all columns equal, then the most equal columns. Block 10 replaces the rule by costs. Symptom until then: a query that finds half of the table gets slower with an index.
+- **The choice was a fixed rule** in this block: the rowid first, then a unique index with all columns equal, then the most equal columns. A query that found half of the table got slower with an index. Block 10 replaced the rule by costs.
 - **A query gives the same rows with and without an index.** The tests run both.
 - **`UPDATE` and `DELETE` change rows in rowid order,** whatever index found them. Otherwise `UPDATE t SET id = id - 1` could fail or not, depending on the index.
 - **Measured** on 1,000,000 rows: one row costs 8 pages with an index, and 10,055 without. An index that finds 1% of the rows is 4 times faster than a scan. At 5% it is slower, and at 50% 10 times slower, because each row costs a search in the table.
@@ -405,24 +405,35 @@ Question: how does a database choose the fastest way?
 
 ```text
 ANALYZE:   people: 1,000,000 rows.  index on age: about 12,500 rows for one age
-question:  WHERE age = 30           index: 12,500 searches in the table     scan: 10,055 pages     -> scan
-           WHERE email = 'x'        index: 1 search                         scan: 10,055 pages     -> index
+           a search costs 3 pages, one for each level of the tree
+question:  WHERE age = 30           index: 12,500 searches, 37,500 pages    scan: 10,055 pages     -> scan
+           WHERE email = 'x'        index: 1 search, about 6 pages          scan: 10,055 pages     -> index
 ```
 
 | File | Owns |
 |---|---|
 | `src/catalog/statistics.blood` | `ANALYZE`, and its numbers in SQLite's table `sqlite_stat1` |
-| `src/exec/cost.blood` | How many rows a step gives, and how many pages it reads: estimates |
+| `src/exec/cost.blood` | How many rows a step gives, and what it costs: estimates. It also picks the way to read a table |
 | `src/exec/order.blood` | The order in which tables are joined |
 | `src/exec/hash_join.blood` | A join that reads each side once |
 
+- **A plan never changes the rows,** only the time. Without `ORDER BY`, their order may change. Every query must give the same rows for every plan, also with wrong statistics, and the tests force plans to check it.
+
+### 10a: statistics and costs
+
 - **`ANALYZE`** counts rows, and for each index how many rows share the first values. It stores them as sqlite3 does, so both programs use the same numbers. Without `ANALYZE`, fixed guesses take their place, as in SQLite.
-- **The cost of a plan** is an estimate of the pages that it reads and the rows that it handles. It replaces the fixed rule of block 7.
+- **The cost of a plan** is the pages that it visits, plus 1/50 page for each row that it handles. It replaces the fixed rule of block 7.
+- **`sqlite_stat1` has rows, but no pages.** So planning goes down to one leaf page in the middle of each named table, and divides the rows by those of this page. This reads one page per level. Without statistics, it reads nothing.
+- **Reading the numbers is not a read of a concurrent transaction,** because they do not change the answer. Otherwise each `ANALYZE` would be a conflict for everybody.
+- **`EXPLAIN` shows the estimates.** `EXPLAIN ANALYZE` runs a query and shows the real rows next to them. It refuses changes. `INDEXED BY name` forces an index.
+- **Measured** with 250 random queries on 100,000 rows. If the values are even and `ANALYZE` counted them, 247 of the chosen plans read at most twice the pages of the best plan. With ranges and uneven values, it is 198.
+- **Not covered:** histograms, and columns that depend on each other, unless one index has both. Symptom: an estimate that is far too low, visible in `EXPLAIN ANALYZE`. The worst plan that the tests found read 8,832 times as many pages as the best one, for a query with several ranges. A correlated subquery counts as free, and `EXISTS` does not say that one row is enough.
+
+### 10b: join order and hash joins
+
 - **A hash join** reads the smaller side into a hash table in memory, and then looks up each row of the other side. It needs a condition with `=`. An index can still be better if one side is small.
 - **The order of tables:** with few tables, all useful orders are compared. With many, the next table is always the one that keeps the result smallest. Outer joins and `CROSS JOIN` keep their order, as in SQLite.
-- **`EXPLAIN` shows the estimates.** `EXPLAIN ANALYZE` runs the query and shows the real numbers next to them.
-- **A plan never changes the rows,** only the time. Without `ORDER BY`, their order may change. Every query must give the same rows for every plan, also with wrong statistics, and the tests force plans to check it.
-- **Not covered:** a hash table that does not fit in memory, histograms, merge joins, columns that depend on each other. Symptom of the last one: an estimate that is far too low, visible in `EXPLAIN ANALYZE`.
+- **Not covered:** a hash table that does not fit in memory, merge joins.
 
 ## Block 11: user-defined types
 

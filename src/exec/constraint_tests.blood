@@ -86,16 +86,16 @@ test "EXPLAIN shows the checks of a change" {
         defer db.close()
         let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY, name NOT NULL ON CONFLICT IGNORE, age CHECK (age > 0))")?
         let _ = run(mut db, "CREATE TABLE pets(owner INT NOT NULL REFERENCES people ON DELETE SET NULL) STRICT")?
-        assert run(mut db, "EXPLAIN INSERT INTO people VALUES (1, 'Ann', 30)")? == [
+        assert steps(mut db, "INSERT INTO people VALUES (1, 'Ann', 30)")? == [
             "insert into people", "|-- check: NOT NULL people.name, else IGNORE", "|-- check: CHECK age > 0, else ABORT", "|-- check: the rowid is free, else ABORT", "`-- 1 row without a table",
         ]
-        assert run(mut db, "EXPLAIN DELETE FROM people")? == [
+        assert steps(mut db, "DELETE FROM people")? == [
             "delete from people", "|-- check: rows of pets.owner that refer to the old rowid: ON DELETE SET NULL", "|-- check:     NOT NULL pets.owner, else ABORT",
             "|-- check:     pets is STRICT: each value has the type of its column, else ABORT", "|-- check:     pets.owner refers to a row of people, else ABORT at the end", "`-- scan people: all rows",
         ]
         // A change of the age moves no row, so the pets do not matter.
-        assert run(mut db, "EXPLAIN UPDATE people SET age = 5")? == ["update people", "|-- check: CHECK age > 0, else ABORT", "`-- scan people: all rows"]
-        assert run(mut db, "EXPLAIN UPDATE people SET name = 5")? == ["update people", "|-- check: NOT NULL people.name, else IGNORE", "`-- scan people: all rows"]
+        assert steps(mut db, "UPDATE people SET age = 5")? == ["update people", "|-- check: CHECK age > 0, else ABORT", "`-- scan people: all rows"]
+        assert steps(mut db, "UPDATE people SET name = 5")? == ["update people", "|-- check: NOT NULL people.name, else IGNORE", "`-- scan people: all rows"]
     }
 }
 

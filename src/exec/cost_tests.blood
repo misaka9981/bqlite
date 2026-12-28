@@ -1,0 +1,84 @@
+namespace bqlite
+
+test "EXPLAIN ANALYZE puts the real rows next to the estimated ones" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_spread(mut db)?
+        for sql in ["CREATE INDEX By_G ON spread(g)", "CREATE TABLE Few(x)", "INSERT INTO few VALUES (3), (3), (99)", "ANALYZE"] { let _ = run(mut db, sql)? }
+        // Each g has 200 rows. The numbers say that, but not that nobody has 99. Large and small letters do not matter in names.
+        assert run(mut db, "EXPLAIN ANALYZE SELECT id FROM few JOIN spread ON g = x WHERE x < 1000")? == [
+            "project id -- about 200 rows, really 400", "`-- join: for each row of the first input, run the second one -- about 200 rows, really 400",
+            "    |-- filter (x < 1000) -- about 1 row, really 3", "    |   `-- scan Few: all rows -- about 3 rows, really 3",
+            "    `-- filter (g = x) -- about 200 rows for each start, really 400 in 3 starts",
+            "        `-- scan spread: with the index By_G, without reading the table, only where (g = x) -- about 200 rows for each start, really 400 in 3 starts",
+            "pages used: 7, read from the file: 0",
+        ]
+        // Without rows on the left, the right input never starts. LIMIT stops all steps below it.
+        let lines = run(mut db, "EXPLAIN ANALYZE SELECT word FROM few JOIN spread ON id = x WHERE x > 1000")?
+        assert lines[lines.len() - 2].ends_with("scan spread: all rows, only where (id = x) -- about 1 row, never started")
+        assert run(mut db, "EXPLAIN ANALYZE SELECT word FROM spread LIMIT 5")? == [
+            "limit 5 -- about 5 rows, really 5", "`-- project word -- about 5 rows, really 5", "    `-- scan spread: all rows -- about 5 rows, really 5", "pages used: 2, read from the file: 0",
+        ]
+        // The same steps without a run.
+        assert run(mut db, "EXPLAIN SELECT word FROM spread WHERE id = 7")? == ["project word -- about 1 row, cost 3", "`-- filter (id = 7) -- about 1 row, cost 3", "    `-- scan spread: only rowid 7 -- about 1 row, cost 3"]
+        assert why_not(mut db, "EXPLAIN ANALYZE DELETE FROM few")? != ""
+        assert run(mut db, "SELECT count(*) FROM few")? == ["3"]
+    }
+}
+
+test "the numbers of ANALYZE decide between a scan, an index, and a sort" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_spread(mut db)?
+        for sql in ["CREATE INDEX by_g ON spread(g)", "CREATE INDEX by_n ON spread(n)", "CREATE INDEX some ON spread(half) WHERE n < 8", "CREATE INDEX by_g_n ON spread(g, n)"] { let _ = run(mut db, sql)? }
+        // Without numbers, an index is taken to find few rows.
+        assert way(mut db, "SELECT word FROM spread WHERE g = 3")? == "with the index by_g_n, only where (g = 3)"
+        let _ = run(mut db, "ANALYZE")?
+        for (query, wanted, sorted) in [
+            // 200 rows through an index are 600 pages, and the table has 120.
+            ("word FROM spread WHERE g = 3", "all rows", false), ("word FROM spread WHERE n = 3", "with the index by_n, only where (n = 3)", false), ("word FROM spread WHERE g = 3 AND n = 13", "with the index by_g_n, only where (g = 3) AND (n = 13)", false),
+            ("word FROM spread WHERE n IN (1, 2, 3)", "with the index by_n, only where (n IN (1, 2, 3))", false), ("word FROM spread WHERE n IN (SELECT id FROM spread WHERE id < 90)", "with the index by_n, only where (n IN (SELECT id FROM spread WHERE (id < 90)))", false),
+            // An index that has all values is a small table.
+            ("count(*) FROM spread WHERE g = 3", "with the index by_g, without reading the table, only where (g = 3)", false), ("sum(n) FROM spread", "all entries of the index by_n, without reading the table", false),
+            // The index with a WHERE has only 8 entries.
+            ("word FROM spread WHERE n < 8", "all entries of the index some", false),
+            // Sorting all rows is cheaper than a search for each of them. For some rows, the order of the index is better.
+            ("word FROM spread ORDER BY n", "all rows", true), ("word FROM spread ORDER BY n LIMIT 5", "all entries of the index by_n", false), ("word FROM spread ORDER BY n LIMIT 900 OFFSET 5", "all rows", true), ("n FROM spread ORDER BY n", "all entries of the index by_n, without reading the table", false),
+            // In the order of n, the first row with a small id can come late. So this reads the few rows and sorts them.
+            ("word FROM spread WHERE id < 40 AND g = 3 ORDER BY n LIMIT 1", "rowids up to 39", true),
+            // Rowids go from 1 to the number of rows, so ranges of them are known.
+            ("word FROM spread WHERE id > 1990 AND g > 3", "rowids from 1991", false), ("word FROM spread WHERE id > 5 AND n > 1990", "with the index by_n, only where (n > 1990)", false),
+        ] {
+            let found = way(mut db, "SELECT $query")?
+            let has_sort = steps(mut db, "SELECT $query")?.any { line => line.contains("sort by") }
+            if found != wanted || has_sort != sorted { dbg("$query: $found, $has_sort") }
+            assert found == wanted
+            assert has_sort == sorted
+        }
+    }
+}
+
+test "INDEXED BY forces an index, or the statement is refused" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(a, b, c)", "CREATE INDEX a ON t(a)", "CREATE INDEX b ON t(b DESC)", "CREATE INDEX some ON t(c) WHERE b > 1", "CREATE TABLE u(x)", "CREATE INDEX x ON u(x)", "INSERT INTO t VALUES (1, 2, 3), (2, 1, 3), (3, 3, 1)", "INSERT INTO u VALUES (1), (3)"] { let _ = run(mut db, sql)? }
+        for (query, wanted, rows) in [
+            ("a FROM t INDEXED BY a WHERE a > 1 AND b = 3", "with the index a, only where (a > 1)", "3"), ("a FROM t INDEXED BY B WHERE a = 1", "all entries of the index b", "1"),
+            ("a FROM t INDEXED BY some WHERE b > 1", "all entries of the index some", "3 1"), ("a FROM t AS y INDEXED BY some WHERE b > 1 AND c = 3", "with the index some, only where (c = 3)", "1"),
+            ("a FROM t INDEXED BY b ORDER BY a", "all entries of the index b", "1 2 3"),
+        ] {
+            assert way(mut db, "SELECT $query")? == wanted
+            assert std.text.join(run(mut db, "SELECT $query")?, " ") == rows
+        }
+        // Only the condition of the join says that b is large enough.
+        assert run(mut db, "SELECT x, a FROM u JOIN t INDEXED BY some ON b > 1 AND x = a")? == ["1|1", "3|3"]
+        assert why_not(mut db, "SELECT a FROM t INDEXED BY some WHERE b > 0")? == "the index some cannot be used for this query, because it does not have all rows that the query needs"
+        for sql in ["SELECT a FROM t INDEXED BY gone", "UPDATE t INDEXED BY x SET a = 1", "DELETE FROM t INDEXED BY x"] { assert why_not(mut db, sql)?.starts_with("the table t has no index ") }
+        let _ = run(mut db, "UPDATE t INDEXED BY a SET c = 9 WHERE a = 2")?
+        let _ = run(mut db, "DELETE FROM t INDEXED BY b WHERE a = 1")?
+        assert run(mut db, "SELECT * FROM t NOT INDEXED")? == ["2|1|9", "3|3|1"]
+    }
+}

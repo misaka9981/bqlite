@@ -1,0 +1,231 @@
+namespace bqlite
+
+// ANALYZE counts the rows of the tables and writes a few numbers about them into the table `sqlite_stat1`. A query reads
+// them to estimate how many rows it will find. See src/exec/cost.blood. sqlite3 writes the same rows, and each program
+// uses those of the other one.
+//
+//   tbl      idx       stat
+//   people   by_age    1000000 12500       1,000,000 entries. On average, 12,500 of them have the same age.
+//   people   by_name   1000000 310 1       an index on (last, first). 310 have the same last name, and 1 has both names.
+//   cities   NULL      580                 a table without an index has only the number of its rows.
+//
+// The numbers do not follow later changes, and everybody may write other ones. So they can be wrong. A query then takes a
+// slower way, but its answer is the same.
+
+const STATISTICS_SQL: str = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+
+/// What ANALYZE counted, as far as a statement needs it. Names are in small letters.
+pub struct Statistics {
+    /// The numbers of `stat`, by the name of the index, or by the name of the table if there is no index.
+    counts: Map<str, Vec<f64>>,
+    /// The tables that have some numbers.
+    samples: Map<str, Sample>,
+}
+
+/// What the way from the root down to one leaf page says about a whole table. `sqlite_stat1` has rows, but no pages.
+@derive(Copy)
+struct Sample {
+    levels: f64,
+    /// The root has this many children, so the table has at least as many pages.
+    children: f64,
+    rows_in_leaf: f64,
+    overflow: f64,
+}
+
+/// How large a table is.
+@derive(Copy)
+pub struct Size {
+    pub rows: f64,
+    /// Without overflow pages.
+    pub pages: f64,
+    pub levels: f64,
+    /// The overflow pages of one row, on average.
+    pub overflow: f64,
+}
+
+// --- Reading the numbers ---
+
+fn Statistics.new() -> Statistics { Statistics { counts: Map.new(), samples: Map.new() } }
+
+/// Reads the numbers for the tables that a statement names. Without `sqlite_stat1`, this reads no page.
+/// If something is wrong with the numbers, the query must still run, so there are just fewer of them then.
+pub fn Catalog.read_statistics(mut catalog: Catalog, mut pager: Pager, statement: Statement) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if catalog.find_listed("table", "sqlite_stat1").is_none() { return }
+    // The plan does not change the answer. So this does not count as something that a concurrent transaction read.
+    let concurrent = std.mem.replace(mut pager.concurrent, false)
+    defer { pager.concurrent = concurrent }
+    // A name that stands there for another reason only costs a few pages.
+    let text = std.text.ascii_lower_str("$statement")
+    try {
+        let .Some(table) = catalog.statistics_table()? else { return }
+        let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+        while rows.next(mut pager, table.schema)? is .Some(row) {
+            let name = std.text.ascii_lower_str(text_or_empty(row.values[0]))
+            if name.is_empty() || !text.contains(name) { continue }
+            if !catalog.statistics.samples.contains(name) && catalog.find_listed("table", name) is .Some(listed) {
+                if catalog.sample(mut pager, listed)? is .Some(sample) { catalog.statistics.samples.insert(name.clone(), sample) }
+            }
+            let key = if row.values[1] is .Null { name } else { std.text.ascii_lower_str(text_or_empty(row.values[1])) }
+            catalog.statistics.counts.insert(key, counts_in(Affinity.Text.convert(row.values[2].clone())))
+        }
+    } catch { Refused { .. } => catalog.statistics = Statistics.new(), _ => ? }
+}
+
+/// The numbers at the start of `stat`. SQLite allows words after them, such as `unordered` or `sz=100`. bqlite does not use these.
+fn counts_in(stat: Value) -> Vec<f64> {
+    let counts: Vec<f64> = []
+    let .Text(text) = stat else { return counts }
+    for word in text.split(" ") {
+        if word.is_empty() || !(std.bytes.of_str(word).all { digit => std.text.is_ascii_digit(digit) }) { break }
+        counts.push(at_least_one(std.num.parse_f64(word) ?? 1.0))
+    }
+    counts
+}
+
+/// Goes down through the middle of the table, which reads one page per level. `None` if a page is damaged.
+fn Catalog.sample(catalog: Catalog, mut pager: Pager, listed: Listed) -> Option<Sample> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if listed.page < 1 || listed.page > catalog.page_count { return .None }
+    try {
+        let path: Vec<Step> = [open_root(mut pager, listed.page.to_u32(), false)?]
+        while !path[path.len() - 1].page.is_leaf() {
+            let child = open_child(mut pager, path, path[path.len() - 1].page.len() / 2)?
+            path.push(child)
+        }
+        let leaf = path[path.len() - 1].page
+        let overflow: u64 = 0
+        for i in 0..leaf.len() { overflow += leaf.cell(i)?.overflow_pages(pager.header.usable()) }
+        let rows = at_least_one(leaf.len().to_f64())
+        .Some(Sample { levels: path.len().to_f64(), children: if path.len() == 1 { 1.0 } else { path[0].page.len().to_f64() + 1.0 }, rows_in_leaf: rows, overflow: overflow.to_f64() / rows })
+    } catch { Refused { .. } => .None, _ => ? }
+}
+
+/// How large a table is, if ANALYZE counted its rows. An index with a WHERE does not have all of them.
+fn Statistics.size_of(statistics: Statistics, table: str, indexes: Vec<Index>) -> Option<Size> {
+    let name = std.text.ascii_lower_str(table)
+    let .Some(sample) = statistics.samples.get_cloned(name) else { return .None }
+    let counts = statistics.counts.get_cloned(name) ?? []
+    for index in indexes { if index.where.is_none() && !index.counts.is_empty() { counts = index.counts.clone() } }
+    if counts.is_empty() { return .None }
+    .Some(Size { rows: counts[0], pages: std.f64.max(counts[0] / sample.rows_in_leaf, sample.children), levels: sample.levels, overflow: sample.overflow })
+}
+
+/// Estimates are never 0, so everybody can divide by them. They are never so large that a product of them has no end.
+/// Something that is not a number becomes 1 too.
+pub fn at_least_one(n: f64) -> f64 { if n >= 1.0 { std.f64.min(n, MOST) } else { 1.0 } }
+
+const MOST: f64 = 1000000000000000.0
+
+// --- ANALYZE ---
+
+/// What an ANALYZE counts, and which old numbers it replaces.
+pub struct Analysis { tables: Vec<Table>, replaces: Replaces }
+
+enum Replaces { Everything, Table(str), Index(str) }
+
+/// Finds what `ANALYZE name` means: `main` is the whole database, then an index comes before a table.
+pub fn Catalog.analysis(catalog: Catalog, name: Option<Name>) -> Analysis fails { Refused } {
+    if name is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, "main") {
+        if catalog.find_listed("index", wanted.text) is .Some(index) { return Analysis { tables: [catalog.open(index.table)?], replaces: .Index(index.name) } }
+        let table = catalog.open(wanted.text)?
+        return Analysis { replaces: .Table(table.schema.name.clone()), tables: [table] }
+    }
+    Analysis { tables: [catalog.open(listed.name)? for listed in catalog.list if listed.kind == "table" && !is_reserved_name(listed.name)], replaces: .Everything }
+}
+
+/// Counts, and stores the numbers.
+pub fn Analysis.run(analysis: Analysis, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let found: Vec<Vec<Value>> = []
+    let catalog = read_catalog(mut pager)?
+    for table in analysis.tables {
+        let name = table.schema.name
+        if is_reserved_name(name) { continue }
+        for listed in catalog.list {
+            if listed.kind == "index" && std.text.eq_ignore_ascii_case(listed.table, name) && !(table.indexes.view_of().any { index => index.listed_at == listed.rowid }) {
+                fail Refused { reason: "bqlite cannot count the index ${listed.name} of $name, because it does not support this index. Run ANALYZE in sqlite3" }
+            }
+        }
+        // One index with all rows is enough to know how many rows the table has.
+        let needs_rows = true
+        for index in table.indexes {
+            if index.where.is_none() { needs_rows = false }
+            if analysis.replaces is .Index(only) && only != index.name { continue }
+            if index.count(mut pager)? is .Some(stat) { found.push([.Text(name.clone()), .Text(index.name.clone()), .Text(stat)]) }
+        }
+        if needs_rows && !(analysis.replaces is .Index(_)) {
+            let rows = table.tree.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+            let count: u64 = 0
+            while rows.next(mut pager)?.is_some() { count += 1 }
+            if count > 0 { found.push([.Text(name.clone()), .Null, .Text("$count")]) }
+        }
+    }
+    let statistics = catalog.statistics_table()?
+    if statistics.is_none() {
+        add_to_list(mut pager, "table", "sqlite_stat1", "sqlite_stat1", new_tree(mut pager, false)?, .Text(STATISTICS_SQL.clone()))?
+        count_schema_change(mut pager)?
+        statistics = read_catalog(mut pager)?.statistics_table()?
+    }
+    let .Some(table) = statistics else { return }
+    forget_statistics(mut pager, analysis.replaces)?
+    for values in move found {
+        let row = Row { rowid: table.next_rowid(mut pager)?, values }
+        let _ = table.insert(mut pager, row.clone())?
+        pager.note_row_change("sqlite_stat1", .None, .Some(row))
+    }
+}
+
+/// The text of `stat` for one index: the number of entries, and then for the first column, the first two columns, and so on,
+/// how many entries have the same values on average. `None` if there are no entries. But as in sqlite3, an index with a
+/// WHERE then has zeros, so that an empty one looks different from one that nobody counted.
+fn Index.count(index: Index, mut pager: Pager) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let columns = index.columns.len()
+    let entries = index.tree.entries(mut pager, Place { key: [], side: .Before }, Place { key: [], side: .After }, .Forward)?
+    let total: u64 = 0
+    // For the first column, the first two columns, and so on: how many different values they have. Equal ones stand together.
+    let different = Vec.filled<u64>(columns, 0)
+    let before: Option<Vec<Value>> = .None
+    while entries.next(mut pager)? is .Some(entry) {
+        let same: u64 = 0
+        if before is .Some(last) { while same < columns && compare_values(last[same], entry[same], index.tree.order[same].collation) == .Equal { same += 1 } }
+        for i in same..columns { different[i] += 1 }
+        total += 1
+        before = .Some(entry)
+    }
+    if total == 0 { return if index.where.is_some() { .Some("0${" 0".repeat(columns)}") } else { .None } }
+    .Some("$total${std.text.join([" ${average(total, count)}" for count in different], "")}")
+}
+
+/// `total / different`, rounded up. As in SQLite, 1.1 or less is still 1: almost all values differ.
+fn average(total: u64, different: u64) -> u64 {
+    let rounded = (total + different - 1) / different
+    if rounded == 2 && total * 10 <= different * 11 { 1 } else { rounded }
+}
+
+/// The table with the numbers. `None` if ANALYZE never ran. Refuses one that ANALYZE did not make.
+fn Catalog.statistics_table(catalog: Catalog) -> Option<Table> fails { Refused } {
+    let .Some(table) = catalog.find("sqlite_stat1")? else { return .None }
+    if [column.name.clone() for column in table.schema.columns] != ["tbl", "idx", "stat"] || !table.indexes.is_empty() { fail Refused { reason: "the table sqlite_stat1 does not have the columns tbl, idx, and stat of ANALYZE" } }
+    .Some(table)
+}
+
+/// Removes old numbers. A table or an index that is dropped must not leave any, because a new one can get the same name.
+/// Some builds of sqlite3 also keep examples of the rows in `sqlite_stat4`, which starts with the same two columns.
+fn forget_statistics(mut pager: Pager, of: Replaces) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let catalog = read_catalog(mut pager)?
+    for name in ["sqlite_stat1", "sqlite_stat4"] {
+        // What ANALYZE did not write is not used, so it can stay.
+        if catalog.find(name)? is .Some(table) && table.schema.columns.len() > 2 && table.schema.columns[0].name == "tbl" && table.indexes.is_empty() { table.forget(mut pager, of)? }
+    }
+}
+
+fn Table.forget(statistics: Table, mut pager: Pager, of: Replaces) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let old: Vec<Row> = []
+    let rows = statistics.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    while rows.next(mut pager, statistics.schema)? is .Some(row) {
+        let goes = match of { .Everything => true, .Table(name) => row.values[0] == .Text(name.clone()), .Index(name) => row.values[1] == .Text(name.clone()) }
+        if goes { old.push(row) }
+    }
+    for row in old {
+        let _ = statistics.delete(mut pager, row.rowid)?
+        pager.note_row_change(statistics.schema.name, .Some(row.clone()), .None)
+    }
+}
