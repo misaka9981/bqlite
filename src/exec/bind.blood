@@ -42,8 +42,41 @@ pub fn rule_for(left: Bound, right: Bound) -> Rule {
 
 pub fn Planner.bind_all(mut p: Planner, exprs: Vec<Expr>) -> Vec<Bound> fails { Refused } { [p.bind(e)? for e in exprs] }
 
+/// A thread has a stack of 8 MB. These many KB can be full of expressions and queries that are inside each other. The rest is for
+/// chains of operators and for what runs around the planner.
+const MOST_KB: u64 = 5500
+const BIND_KB: u64 = 20
+const SCOPE_KB: u64 = 60
+
 /// Finds the meaning of an expression in the current scope.
 pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
+    if expr is .Binary { op, left, right } { p.bind_binary(op, left, right, expr)? } else { p.bind_other(expr)? }
+}
+
+/// A chain such as `a OR b OR c` is one level deep for each part, and a statement can have 1000. So this must need little of the stack, and
+/// it is not a part of `bind_other`, which needs `BIND_KB` for each level.
+fn Planner.bind_binary(mut p: Planner, op: BinaryOp, left: Expr, right: Expr, expr: Expr) -> Bound fails { Refused } {
+    if op == .Is && p.is_truth(right) is .Some(truth) {
+        let value = p.bind_truth(left)?
+        return plain(.IsTruth { value: value.formula.clone(), truth }, [value])
+    }
+    let sides: Vec<Bound> = if op == .And || op == .Or { [p.bind_truth(left)?, p.bind_truth(right)?] } else { [p.bind(left)?, p.bind(right)?] }
+    let compares = op.compares()
+    if compares {
+        let _ = p.same_type(mut sides, expr)?
+    } else if op == .Concat {
+        sides = [sides[0].with_label(), sides[1].with_label()]
+    } else {
+        for side in sides { no_enum(side, expr)? }
+    }
+    let (a, b) = (sides[0].formula.clone(), sides[1].formula.clone())
+    plain(if compares { .Compare { op, left: a, right: b, rule: rule_for(sides[0], sides[1]) } } else { .Binary { op, left: a, right: b } }, sides)
+}
+
+fn Planner.bind_other(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
+    p.binds += 1
+    defer { p.binds -= 1 }
+    if p.binds * BIND_KB + p.scopes.len() * SCOPE_KB > MOST_KB { fail Refused { reason: "too many parts of an expression are nested inside each other. Split the statement" } }
     match expr {
         .Literal { value, at } => Bound { literal: at, ..plain(.Constant(value.clone()), []) },
         .Given(number) => plain(.Given(number), []),
@@ -64,23 +97,7 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             bound.declared = declared
             bound
         }
-        .Binary { op: .Is, left, right } if p.is_truth(right).is_some() => {
-            let value = p.bind_truth(left)?
-            plain(.IsTruth { value: value.formula.clone(), truth: p.is_truth(right) == .Some(true) }, [value])
-        }
-        .Binary { op, left, right } => {
-            let sides: Vec<Bound> = if op == .And || op == .Or { [p.bind_truth(left)?, p.bind_truth(right)?] } else { [p.bind(left)?, p.bind(right)?] }
-            let compares = op.compares()
-            if compares {
-                let _ = p.same_type(mut sides, expr)?
-            } else if op == .Concat {
-                sides = [sides[0].with_label(), sides[1].with_label()]
-            } else {
-                for side in sides { no_enum(side, expr)? }
-            }
-            let (left, right) = (sides[0].formula.clone(), sides[1].formula.clone())
-            plain(if compares { .Compare { op, left, right, rule: rule_for(sides[0], sides[1]) } } else { .Binary { op, left, right } }, sides)
-        }
+        .Binary { op, left, right } => p.bind_binary(op, left, right, expr)?,
         // SQLite turns these two into function calls with the pattern first.
         .Like { value, pattern, escape } => {
             let arguments: Vec<Bound> = [p.bind(pattern)?, p.bind(value)?]

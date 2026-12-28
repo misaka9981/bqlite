@@ -30,7 +30,7 @@ enum NameState {
 }
 
 /// How many queries can be open at once, one inside the other. The parser has a limit for one statement, but a view can read a view that
-/// reads a view. Each level needs up to 60 KB of the stack, and a thread has 8 MB. So enough is left for long expressions.
+/// reads a view. See also `MOST_KB`.
 const MOST_INSIDE: u64 = 64
 
 /// Opens the scope of a query.

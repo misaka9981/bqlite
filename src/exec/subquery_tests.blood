@@ -80,3 +80,20 @@ test "EXPLAIN shows the queries inside a query" {
         ]
     }
 }
+
+test "a long chain works, and parts that are too deep inside each other are refused before the stack is full" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"] { let _ = run(mut db, sql)? }
+        for (op, wanted) in [("+", "999"), (" OR ", "1"), (" AND ", "1"), (" = ", "1")] {
+            let chain = "a${std.text.repeat("${op}a", 998)}"
+            check_statements(mut db, [("SELECT $chain FROM t", wanted.clone()), ("SELECT count(*) FROM t WHERE $chain", "1")])?
+        }
+        for part in [" LIKE a", " COLLATE NOCASE", " BETWEEN 0 AND 1", " NOT IN (2)"] {
+            assert why_not(mut db, "SELECT a${std.text.repeat(part, 490)} FROM t")?.contains("nested inside each other")
+        }
+        let (open, close) = (std.text.repeat("CASE WHEN ", 60), std.text.repeat(" THEN 1 END", 60))
+        check_statements(mut db, [("SELECT ${open}a$close${std.text.repeat(" + a", 700)} FROM t", "701")])?
+    }
+}

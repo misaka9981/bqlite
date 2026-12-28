@@ -764,5 +764,6 @@ first part --> queue --> take one row out --> the row is part of the answer
 - **A name of `WITH` that is read twice runs once** and keeps its rows in memory. `NOT MATERIALIZED` changes this. A view is planned again at each place. Both are as in sqlite3.
 - **Only the queue is in memory.** Counting to a million takes no more than counting to ten. `UNION` also remembers every row that was there, and this ends the walk through a circle. `ORDER BY` in the recursive query says which row leaves the queue next, and does not sort the answer.
 - **A query in `FROM` that uses nothing of the outer row runs once,** even if the query around it runs again for each row. It keeps its rows until the file changes.
+- **The stack has a budget.** Planning calls itself for each part that is inside another one. A chain such as `a OR b OR c` may have 1000 parts, as in sqlite3. Queries and other expressions inside each other share 5.5 of the 8 MB, and what needs more is refused (`MOST_KB` in `src/exec/bind.blood`).
 - **Known differences from sqlite3:** at most 64 queries and views can be inside each other. sqlite3 3.54 gives wrong rows when the recursive table is on the right side of a `LEFT JOIN`.
 - **Not covered:** `CREATE TEMP VIEW`, triggers on views.

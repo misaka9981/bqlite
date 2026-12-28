@@ -77,9 +77,11 @@ pub struct Planner {
     views: Vec<str>,
     /// Whether a table of WITH may keep its rows for the whole statement. Not in RETURNING, which sees the changes so far.
     keeps_rows: bool,
+    /// How many calls of `bind_other` are open, one inside the other.
+    binds: u64,
 }
 
-pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true } }
+pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true, binds: 0 } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
 pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }

@@ -12,6 +12,8 @@ right ones, or random wrong ones, which may only change the plans. The script co
 
 Then bqlite answers twice more: with hash joins or loops wherever they are possible, and with random orders and joins.
 
+Expressions with a thousand parts must also have the right answer, or be refused.
+
 Run from the repository root: python3 -I tests/compare_queries.py [--full]
 """
 
@@ -390,12 +392,32 @@ def compare_answers(ours, seed, statements, answers, use_indexes, joins="", look
     return counts
 
 
+def check_deep(folder):
+    """A tall expression has the answer of sqlite3, or is refused. The process must not stop because its stack is full."""
+    parts = [" OR a", " + a", " || a", " = a", " LIKE a", " ISNULL", " COLLATE NOCASE", " NOT IN (1, 2)"]
+    nested = ["(SELECT " * 60 + "a" + ")" * 60, "CASE WHEN " * 240 + "a" + " THEN 1 END" * 240]
+    values = ["a" + part * n for part in parts for n in (99, 998)] + nested + [value + " + a" * 700 for value in nested]
+    views = [f"CREATE VIEW v{i} AS SELECT DISTINCT * FROM {f'v{i - 1}' if i else 't'}" for i in range(60)]
+    statements = ["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)", *views, *(sql for value in values for sql in (f"SELECT {value} FROM t", f"SELECT count(*) FROM v59 WHERE {value}"))]
+    ours, theirs = folder / "deep-ours.db", folder / "deep-sqlite.db"
+    sqlite = [part for part in SQLITE if part != "-bail"]
+    for db in (ours, theirs):
+        run([*sqlite, str(db)], ["VACUUM"])
+    (got, errors), (wanted, wrong) = run([programs.bqlite, "shell", str(ours)], statements), run([*sqlite, str(theirs)], statements)
+    check(len(wrong) <= 6, "sqlite3 refuses too many of the tall expressions", wrong)
+    for i, sql in enumerate(statements):
+        check(got[i] == wanted[i] or i in wrong or "nested inside each other" in errors.get(i, ""), "a tall expression", sql[:200], errors.get(i), got[i], wanted[i])
+    # Chains that programs write are not refused.
+    check(len(errors) <= 6, "too many tall expressions are refused", errors)
+
+
 def main():
     started = time.monotonic()
     rounds = 1000 if FULL else 100
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder, syncs=False)
+        check_deep(folder)
         counts = sum(programs.run_together([(compare, folder, seed) for seed in range(rounds)]), collections.Counter())
     check(counts["with rows"] > counts["statements"] / 2 and counts["refused by both"] < counts["statements"] / 10, "the queries are too boring", counts)
     check(counts["search in an index"] > counts["queries with indexes there"] / 10, "too few queries use an index", counts)
