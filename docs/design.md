@@ -30,6 +30,7 @@ Done: blocks 1 to 11.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
+12. Speed. 13. Many writers without errors. 14. Everyday SQL. 15. Full-text search. 16. Backup and restore. 17. Change notices and a job queue.
 
 ## Block 1: one-page file
 
@@ -473,3 +474,19 @@ SELECT * FROM shirts WHERE s > 'small' ORDER BY s;      -- medium comes before l
 - **Types change the answer, so reading them counts as a read** of a concurrent transaction, unlike the numbers of `ANALYZE`. A change of a type is a conflict for every concurrent transaction that writes in a file with types.
 - **Not covered:** types with several fields, operators and index methods of the user, `CASCADE`, `ALTER DOMAIN`, and `CAST` to a domain.
 - **Symptoms of the limits:** sqlite3 does not check the rules of a domain, and can write a number without a label. Then bqlite names the row and the repair. If sqlite3 drops `bqlite_types`, enum columns become plain integers. If a parent table with the wrong key type comes after its child, the error comes only at the first write.
+
+## Block 12: speed
+
+Question: where does the time go, and how can a database be faster than sqlite3?
+
+The goal: 100,000 INSERTs into a table with two indexes take at most as long as in sqlite3, also if one of the indexes is UNIQUE. At block 11 they take 10 times as long.
+
+- **Measure first.** Each part starts with a profile and ends with the same benchmark, `tests/measure_speed.py`. It checks the files with `PRAGMA integrity_check` and compares the rows and answers with those of sqlite3. A fast wrong answer is worth nothing.
+- **Nothing gets weaker for speed:** the same syncs, the same checks of damaged files, and the same results.
+
+| Part | What | Why it is slow at block 11 |
+|---|---|---|
+| 12a | A page is checked once, when it comes from the disk, and is changed in place. A split moves blocks of bytes | Each INSERT opens 12 pages, and each time all cells are checked. A split makes an object of every cell |
+| 12b | The prepared table is kept until the schema changes. Keys are compared with the bytes in the page. The tokenizer reads bytes | Each INSERT parses the CREATE statements again, and its own text three times |
+| 12c | New index entries wait in memory, and go into the index in order | Random entries touch a random page each. In order, one page takes many entries at once |
+| 12d | A query decodes only the columns that it needs, sorts small numbers instead of rows, and counts by page | Every scan makes a value of every column |
