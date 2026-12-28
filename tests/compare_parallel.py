@@ -1,4 +1,5 @@
-"""`bqlite parallel` from the outside: what it prints, what is left when it is killed, and whether sqlite3 gets its turn next to it.
+"""`bqlite parallel` from the outside: what it prints, what is left when it is killed, whether sqlite3 gets its turn next to it, and how
+long the log gets.
 Whether the results are right is the question of compare_transactions.py.
 
   python3 -I tests/compare_parallel.py [NUMBER OF KILLS]
@@ -119,7 +120,9 @@ def check_kills(folder, number, kills):
         files = write_files(db, [f".output {answer}\n" + "".join(KINDS[rng.choice(["concurrent", "alone"])].format(f"INSERT INTO t VALUES ({id}, '{'x' * rng.choice([1, 100, 3000])}')") + "\n.sessions\n" for id in rows) for answer, rows in zip(answers, ids)])
         for answer in answers:
             answer.write_text("")
-        process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, files)], stdout=subprocess.DEVNULL)
+        # Half of the time, the log starts again every few commits.
+        settings = programs.settings(db.name, log=rng.choice(["", "20"]))
+        process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, files)], stdout=subprocess.DEVNULL, env=settings)
         while not any(answer.stat().st_size for answer in answers) and process.poll() is None:
             time.sleep(0.001)
         time.sleep(rng.random() * 0.08)
@@ -157,15 +160,17 @@ def check_kills(folder, number, kills):
 
 def check_other_program(folder, name, has_log, kinds, transactions):
     """sqlite3 waits at most 5 seconds for the lock while the sessions write all the time, and everybody waits for everybody. The
-    sessions of bqlite have the kinds in turn. Returns what happened."""
+    sessions of bqlite have the kinds in turn. If there is a log, both programs start it again and again, also while sqlite3 reads.
+    Returns what happened."""
     db = new_file(folder, f"other-{name}.db", *(f"CREATE TABLE t{number}(x)" for number in range(WRITERS + 1)))
     if not has_log:
         programs.run_bqlite(db, "PRAGMA journal_mode = DELETE;")
     texts = ["".join(KINDS[kinds[number % len(kinds)]].format(f"INSERT INTO t{number} VALUES ({i})") + "\n" for i in range(transactions)) for number in range(1, WRITERS + 1)]
-    process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, write_files(db, texts))], stdout=subprocess.PIPE, text=True)
+    process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, write_files(db, texts))], stdout=subprocess.PIPE, text=True, env=programs.settings(db.name, log="20"))
     time.sleep(0.2)
-    other = sqlite3.connect(db, isolation_level=None, timeout=5)
+    other, reader = (sqlite3.connect(db, isolation_level=None, timeout=5) for _ in range(2))
     longest, turns = 0, 0
+    everything = "SELECT " + ", ".join(f"(SELECT count(*) FROM t{number})" for number in range(WRITERS + 1))
     while process.poll() is None:
         started = time.monotonic()
         try:
@@ -174,7 +179,14 @@ def check_other_program(folder, name, has_log, kinds, transactions):
             process.kill()
             check(False, f"sqlite3 did not get the lock in {time.monotonic() - started:.1f} seconds next to {name}", e)
         longest, turns = max(longest, time.monotonic() - started), turns + 1
+        if has_log:
+            reader.execute("BEGIN")
+            seen = reader.execute(everything).fetchall()
         time.sleep(0.3)
+        if has_log:
+            check(reader.execute(everything).fetchall() == seen, "what sqlite3 reads changes inside a transaction")
+            reader.execute("COMMIT")
+            other.execute(f"PRAGMA wal_checkpoint({['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE'][turns % 4]})").fetchall()
     answers = process.communicate()[0]
     # Only a transaction that began before a commit of sqlite3 can fail.
     known = "somebody else changed the file after"
@@ -185,8 +197,99 @@ def check_other_program(folder, name, has_log, kinds, transactions):
     check(rows == WRITERS * transactions - failed, "commits of bqlite are missing", rows, failed)
     check(other.execute("SELECT count(*) FROM t0").fetchone() == (turns,) and other.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "the commits of sqlite3 are not there")
     other.close()
+    reader.close()
     check(turns > 1, "sqlite3 tried only once")
     return f"next to {WRITERS} busy sessions with {name}, sqlite3 made {turns} commits and waited at most {longest:.1f} seconds"
+
+
+# --- The size of the log ---
+
+LOG_LIMIT = 16_000_000
+# Each of these changes the ten rows of its session, which are on ten pages.
+CHANGE = "UPDATE t SET n = n + 1 WHERE id BETWEEN {0}1 AND {0}9 + 1"
+READ = "SELECT sum(n) FROM t WHERE id < 25;"
+MIXES = {
+    "INSERT and UPDATE alone": ["alone"],
+    "BEGIN CONCURRENT": ["concurrent"],
+    "all kinds of transactions and short reads": ["concurrent", "alone", "immediate", "read", "alone", "concurrent", "read"],
+}
+
+
+def log_size(db):
+    try:
+        return db.with_name(db.name + "-wal").stat().st_size
+    except FileNotFoundError:  # No session has opened it yet, or the last one removed it.
+        return 0
+
+
+def start_writers(folder, name, kinds, transactions, first=""):
+    """A table of 3,000 bytes in each row, so each page has one. One session after another gets a kind. `first` is what session 1 does
+    before that. It can take seconds on a busy disk, so the others get more patience."""
+    db = new_file(folder, f"{name}.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, n, filler)", "CREATE TABLE added(x)", "CREATE TABLE big(id INTEGER PRIMARY KEY, filler)",
+                  *(f"INSERT INTO t VALUES ({id}, 0, '{'x' * 3000}')" for id in range(1, 91)))
+    texts, patience = [], "PRAGMA busy_timeout = 60000;\n" if first else ""
+    for number in range(WRITERS):
+        kind = kinds[number % len(kinds)]
+        change = KINDS.get(kind, READ).format(CHANGE.format(number or ""))
+        texts.append(patience + (first if number == 1 else "") + (change + "\n") * transactions)
+    process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, write_files(db, texts))], stdout=subprocess.PIPE, text=True)
+    return db, process
+
+
+def finish_writers(db, process, kinds, transactions, started):
+    """Waits for the end, and looks whether all commits are there. Returns the commits per second."""
+    answers = process.communicate()[0]
+    seconds = time.monotonic() - started
+    check(process.returncode == 0 and "error" not in answers, "a transaction was refused because the log is long", [line for line in answers.splitlines() if "error" in line][:3])
+    writers = [number for number in range(WRITERS) if kinds[number % len(kinds)] != "read"]
+    check(programs.sqlite(db, "SELECT DISTINCT n FROM t WHERE n > 0; SELECT count(*) FROM t WHERE n > 0; PRAGMA integrity_check;") == [str(transactions), str(10 * len(writers)), "ok"], "commits are missing")
+    return len(writers) * transactions / seconds
+
+
+def check_log_size(folder, name):
+    """The sessions never pause, and the log stays below the limit all the time."""
+    kinds, transactions = MIXES[name], 250
+    started = time.monotonic()
+    db, process = start_writers(folder, f"size-{len(name)}", kinds, transactions)
+    largest = 0
+    while process.poll() is None:
+        largest = max(largest, log_size(db))
+        check(largest < LOG_LIMIT, f"the log is too long next to {WRITERS} sessions with {name}", largest)
+        time.sleep(0.002)
+    speed = finish_writers(db, process, kinds, transactions, started)
+    return f"{WRITERS} sessions with {name}: the log had at most {largest / 1e6:.1f} MB, and there were {speed:,.0f} commits per second"
+
+
+def wait_for_size(db, process, is_right, what):
+    started = time.monotonic()
+    while not is_right(size := log_size(db)):
+        check(process.poll() is None, f"the sessions were done before the log was {what}", size)
+        time.sleep(0.002)
+    return time.monotonic() - started
+
+
+def check_long_log(folder, reads):
+    """A long read of sqlite3, or one large transaction, may make the log longer than the limit. When it is over, the file is small
+    again before the sessions are done. On a busy disk that can take seconds, because all pages must be copied first."""
+    kinds, transactions = MIXES["all kinds of transactions and short reads"], 500
+    name = "a long read" if reads else "a large transaction"
+    # 6,000 rows of 3,000 bytes, one on each page.
+    large = "BEGIN IMMEDIATE;\nINSERT INTO big SELECT NULL, a.filler FROM t a, t b LIMIT 6000;\nCOMMIT;\n"
+    started = time.monotonic()
+    db, process = start_writers(folder, "read" if reads else "large", kinds, transactions, "" if reads else large)
+    if reads:
+        reader = sqlite3.connect(db, isolation_level=None)
+        reader.execute("BEGIN")
+        seen = reader.execute("SELECT * FROM t").fetchall()
+    wait_for_size(db, process, lambda size: size > LOG_LIMIT, f"long next to {name}")
+    if reads:
+        check(reader.execute("SELECT * FROM t").fetchall() == seen, "a long read lost its snapshot")
+        reader.execute("COMMIT")
+    seconds = wait_for_size(db, process, lambda size: size < LOG_LIMIT, f"small again after {name}")
+    if reads:
+        reader.close()
+    finish_writers(db, process, kinds, transactions, started)
+    return f"after {name}, the log was below {LOG_LIMIT / 1e6:.0f} MB again in {seconds:.2f} seconds"
 
 
 def main():
@@ -199,6 +302,9 @@ def main():
             (check_other_program, folder, "BEGIN CONCURRENT", True, ["concurrent"], 350),
             (check_other_program, folder, "all kinds of transactions", True, ["concurrent", "alone", "immediate"], 120),
             (check_other_program, folder, "a journal", False, ["alone", "immediate"], 25),
+            *((check_log_size, folder, name) for name in MIXES),
+            (check_long_log, folder, True),
+            (check_long_log, folder, False),
         ]
         jobs = [*others, (check_output, folder), *((check_closing, folder, number) for number in range(2))]
         done = run_together([*jobs, *((check_kills, folder, number, KILLS_OF_ONE_FILE) for number in range(kills // KILLS_OF_ONE_FILE))])

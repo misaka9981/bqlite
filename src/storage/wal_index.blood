@@ -126,6 +126,37 @@ fn WalIndex.mark(index: WalIndex, i: u64) -> u32 needs { std.sys.Fs } fails { st
 /// Only with the lock of this mark, taken alone.
 fn WalIndex.set_mark(index: WalIndex, i: u64, frames: u32) needs { std.sys.Fs } fails { std.sys.IoError } { index.set_number(MARKS + 4 * i, frames)? }
 
+/// Shares a mark for a reader who looks at the first `frames` frames. Returns `None` if another program moved the mark at the same
+/// moment. The caller must look again whether the frames that it wants are still there.
+fn WalIndex.take_mark(index: WalIndex, frames: u64) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let best: u64 = 0
+    let marked: u32 = 0
+    // The mark that is nearest. A lower one is right too, but it holds up the checkpoints.
+    for i in 1..MARK_COUNT {
+        let mark = index.mark(i)?
+        if mark.to_u64() <= frames && (best == 0 || mark > marked) {
+            best = i
+            marked = mark
+        }
+    }
+    if best == 0 || marked.to_u64() < frames {
+        // Move a mark that nobody uses.
+        for i in 1..MARK_COUNT {
+            if index.lock(READ_LOCKS + i, 1)? {
+                index.set_mark(i, frames.to_u32())?
+                index.unlock(READ_LOCKS + i, 1)
+                best = i
+                marked = frames.to_u32()
+                break
+            }
+        }
+    }
+    if best == 0 || !index.share(READ_LOCKS + best)? { return .None }
+    if index.mark(best)? == marked { return .Some(best) }
+    index.unlock(READ_LOCKS + best, 1)
+    .None
+}
+
 /// The newest state, or `None` if the two headers differ or their sum is wrong. Then another program writes them now,
 /// or it stopped while it did.
 fn WalIndex.snapshot(index: WalIndex) -> Option<Snapshot> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {

@@ -259,6 +259,68 @@ test "a commit while somebody else writes is refused, and the transaction stays 
     }
 }
 
+priv fn begin_with_note(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.begin_concurrent()?
+    let _ = run(mut p, "INSERT INTO notes VALUES (1)")?
+}
+
+test "a commit that waited for too long goes on with its snapshot, or says that it is gone" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        two.a.busy_timeout = 1
+        // While b writes for a long time, a tries it twice. Then b is done, and touched nothing that a read.
+        begin_with_note(mut two.a)?
+        two.b.begin_to_write()?
+        let _ = run(mut two.b, "UPDATE people SET age = 51 WHERE id = 9")?
+        for _ in 0..2 { assert why_no_commit(mut two.a)?.contains("is changing the file") }
+        two.b.commit()?
+        assert why_no_commit(mut two.a)? == ""
+        // The same, but another commit came before. Session a still sees the rows from before it.
+        begin_with_note(mut two.a)?
+        commit_alone(mut two.b, ["UPDATE people SET age = 52 WHERE id = 9"])?
+        two.b.begin_to_write()?
+        assert why_no_commit(mut two.a)?.contains("is changing the file")
+        assert run(mut two.a, "SELECT age FROM people WHERE id = 9")? == ["51"]
+        two.b.rollback()
+        assert two.b.checkpoint(.Full)?.busy
+        assert run(mut two.a, "SELECT age FROM people WHERE id = 1")? == ["30"]
+        two.a.rollback()
+        // A checkpoint that copied exactly what a saw takes nothing away. The reader keeps the log from starting again.
+        let reader = Pager.open(SCHOOL)?
+        defer reader.close()
+        begin_with_note(mut two.a)?
+        reader.begin()?
+        two.a.wal.stop_reading()
+        let _ = two.b.checkpoint(.Passive)?
+        commit_alone(mut two.b, ["UPDATE people SET age = 55 WHERE id = 9"])?
+        two.b.begin_to_write()?
+        assert why_no_commit(mut two.a)?.contains("is changing the file")
+        assert run(mut two.a, "SELECT age FROM people WHERE id = 9")? == ["52"]
+        two.b.rollback()
+        reader.rollback()
+        two.a.rollback()
+        // Here, a checkpoint comes while a waits without its mark.
+        begin_with_note(mut two.a)?
+        two.a.wal.stop_reading()
+        commit_alone(mut two.b, ["UPDATE people SET age = 53 WHERE id = 9"])?
+        let _ = two.b.checkpoint(.Passive)?
+        two.b.begin_to_write()?
+        let reason = why_no_commit(mut two.a)?
+        assert reason.contains("does not exist any more") && reason.contains("Please try again")
+        assert !two.a.in_transaction()
+        two.b.rollback()
+        // Then the name of an index is gone too, but not the reason.
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "INSERT INTO notes SELECT count(*) FROM people WHERE age > 52")?
+        two.a.wal.stop_reading()
+        commit_alone(mut two.b, ["UPDATE people SET age = 54 WHERE id = 1"])?
+        let _ = two.b.checkpoint(.Passive)?
+        assert why_no_commit(mut two.a)?.contains("had read the entries after (52) of an index of people before")
+        assert rows_now(mut two.b, "SELECT x FROM notes")? == ["1"]
+    }
+}
+
 test "a commit of another program is a conflict for everybody" {
     provide { std.sys.MemFs } {
         let two = two_sessions()?

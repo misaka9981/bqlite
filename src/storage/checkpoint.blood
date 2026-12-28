@@ -23,14 +23,16 @@ pub fn Pager.checkpoint(mut p: Pager, mode: CheckpointMode) -> CheckpointResult 
     p.begin()?
     p.rollback()
     if !p.wal.is_open() { return CheckpointResult { busy: false, frames: .None } }
-    p.copy_log(mode)?
+    if mode == .Passive { return p.copy_log(mode, Patience.new(0))? }
+    defer p.leave_turn()
+    p.copy_log(mode, p.patience())?
 }
 
-/// The checkpoint itself. This program may not be inside a transaction: its own locks would not stop it.
-fn Pager.copy_log(mut p: Pager, mode: CheckpointMode) -> CheckpointResult needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+/// The checkpoint itself. This session may not read or write with the log now: its own locks would not stop it. All modes but
+/// `Passive` take the turn of this session and keep it.
+fn Pager.copy_log(mut p: Pager, mode: CheckpointMode, most: Patience) -> CheckpointResult needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.wal.mark is .None && !p.wal.writes {
     let stopped = CheckpointResult { busy: true, frames: .None }
-    let patience = if mode == .Passive { Patience.new(0) } else { p.patience() }
-    defer if mode != .Passive { p.leave_turn() }
+    let patience = most
     defer p.wal.stop()
     while !p.wal.index()?.lock(CHECKPOINT_LOCK, 1)? { if !patience.pause() { return stopped } }
     // If somebody writes until the time is over, the other modes do only what `Passive` does.
@@ -44,7 +46,7 @@ fn Pager.copy_log(mut p: Pager, mode: CheckpointMode) -> CheckpointResult needs 
     if mode == .Full { return CheckpointResult { busy: false, frames: .Some((now.frames, copied)) } }
     // Without readers in the log, the next commit starts it again.
     while !p.wal.index()?.lock(READ_LOCKS + 1, MARK_COUNT - 1)? {
-        if !p.pause_for_readers(mut patience) { return CheckpointResult { busy: true, frames: .Some((now.frames, copied)) } }
+        if !patience.pause() { return CheckpointResult { busy: true, frames: .Some((now.frames, copied)) } }
     }
     if mode == .Restart { return CheckpointResult { busy: false, frames: .Some((now.frames, copied)) } }
     let _ = p.wal.index()?.start_again(now)?
@@ -59,13 +61,6 @@ fn Pager.keep_writers_away(p: Pager, mut patience: Patience) -> bool needs { std
     true
 }
 
-/// Sleeps before a checkpoint asks again for what readers hold. Returns false if it must go on without that.
-fn Pager.pause_for_readers(p: Pager, mut patience: Patience) -> bool {
-    // A COMMIT after BEGIN CONCURRENT is a reader too. If it stands in line behind this checkpoint, each would wait for the other.
-    let commit_waits = std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.line.view_linear().any { waiter => waiter.want == .Commit } }
-    !commit_waits && patience.pause()
-}
-
 /// Copies the frames that every reader may see already. The log keeps them until it starts again, so doing this again
 /// after a power loss gives the same file. Needs the checkpoint lock.
 fn Pager.copy_frames(mut p: Pager, now: Snapshot, mut patience: Patience) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -74,7 +69,7 @@ fn Pager.copy_frames(mut p: Pager, now: Snapshot, mut patience: Patience) needs 
     let end = p.last_safe_frame(now.frames, mut patience)?
     if copied >= end { return }
     // Readers with mark 0 read only the database file, so it may not change under them.
-    while !p.wal.index()?.lock(READ_LOCKS, 1)? { if !p.pause_for_readers(mut patience) { return } }
+    while !p.wal.index()?.lock(READ_LOCKS, 1)? { if !patience.pause() { return } }
     // Since `now` was read, another program can have found that everything is copied, and started the log again. Then the
     // frames that this function wants to copy are gone. From here on nobody can do that, because it needs mark 0.
     // SQLite did not look again until 2026, and could lose a commit: https://sqlite.org/wal.html, "The WAL-Reset Bug".
@@ -114,7 +109,7 @@ fn Pager.last_safe_frame(p: Pager, frames: u64, mut patience: Patience) -> u64 n
         let mark = index.mark(i)?
         if mark.to_u64() >= end { continue }
         let free = index.lock(READ_LOCKS + i, 1)?
-        while !free && p.pause_for_readers(mut patience) { free = index.lock(READ_LOCKS + i, 1)? }
+        while !free && patience.pause() { free = index.lock(READ_LOCKS + i, 1)? }
         if free {
             index.set_mark(i, if i == 1 { end.to_u32() } else { UNUSED_MARK })?
             index.unlock(READ_LOCKS + i, 1)
@@ -124,6 +119,40 @@ fn Pager.last_safe_frame(p: Pager, frames: u64, mut patience: Patience) -> u64 n
         }
     }
     end
+}
+
+// --- A log that stays short ---
+
+/// After a commit, when the log has this many frames. The log can start again only when all of it is in the database file, nobody reads
+/// it, and no commit in it waits for its sync. Among many writers, there is always such a commit. So if the log is long,
+///
+///   1. one session copies the log, while the others go on,
+///   2. the group of writers ends: nobody new gets in, and the commits in it get their answers,
+///   3. the next session that has the turn copies the little that is new, and its commit starts the log again: see `finish_log`.
+///
+/// If a reader stops the copy, 2 and 3 would bring nothing. Then the log grows until this reader is done. The commit is safe already. If
+/// something fails here, the log stays as it is, and the next commit tries again.
+fn Pager.shorten_log(mut p: Pager, frames: u64) needs { std.sys.Fs } {
+    if frames < p.wal.many { return }
+    let _ = try {
+        if p.copy_log(.Passive, Patience.new(0))?.frames is .Some((all, copied)) && all < copied + p.wal.many {
+            std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.end_group() }
+        }
+        true
+    } catch { std.sys.IoError { .. } | Refused { .. } => false }
+}
+
+/// How many milliseconds `finish_log` waits for readers.
+const WAIT_FOR_READERS: u64 = 50
+
+/// If the group ended because the log is long, this copies the rest of the log, and waits a moment for those who still read it.
+/// Whoever begins to read after that needs only the database file. The session must have the turn.
+fn Pager.finish_log(mut p: Pager) needs { std.sys.Fs } requires p.wal.mark is .None && !p.wal.writes {
+    let session = p.session
+    if !p.wal.is_open() || !(std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.must_finish_log(session) }) { return }
+    let patience = Patience.new(std.num.min(p.busy_timeout, WAIT_FOR_READERS))
+    let done = try { !p.copy_log(.Restart, patience)?.busy } catch { std.sys.IoError { .. } | Refused { .. } => false }
+    std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.log_finished(done) }
 }
 
 /// Copies the whole log into the file and deletes it, if no other program has the file open. Otherwise this is refused,
@@ -152,6 +181,6 @@ fn Pager.remove_log_if_last(mut p: Pager, mut group: Group) needs { std.sys.Fs }
     group.close_index()
     errdefer { exclusive_to_shared(p.file) ?? () }
     if !lock_exclusive(p.file)? { fail Refused { reason: FILE_IN_USE } }
-    if p.copy_log(.Passive)?.frames is .Some((frames, copied)) && frames == copied { return p.wal.delete()? }
+    if p.copy_log(.Passive, Patience.new(0))?.frames is .Some((frames, copied)) && frames == copied { return p.wal.delete()? }
     fail Refused { reason: FILE_IN_USE }
 }

@@ -358,7 +358,8 @@ test "a checkpoint that waits for readers does not stop the commit of such a rea
             let since = std.perf.now_ns()
             assert commit_error(mut reader) == ""
             assert std.perf.now_ns() - since < LONG_TIMEOUT * 1000000 / 2
-            assert std.tasks.Task.join_ok(move checkpoint)
+            // The reader needs nothing from the log since its COMMIT stands in line. So the checkpoint can end its work.
+            assert !std.tasks.Task.join_ok(move checkpoint)
         }
         assert visits(database)? == ["2", "1"]
     }
@@ -404,6 +405,36 @@ test "statements and commits share a lock, one after another, and only if nobody
     assert turns.shown() == "7:"
     turns.leave(7)
     assert turns.shown() == ":"
+}
+
+test "a long log ends the group, and the next one starts the log again" {
+    let turns = Turns.new()
+    defer turns.close()
+    turns.ask(1, .Commit)
+    turns.open_group()
+    turns.end_group()
+    // Session 1 came before the log was long. Others in the group can still write to it.
+    assert !turns.must_finish_log(1)
+    turns.ask(2, .Statement)
+    turns.ask(3, .Commit)
+    turns.leave(1)
+    // Those in the group still wait for their sync, so the log cannot start again yet.
+    assert turns.shown() == "group: 2 3"
+    assert !turns.must_finish_log(2)
+    turns.close_group()
+    assert turns.shown() == "2: 3"
+    assert turns.must_finish_log(2) && !turns.must_finish_log(3)
+    // A reader was in the way. So the next group is not disturbed for a while.
+    turns.log_finished(false)
+    turns.open_group()
+    turns.end_group()
+    turns.leave(2)
+    assert turns.shown() == "group 3:"
+    turns.log_stayed_long -= LOG_PAUSE_NS
+    turns.end_group()
+    turns.leave(3)
+    turns.ask(4, .Statement)
+    assert turns.shown() == "group: 4"
 }
 
 test "after two busy seconds, the lock stays free for a moment" {

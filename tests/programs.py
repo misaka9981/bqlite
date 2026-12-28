@@ -99,12 +99,13 @@ def for_bqlite(sql, always=False):
     return re.sub(r"\bBEGIN;", "BEGIN CONCURRENT;", sql) if always or CONCURRENT else sql
 
 
-def settings(name, joins=""):
+def settings(name, joins="", log=""):
     """The environment for bqlite, with the settings that may change no answer. `joins` says how to join: see TestJoins in
     src/exec/order.blood. In half of the runs, only so few new entries of indexes may wait that they go into their pages in the
-    middle of a statement: see src/storage/waiting.blood. The same name always gives the same settings."""
+    middle of a statement: see src/storage/waiting.blood. With `log`, the log starts again after so many frames instead of 1,000: see
+    `Pager.shorten_log`. The same name always gives the same settings."""
     few = ["", "", "", "1", "2", "7"][zlib.crc32(name.encode()) % 6]
-    return {"BQLITE_TEST_WAITING": few, **os.environ, "BQLITE_TEST_JOINS": joins}
+    return {"BQLITE_TEST_WAITING": few, "BQLITE_TEST_LOG": log, **os.environ, "BQLITE_TEST_JOINS": joins}
 
 
 def unit_test_files(folder, variable, test):
@@ -200,11 +201,11 @@ def both(db, sql):
 class Session:
     """A program that stays open, so that its transaction does too."""
 
-    def __init__(self, db, command, ask, end, translate=str, joins=""):
+    def __init__(self, db, command, ask, end, translate=str, joins="", log=""):
         """After each answer, the line `ask` makes the program print something that matches `end`. It must not read the file,
         because that would start a transaction after BEGIN."""
         self.ask, self.end, self.translate = ask, re.compile(end), translate
-        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=settings(db.name, joins))
+        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=settings(db.name, joins, log))
 
     def run(self, sql):
         """Runs SQL and returns what the program printed for it, errors too."""
@@ -249,8 +250,8 @@ def sqlite_session(db):
     return Session(db, [arg for arg in SQLITE if arg != "-bail"], ".print end of answer", rb"end of answer\n$")
 
 
-def bqlite_session(db, joins=""):
-    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite, joins)
+def bqlite_session(db, joins="", log=""):
+    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite, joins, log)
 
 
 def with_statistics(seed, statements):

@@ -17,17 +17,19 @@ namespace bqlite
 //
 // Why nobody waits forever:
 //
-//   1. Who stands in line has no lock on the file, because it did not begin yet. There are two exceptions. A checkpoint has the
-//      lock for checkpoints, and nobody in line and nobody who has the turn waits for that one. A COMMIT after BEGIN CONCURRENT
-//      still has its snapshot, like a reader. Only a checkpoint waits for such readers, and it stops when one stands in line.
+//   1. Who stands in line has no lock on the file, because it did not begin yet, or because it gave its mark back: a COMMIT after
+//      BEGIN CONCURRENT. There is one exception. A checkpoint has the lock for checkpoints. Nobody in line waits for that one, and
+//      who has the turn waits at most a second.
 //   2. Who has the turn waits for another program, for readers, or for the end of a break. A reader never waits for the turn:
-//      what it wants to write is refused at once. A break is over after 200 ms, and all other waits end with busy_timeout.
-//      A statement in the group waits for nobody while it has the turn. It can only take long.
+//      what it wants to write is refused at once. A break is over after 200 ms, and the wait for the readers of a long log after
+//      50 ms. All other waits end with busy_timeout. A statement in the group waits for nobody while it has the turn. It can only
+//      take long.
 //   3. Who waits for a sync has no turn any more. One of those that wait does the sync, and it needs nobody else for that, also
 //      not the statement that runs meanwhile. So each commit in the group gets its answer.
 //   4. The group gives the lock back as soon as nobody has the turn and all its commits have their answers. If somebody stands in line
 //      who cannot share it, like BEGIN IMMEDIATE or a checkpoint, nobody behind it gets into the group. So with 3, the group
-//      ends after the statement that runs now and one or two syncs. For another program, a break does the same.
+//      ends after the statement that runs now and one or two syncs. For another program, a break does the same, and so does a
+//      long log.
 //   5. Nobody sleeps while it holds one of the mutexes in `Common`.
 
 /// What a session wants to do in its turn.
@@ -54,6 +56,9 @@ struct Turns {
     /// Since when the lock was never free for long, and when the last turn ended.
     busy_since: u64,
     free_since: u64,
+    /// Whether the group must end so that the log can start again, and when that did not work the last time.
+    log_is_long: bool,
+    log_stayed_long: u64,
 }
 
 /// A session that waits, by its number.
@@ -64,7 +69,7 @@ fn InLine.release(move waiter: InLine) {
     std.sync.Shared.release(move turn_came)
 }
 
-fn Turns.new() -> Turns { Turns { now: .None, group: false, line: Vec.new_linear<InLine>(), busy_since: 0, free_since: 0 } }
+fn Turns.new() -> Turns { Turns { now: .None, group: false, line: Vec.new_linear<InLine>(), busy_since: 0, free_since: 0, log_is_long: false, log_stayed_long: 0 } }
 
 fn Turns.close(move turns: Turns) {
     let Turns { line, .. } = move turns
@@ -80,7 +85,7 @@ fn Turns.take_if_free(mut turns: Turns, session: u64, want: Want) -> bool {
 
 /// Gives the turn to the session. Returns false if somebody else has it, or if the group has the lock and this one cannot share it.
 fn Turns.let_in_one(mut turns: Turns, session: u64, want: Want) -> bool {
-    if turns.now.is_some() || turns.group && (!want.shares() || turns.needs_break()) { return false }
+    if turns.now.is_some() || turns.group && (!want.shares() || turns.log_is_long || turns.needs_break()) { return false }
     let now = std.perf.now_ns()
     if !turns.group && now - turns.free_since >= BREAK_NS { turns.busy_since = now }
     turns.now = .Some(session)
@@ -147,6 +152,23 @@ fn Turns.break_left(mut turns: Turns, session: u64) -> u64 {
     if now - turns.free_since < BREAK_NS { return BREAK_NS - (now - turns.free_since) }
     turns.busy_since = now
     0
+}
+
+// --- A log that must start again ---
+
+/// If readers did not let the log start again, nobody tries it again for half a second. Otherwise the writers would wait for them
+/// again and again.
+const LOG_PAUSE_NS: u64 = 500000000
+
+/// Nobody new gets into the group, so that it ends. See `Pager.shorten_log`.
+fn Turns.end_group(mut turns: Turns) { if std.perf.now_ns() - turns.log_stayed_long >= LOG_PAUSE_NS { turns.log_is_long = true } }
+
+/// Whether this session, whose turn it is, must finish the log now. In a group, somebody else could still write to it.
+fn Turns.must_finish_log(turns: Turns, session: u64) -> bool { turns.log_is_long && !turns.group && turns.now == .Some(session) }
+
+fn Turns.log_finished(mut turns: Turns, done: bool) {
+    turns.log_is_long = false
+    if !done { turns.log_stayed_long = std.perf.now_ns() }
 }
 
 // --- The side of a session ---

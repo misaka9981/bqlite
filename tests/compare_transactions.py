@@ -21,6 +21,7 @@ commit it saw, which one it made, and how many commits its sync saved. This is e
 import collections
 import concurrent.futures
 import contextlib
+import os
 import pathlib
 import random
 import re
@@ -300,15 +301,25 @@ class History:
         self.rng = random.Random(f"transactions {seed}")
         # How a query joins decides which pages it reads, and so what bqlite writes down.
         self.joins = ["", "loops", "hashes", str(seed)][seed % 4]
+        # In most histories, the log starts again and again, also while transactions are open.
+        self.short_log = ["", "1", "4", "12"][seed // 4 % 4]
         self.generator = Generator(self.rng)
         # The commits so far, one after another.
         self.serial = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self.serial.execute("PRAGMA foreign_keys = ON")
-        self.other = None
+        self.other, self.index = None, None
         self.open = {}
         self.now = 1  # The current session of the shell.
         self.commits = {}  # The transaction of each commit, by its number.
         self.last = 0
+
+    def log_state(self):
+        """How many commits the index of the log counts, and the salt of the log. Each new start of the log has another salt."""
+        while True:
+            # The state is there twice. If the two differ, somebody writes it now.
+            state = os.pread(self.index.fileno(), 96, 0)
+            if state[:48] == state[48:]:
+                return int.from_bytes(state[8:12], "little"), state[32:36]
 
     def fail(self, what, *details):
         file = pathlib.Path(tempfile.gettempdir(), f"bqlite-history-{self.seed}.sql")
@@ -319,6 +330,9 @@ class History:
         if session != self.now:
             text, self.now = f".session {session}\n{text}", session
         answer = self.shell.run(text)
+        if self.index and (salt := self.log_state()[1]) != self.salt:
+            self.seen["the log started again beside an open concurrent transaction"] += any(open.kind == "BEGIN CONCURRENT" and open.twin for open in self.open.values())
+            self.salt = salt
         self.log += [text, *(f"-- {line}" for line in answer.splitlines())]
         return answer
 
@@ -326,7 +340,7 @@ class History:
         """The same random tables for both programs. The shell stays open as long as this history lasts."""
         programs.create(self.path)
         programs.use_wal(self.path, always=True)
-        self.shell = programs.bqlite_session(self.path, self.joins)
+        self.shell = programs.bqlite_session(self.path, self.joins, self.short_log)
         self.shell.run(".nullvalue NULL")
         schema = list(self.generator.schema())
         for sql in schema:
@@ -340,6 +354,10 @@ class History:
             self.serial.execute(sql)
         self.say(1, "".join(f"{sql};\n" for sql in ["BEGIN", *(sql for sql in schema if sql.startswith("CREATE")), *rows, *analyze, "COMMIT"]))
         self.last = self.newest()
+        # This stays open until the end. If a program closes a file, the system drops all locks that it has on it, also those of the
+        # sqlite3 inside this program.
+        self.index = self.path.with_name(self.path.name + "-shm").open("rb")
+        self.salt = self.log_state()[1]
 
     def play(self):
         self.make_file()
@@ -496,6 +514,7 @@ class History:
     def check_end(self):
         if self.other:
             self.other.close()
+        self.index.close()
         out, status = self.shell.leave()
         if out or status not in (0, 1):
             self.fail("the shell stopped", out, status)
@@ -535,11 +554,13 @@ class ParallelHistory(History):
             file.write_text(".nullvalue NULL\n" + "".join(f"{step}\n.sessions\n" for step in steps))
             self.log += [f"-- {file}", file.read_text()]
 
-        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=programs.settings(self.path.name, self.joins))
-        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=programs.settings(self.path.name, self.joins, self.short_log))
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
             other = pool.submit(self.write_with_sqlite3, process) if with_other else None
+            starts = pool.submit(self.watch_log, process)
             out, errors = process.communicate(timeout=120)
             self.done = other.result() if other else []
+            self.starts = starts.result()
         self.log.append(out.decode())
         if errors or process.returncode not in (0, 1):
             self.fail("bqlite parallel stopped", process.returncode, errors.decode())
@@ -603,6 +624,17 @@ class ParallelHistory(History):
             time.sleep(0.02)
         db.close()
         return done
+
+    def watch_log(self, process):
+        """For each new start of the log: the last commit that was seen before it, and the first one after it."""
+        starts, (commit, salt) = [], self.log_state()
+        while process.poll() is None:
+            before, old_salt = commit, salt
+            commit, salt = self.log_state()
+            if salt != old_salt:
+                starts.append((before, commit))
+            time.sleep(0.0005)
+        return starts
 
     # --- What they answered ---
 
@@ -694,6 +726,9 @@ class ParallelHistory(History):
             transaction.snapshot, self.commits[number] = number - 1, transaction
         self.seen["sqlite3: committed"] += len(theirs)
         self.check_syncs(last)
+        # Who saw an older commit began before the log started again, and who made a newer one ended after it.
+        self.seen["the log started again beside an open concurrent transaction"] += sum(
+            any(transaction.kind == "BEGIN CONCURRENT" and transaction.snapshot < before and transaction.made > after for transaction in ours) for before, after in self.starts)
 
         for self.last in range(self.first, last + 1):
             if self.last > self.first:
@@ -761,7 +796,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
-    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits")
+    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits", "the log started again beside an open concurrent transaction")
     for what in ("syncs that statements without BEGIN shared", "syncs that they shared with concurrent transactions"):
         check(seen[f"threads, {what}"] > counts[ParallelHistory] / 20, f"there are hardly any {what}", seen)
     check(seen["threads, refused because it read something before"], "no transaction of a thread was refused", seen)

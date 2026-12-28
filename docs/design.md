@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 12, and 13a and 13b.
+Done: blocks 1 to 13.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -398,7 +398,7 @@ COMMIT: nobody committed since 7
 
   One sync takes 4.0 ms, so nobody gets more than about 249 syncs per second. While one half of the writers waits for a sync, the other half appends. So a sync saves about half as many commits as there are writers. Eight threads that scan a table make 152 scans per second, and one makes 23.
 - **Checked:** 5,000 random histories with real threads, 500 kills, and a power loss, a failing sync, and a failing write at every call on the simulated disk.
-- **Not covered:** while writers never pause, the log cannot start again, so it grows. Block 13a lets a `COMMIT` wait for another program's write. Under heavy load, `tests/compare_shared.py` failed once in 18 runs because too many reads were refused. The cause is not known.
+- **Not covered:** block 13c gives the log a limit while writers never pause. Block 13a lets a `COMMIT` wait for another program's write. Under heavy load, `tests/compare_shared.py` failed once in 18 runs because too many reads were refused. The cause is not known.
 
 ## Block 10: statistics and hash joins
 
@@ -669,3 +669,37 @@ session 3                               run, append | wait .....................
 
 - **Checked:** random orders of three sessions with a failing disk and a power loss, 1,000 random histories, and 150 kills. Every answered commit was left.
 - **Not covered:** explicit transactions with `BEGIN` or `BEGIN IMMEDIATE` still sync alone. A `RETURNING` (block 14) must keep its rows until the commit is answered. A session that writes alone without a pause makes no break for other programs.
+
+### 13c: the log has a limit
+
+The log can start again only when three things are true: all of it is copied to the database file, nobody reads it, and no commit in it waits for its sync. With writers that never pause, that moment never came.
+
+```text
+frames in the log    ... 998  1,000 | 1,010      1,016 | 2  4  6 ...
+session 1            commit, copies the log ....       |
+session 2 and 3              commit, commit            |
+the group                    nobody new gets in, ends  |
+session 4                    stands in line ........... copies the last 16, waits for readers (at most 50 ms), starts the log again
+```
+
+| File | Owns |
+|---|---|
+| `src/storage/checkpoint.blood`, "A log that stays short" | `shorten_log` after a commit, `finish_log` before the next one |
+| `src/txn/turns.blood`, "A log that must start again" | When the group must end, and the pause after a reader was in the way |
+| `src/storage/wal.blood`, `stop_reading` and `read_same` | How a transaction gives its mark back, and gets its old snapshot again |
+| `src/txn/long_log_tests.blood` | Power loss and a failing disk around a log that starts again under a group |
+
+- **Who kept the log long** was measured first: sessions that waited for their shared sync, and concurrent transactions whose `COMMIT` stood in line. Both hold a read mark.
+- **A `COMMIT` gives its mark back while it stands in line.** Its changes and the list of what it read are in memory, so it needs no page until its turn. With `busy_timeout = 0` it does so only when it has the turn. A refusal then never costs it the snapshot.
+- **If it waited too long, it takes the same snapshot again.** That works only if no checkpoint copied a newer page over an old one, and if the log is still the same. `sqlite3_snapshot_open` has the same two rules. Otherwise the transaction ends, and the message says why.
+- **At 1,000 frames, the group ends on purpose.** One session copies the log while the others go on, so only little is left for the moment in which everybody waits.
+- **A reader is never pushed out.** If one is in the way for 50 ms, the log grows, and the writers do not try it again for half a second. After it ends, the log starts again, and the file is cut to 2,000 frames.
+- **Measured,** 8 sessions that write without a pause, 20,000 commits:
+
+| | largest log, 13b | largest log, 13c |
+|---|---|---|
+| `INSERT` | 22 MB | 6 MB |
+| `BEGIN CONCURRENT` | 90 MB, and growing | 6 MB |
+
+  The commits per second stay the same: 976 with 8 `INSERT` sessions, and 1,979 with 16.
+- **Not covered:** with `busy_timeout = 0`, nobody waits for readers, so the log reached 19 MB in a test. After one very large transaction on a busy disk, it took up to 7 seconds until the log was small again. If a program is killed inside `write_snapshot`, others then make exactly as many commits as before and empty the log, and a `COMMIT` stands in line all that time, it can miss a conflict: see `Snapshot.has_same_data`.

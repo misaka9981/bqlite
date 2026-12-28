@@ -111,10 +111,18 @@ priv struct GroupTruth {
 @derive(Show)
 priv struct GroupEvents {
     commits: u64 = 0, together: u64 = 0, on_unpublished: u64 = 0, conflicts: u64 = 0, lost: u64 = 0, faults: u64 = 0, stranger: u64 = 0, stranger_waits: u64 = 0, kept: u64 = 0, not_kept: u64 = 0,
+    restarts: u64 = 0, restarts_beside_open: u64 = 0, ended_groups: u64 = 0, snapshots_gone: u64 = 0,
     statements: u64 = 0, waited_for_others: u64 = 0, lost_while_running: u64 = 0, had_to_wait: u64 = 0, failed_alone: u64 = 0,
 }
 
 priv fn GroupTruth.runs(e: GroupTruth) -> bool { e.members.any { m => m.stage == .Runs } }
+
+/// Whether somebody must wait: for a statement that runs, or for the end of a group, because the log is long.
+priv fn GroupTruth.is_closed(e: GroupTruth, p: Pager, mut happened: GroupEvents) -> bool {
+    let ends = e.log.len() > e.published && std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.log_is_long }
+    if ends { happened.ended_groups += 1 }
+    ends || e.runs()
+}
 
 /// Every commit that is not published fails, and every statement that saw one.
 priv fn GroupTruth.lose(mut e: GroupTruth, mut happened: GroupEvents) {
@@ -174,7 +182,7 @@ priv fn next_step_of(mut p: Pager, me: u64, plan: Deed, mut e: GroupTruth, mut h
             } else {
                 let error = try { p.begin_statement()?; "" } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
                 if error.contains("is changing the file") {
-                    assert e.runs()
+                    assert e.is_closed(p, mut happened)
                     happened.had_to_wait += 1
                     return
                 }
@@ -197,12 +205,22 @@ priv fn next_step_of(mut p: Pager, me: u64, plan: Deed, mut e: GroupTruth, mut h
                 m.stage = .Waits
                 m.needs = e.log.len()
             } else if error.contains("is changing the file") {
-                assert e.runs() && p.in_transaction()
+                assert e.is_closed(p, mut happened) && p.in_transaction()
                 happened.had_to_wait += 1
+                // It still sees its snapshot and its own change.
+                if m.plan == .ReadsAll && p.busy_timeout > 0 {
+                    let seen = e.log.view_of()[..m.snapshot].to_vec()
+                    seen.push(p.session)
+                    assert run(mut p, READ_COUNTERS)? == counters_after(seen)
+                }
             } else {
                 assert !p.in_transaction()
                 m.stage = .Idle
-                if error.contains("Please try again") {
+                if error.contains("does not exist any more") {
+                    // It waited without a mark, and somebody copied a newer page.
+                    assert p.busy_timeout > 0 && e.published > m.snapshot && e.is_closed(p, mut happened)
+                    happened.snapshots_gone += 1
+                } else if error.contains("Please try again") {
                     assert conflict || m.disturbed
                     happened.conflicts += 1
                 // Otherwise it failed before it came to the log.
@@ -329,6 +347,13 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
     {
         let database = Database.new(SCHOOL)
         defer database.close()
+        // In a quarter of the orders, the log starts again and again. There, a COMMIT also waits, without its mark, although nobody can
+        // come meanwhile. A checkpoint after a commit hides a failure, so this disk does not fail.
+        let short_log = seed % 4 == 1
+        if short_log {
+            database.many_frames = 3 + seed % 5
+            database.busy_timeout = 1
+        }
         let one = database.open_session(1)?
         defer one.kill()
         let two = database.open_session(2)?
@@ -337,6 +362,8 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
         defer three.kill()
         let stranger = Pager.open(SCHOOL)?
         defer stranger.kill()
+        let _ = rows_now(mut stranger, READ_COUNTERS)?
+        let salt = stranger.wal.index()?.salt()?
         let faults = seed % 2 == 0
         let next_fault: u64 = 1
         for _ in 0..80 {
@@ -375,6 +402,12 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
                     }
                 }
             }
+            let new_salt = stranger.wal.index()?.salt()?
+            if short_log && new_salt != salt {
+                happened.restarts += 1
+                if (e.members.any { m => m.stage == .Changed }) { happened.restarts_beside_open += 1 }
+            }
+            salt = new_salt
         }
     }
     // All of them are killed. The power fails too, and `seed` chooses what of the unsynced bytes reaches the disk.
@@ -392,6 +425,7 @@ test "statements and commits of three sessions share their syncs in every order,
     let e = happened
     assert e.commits > 1000 && e.together > 100 && e.on_unpublished > 100 && e.conflicts > 100 && e.lost > 10 && e.faults > 50
     assert e.statements > 1000 && e.waited_for_others > 100 && e.lost_while_running > 10 && e.had_to_wait > 100 && e.failed_alone > 10
+    assert e.restarts > 100 && e.restarts_beside_open > 50 && e.ended_groups > 100 && e.snapshots_gone > 0
     assert e.stranger > 50 && e.stranger_waits > 50 && e.kept > 10 && e.not_kept > 10
 }
 

@@ -379,6 +379,65 @@ test "another program can come between any two calls of a step" {
     assert visits > 1000 && stopped.visitors > 0 && stopped.visitors + stopped.steps < visits * 2 / 3
 }
 
+test "who gave its mark back gets its old snapshot again, or hears that it is gone" {
+    let same: u64 = 0
+    let gone: u64 = 0
+    for visit in [Visit.Commit, .Commits, .Checkpoint, .CommitAndTruncate] {
+        let at: u64 = 1
+        loop {
+            let came = provide { std.sys.MemFs } {
+                make_number()?
+                let other = Pager.open(SCHOOL)?
+                defer other.kill()
+                // The log has a new page 2, but the other pages of this snapshot are only in the database file.
+                other.begin()?
+                other.start_writing()?
+                other.write_page(2, number_page(0))
+                other.commit()?
+                let db = Pager.open(SCHOOL)?
+                defer db.kill()
+                db.begin()?
+                db.wal.stop_reading()
+                add_one(mut other)?
+                let is_same = provide { Visited(visit, at) } { db.wal.read_same(Patience.new(0))? }
+                if is_same {
+                    // Now nobody may copy a newer page under it.
+                    add_one(mut other)?
+                    let _ = other.checkpoint(.Passive)?
+                    assert number_seen(mut db)? == .Some(0)
+                    same += 1
+                } else { gone += 1 }
+                db.rollback()
+                std.sys.Fs.exists(DONE)?
+            }
+            if !came { break }
+            at += 1
+        }
+    }
+    dbg("the same snapshot: $same, gone: $gone")
+    assert same > 20 && gone > 20
+}
+
+test "nobody gets an old snapshot again while a checkpoint runs" {
+    provide { std.sys.MemFs } {
+        make_number()?
+        let other = Pager.open(SCHOOL)?
+        defer other.kill()
+        add_one(mut other)?
+        let db = Pager.open(SCHOOL)?
+        defer db.kill()
+        db.begin()?
+        db.wal.stop_reading()
+        add_one(mut other)?
+        // This checkpoint has looked at the marks, and did not say yet what it copies.
+        assert other.wal.index()?.lock(CHECKPOINT_LOCK, 1)?
+        assert !db.wal.read_same(Patience.new(0))?
+        other.wal.index()?.unlock(CHECKPOINT_LOCK, 1)
+        assert db.wal.read_same(Patience.new(0))?
+        db.rollback()
+    }
+}
+
 // SQLite had this bug from 2010 to 2026. The names of the steps are those of https://sqlite.org/wal.html, "The WAL-Reset Bug".
 test "a checkpoint notices that the log started again while it began" {
     let restarts: u64 = 0

@@ -41,6 +41,8 @@ pub linear struct Wal {
     /// Up to this state, the log is known to survive a power loss. The same for its name in the folder.
     safe: Snapshot,
     name_is_safe: bool,
+    /// With so many frames, the log is long. Only tests change this. See `Pager.shorten_log`.
+    many: u64,
 }
 
 const WAL_MAGIC: u32 = 0x377f0682
@@ -51,6 +53,9 @@ const FRAME_HEADER_SIZE: u64 = 24
 /// How often to try again when another program is in the middle of a step that takes only microseconds, like moving a
 /// mark. A try takes a few microseconds too, so this gives up after a few milliseconds.
 const TRIES: u64 = 1000
+
+/// SQLite makes a checkpoint after a commit when the log has this many frames.
+const MANY_FRAMES: u64 = 1000
 
 const NO_FRAMES: Snapshot = Snapshot { commits: 0, high_byte_first: false, page_size: 0, frames: 0, page_count: 0, sum: Sum { one: 0, two: 0 }, salt_1: 0, salt_2: 0 }
 
@@ -71,6 +76,7 @@ pub fn Wal.new(path: str, folder: str) -> Wal {
         known_salt: 0,
         safe: NO_FRAMES,
         name_is_safe: false,
+        many: MANY_FRAMES,
     }
 }
 
@@ -131,41 +137,45 @@ pub fn Wal.stop(mut w: Wal) needs { std.sys.Fs } {
     w.writes = false
 }
 
+/// Gives the mark back. The transaction may not read any more, because from here on its snapshot can disappear.
+fn Wal.stop_reading(mut w: Wal) needs { std.sys.Fs } {
+    if w.index is .Some(index) { index.unlock(READ_LOCKS, MARK_COUNT) }
+    w.mark = .None
+}
+
+/// Goes on to read the state that this transaction saw before `stop_reading`. Returns false if that is gone: a checkpoint copied a newer
+/// page over an old one, or the log started again after more commits. `sqlite3_snapshot_open` does the same.
+fn Wal.read_same(mut w: Wal, most: Patience) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.mark is .None {
+    let old = w.now
+    try { w.start_reading()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => return false, _ => ? }
+    if w.now.has_same_data(old) { return true }
+    w.stop_reading()
+    w.now = old
+    let patience = most
+    // A checkpoint that runs now would not see the new mark.
+    while !w.index()?.lock(CHECKPOINT_LOCK, 1)? { if !patience.pause() { return false } }
+    defer { if w.index is .Some(index) { index.unlock(CHECKPOINT_LOCK, 1) } }
+    let index = w.index()?
+    let .Some(mark) = index.take_mark(old.frames)? else { return false }
+    if index.salt()? != old.salt_1 || index.number(TRIED)?.to_u64() > old.frames {
+        index.unlock(READ_LOCKS + mark, 1)
+        return false
+    }
+    w.mark = .Some(mark)
+    w.learn_pages()?
+    true
+}
+
 /// Takes the newest snapshot and a mark for it. Returns false if another program changed something at the same moment.
 fn Wal.try_reading(mut w: Wal, can_skip_log: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(now) = w.newest_snapshot()? else { return false }
     if now.frames > 0 && now.page_size != w.page_size { fail w.wrong_page_size(now.page_size) }
     let index = w.index()?
-    let mark: u64 = 0
-    let marked: u32 = 0
-    if can_skip_log && index.copied()? == now.frames && index.share(READ_LOCKS)? {
-        // The database file has everything, and no checkpoint can write to it while somebody holds mark 0.
-    } else {
-        // The mark that is nearest. A lower one is right too, but it holds up the checkpoints.
-        for i in 1..MARK_COUNT {
-            let frames = index.mark(i)?
-            if frames.to_u64() <= now.frames && (mark == 0 || frames > marked) {
-                mark = i
-                marked = frames
-            }
-        }
-        if mark == 0 || marked.to_u64() < now.frames {
-            // Move a mark that nobody uses.
-            for i in 1..MARK_COUNT {
-                if index.lock(READ_LOCKS + i, 1)? {
-                    index.set_mark(i, now.frames.to_u32())?
-                    index.unlock(READ_LOCKS + i, 1)
-                    mark = i
-                    marked = now.frames.to_u32()
-                    break
-                }
-            }
-        }
-        if mark == 0 || !index.share(READ_LOCKS + mark)? { return false }
-    }
-    // Before this program got its lock, others could move the mark, copy newer frames, or start the log again.
-    let same_mark = mark == 0 || index.mark(mark)? == marked
-    if !same_mark || index.snapshot()? != .Some(now) {
+    // If the database file has everything, mark 0 is enough. No checkpoint can write to the file while somebody holds it.
+    let skips_log = can_skip_log && index.copied()? == now.frames && index.share(READ_LOCKS)?
+    let .Some(mark) = (if skips_log { Option.Some(0u64) } else { index.take_mark(now.frames)? }) else { return false }
+    // Before this program got its lock, others could copy newer frames, or start the log again.
+    if index.snapshot()? != .Some(now) {
         index.unlock(READ_LOCKS + mark, 1)
         return false
     }
@@ -306,14 +316,13 @@ pub fn Wal.stop_writing(mut w: Wal) needs { std.sys.Fs } {
 
 /// Takes a new snapshot, but keeps the write lock. So this is the last commit until this program makes the next one.
 pub fn Wal.read_again(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.writes {
-    w.index()?.unlock(READ_LOCKS, MARK_COUNT)
-    w.mark = .None
+    w.stop_reading()
     w.start_reading()?
 }
 
 /// The same, but it goes on from a state that is not in the index yet: the last commit in the log. See src/txn/group.blood.
 fn Wal.read_unpublished(mut w: Wal, newest: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.writes {
-    w.index()?.unlock(READ_LOCKS, MARK_COUNT)
+    w.stop_reading()
     w.read_with_log()?
     w.now = newest
     w.learn_pages()?
@@ -387,8 +396,12 @@ fn Wal.start_again(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Ref
     if w.now.frames > 0 && w.index()?.lock(others, MARK_COUNT - 1)? {
         defer w.index()?.unlock(others, MARK_COUNT - 1)
         let _ = w.index()?.start_again(w.now)?
+        // Frames that are used again stay, because a file that has its size already is faster. The rest goes, as with
+        // `PRAGMA journal_size_limit` of sqlite3. If that fails, the file is only longer than it must be.
+        let most = w.place_of(2 * w.many)
+        if std.sys.Fs.size(w.log()?)? > most { std.sys.Fs.truncate(w.log()?, most) ?? () }
     }
-    w.index()?.unlock(READ_LOCKS, 1)
+    w.stop_reading()
     w.read_with_log()?
 }
 

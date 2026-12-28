@@ -195,10 +195,25 @@ fn Pager.lost_ground(mut p: Pager, reason: str, gone: bool) -> Refused needs { s
 /// and stays open.
 fn Pager.append_in_turn(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {
     let patience = p.patience()
-    if !p.wait_for_turn(.Commit, patience) { fail Refused { reason: SOMEBODY_WRITES } }
+    // All that a commit needs is in memory, and with its mark, it would keep the log from starting again. So it gives the mark back
+    // before it waits. If it may not wait, it does so when it has the turn, because a refusal should not cost it the snapshot.
+    if p.busy_timeout > 0 { p.wal.stop_reading() }
+    if !p.wait_for_turn(.Commit, patience) { fail p.stays_open()? }
     errdefer p.leave_turn()
-    while !p.append_if_free()? { if !patience.pause() { fail Refused { reason: SOMEBODY_WRITES } } }
+    p.wal.stop_reading()
+    p.finish_log()
+    while !p.append_if_free()? { if !patience.pause() { fail p.stays_open()? } }
 }
+
+/// The time is over. The transaction goes on with its snapshot, or it ends if that is gone meanwhile.
+fn Pager.stays_open(mut p: Pager) -> Refused needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    errdefer p.rollback()
+    if p.wal.mark is .None && !p.wal.read_same(Patience.new(WAIT_FOR_CHECKPOINT))? { fail Refused { reason: "somebody else was changing the file for too long, and what this transaction saw does not exist any more. $TRY_AGAIN" } }
+    Refused { reason: SOMEBODY_WRITES }
+}
+
+/// How many milliseconds a transaction waits for a checkpoint that is in the way of its old snapshot.
+const WAIT_FOR_CHECKPOINT: u64 = 1000
 
 /// Returns false if another program writes now.
 fn Pager.append_if_free(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.concurrent {

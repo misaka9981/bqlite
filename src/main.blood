@@ -155,10 +155,12 @@ struct Shell {
     joins: TestJoins,
 }
 
-/// With the variable BQLITE_TEST_WAITING, fewer entries of indexes may wait. That may change no answer.
+/// With the variable BQLITE_TEST_WAITING, fewer entries of indexes may wait. With BQLITE_TEST_LOG, the log starts again after fewer
+/// frames. Both may change no answer.
 fn open_database(path: str) -> Database needs { std.sys.Env } {
     let database = Database.new(path)
     database.most_waiting = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_WAITING") ?? "") ?? database.most_waiting
+    database.many_frames = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_LOG") ?? "") ?? database.many_frames
     database
 }
 

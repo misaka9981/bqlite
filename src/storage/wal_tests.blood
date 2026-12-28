@@ -296,7 +296,7 @@ test "a commit that makes the log long copies it into the file" {
         db.begin()?
         let _ = run(mut db, "INSERT INTO rows VALUES ('${"x".repeat(1000 * 4096)}')")?
         db.commit()?
-        assert db.wal.now.frames >= LONG_LOG
+        assert db.wal.now.frames >= MANY_FRAMES
         assert std.sys.Fs.read(SCHOOL)?.len() > 1000 * 4096
         // The next commit starts the log again.
         db.begin()?
