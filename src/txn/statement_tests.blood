@@ -1,0 +1,396 @@
+namespace bqlite
+
+// Statements without BEGIN from several sessions. See group.blood. The random orders are in group_tests.blood.
+
+/// The syncs of the log wait until the test opens the gate, and it counts them. A sync with `broken` fails then.
+priv struct Gate { opened: std.sync.Shared<std.sync.WaitFlag>, syncs: std.sync.Shared<std.sync.Atomic<u64>>, broken: bool }
+
+priv fn Gate.new(broken: bool) -> Gate { Gate { opened: std.sync.Shared.new(std.sync.WaitFlag.new()), syncs: std.sync.Shared.new_atomic<u64>(0), broken } }
+
+priv fn Gate.share(gate: Gate) -> Gate { Gate { opened: gate.opened.share(), syncs: gate.syncs.share(), broken: gate.broken } }
+
+priv fn Gate.release(move gate: Gate) {
+    let Gate { opened, syncs, .. } = move gate
+    std.sync.Shared.release(move opened)
+    std.sync.Shared.release(move syncs)
+}
+
+priv fn Gate.open(gate: Gate) { std.sync.Shared.with(gate.opened) { flag => flag.notify_all() } }
+
+priv fn Gate.syncs(gate: Gate) -> u64 { std.sync.Shared.with(gate.syncs) { count => count.load(.SeqCst) } }
+
+priv fn Gate.wait_for_sync(gate: Gate) { while gate.syncs() == 0 { sleep(1000000) } }
+
+priv layer SlowSyncs(gate: Gate): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let _ = std.sync.Shared.with(gate.syncs) { count => count.fetch_add(1, .SeqCst) }
+        let _ = std.sync.Shared.with(gate.opened) { flag => flag.wait_timeout(std.u64.MAX) }
+        if gate.broken { fail std.sys.io(.Denied, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+/// A person at the shell who types one line, in a thread of its own. Returns what the shell prints.
+priv fn type_in_thread(move database: Database, session: u64, line: str, move gate: Gate) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    defer gate.release()
+    provide { SlowSyncs(gate) } {
+        let shell = try { Shell.open(move database, session, .Cheapest)? } catch { std.sys.IoError { kind, .. } => return "$kind" }
+        defer shell.close()
+        shell.parallel = true
+        let _ = shell.run_line(line)
+        let _ = shell.run_line(".sessions")
+        std.bytes.to_str(shell.kept.clone().into_vec()) ?? ""
+    }
+}
+
+/// Waits until so many sessions wait for a sync.
+priv fn wait_for_group(database: Database, length: u64) {
+    let since = std.perf.now_ns()
+    while (std.sync.Shared.with_mutex(database.common.group) { mut group => group.waiting.len() }) != length {
+        assert std.perf.now_ns() - since < 20 * SECOND
+        sleep(1000000)
+    }
+}
+
+test "statements that come during a sync share the next one, and nobody hears anything before it is done" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Stdio.Null } {
+        let database = make_visits(true)?
+        defer database.close()
+        // It keeps the log open, and it reads what everybody sees.
+        let reader = database.open_session(20)?
+        defer reader.close()
+        assert rows_now(mut reader, "SELECT session FROM visits")?.is_empty()
+        // The first commit in a log also syncs the header of the log. So that is done before the test counts.
+        assert visit_in_thread(database.share(), 1, .Write, 0).error == ""
+        assert rows_now(mut reader, "SELECT session FROM visits")? == ["1"]
+        let gate = Gate.new(false)
+        defer gate.release()
+        let answers: Vec<str> = []
+        let lines = [
+            "UPDATE visits SET session = 3 WHERE id = 2;",
+            // These see only what the others did, and still say nothing.
+            "INSERT INTO visits VALUES (2, 4);", "DELETE FROM visits WHERE session = 2;",
+            "CREATE TABLE more(x);",
+        ]
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            tasks.push_linear(fork { type_in_thread(database.share(), 2, "INSERT INTO visits VALUES (2, 2);", gate.share()) })
+            gate.wait_for_sync()
+            for i in 0..lines.len() {
+                tasks.push_linear(fork { type_in_thread(database.share(), i + 3, lines[i], gate.share()) })
+                wait_for_group(database, i + 2)
+            }
+            assert visits_in_thread(database.share()) == ["1"]
+            assert gate.syncs() == 1
+            gate.open()
+            Vec.drain_with(move tasks) { move task => answers.push(task.join_ok()) }
+        }
+        assert gate.syncs() == 2
+        let first = reader.saw ?? 0
+        assert answers == [
+            "* 2: no transaction. The last one saw commit $first and made commit ${first + 1}. Its sync saved 1\n",
+            "* 3: no transaction. The last one saw commit ${first + 1} and made commit ${first + 2}. Its sync saved 2\n",
+            "error near line 1: UNIQUE constraint failed: visits.id. There is a row 2 already.\n* 4: no transaction. The last one saw commit ${first + 2} and made no commit\n",
+            "* 5: no transaction. The last one saw commit ${first + 2} and made no commit\n",
+            "* 6: no transaction. The last one saw commit ${first + 2} and made commit ${first + 3}. Its sync saved 2\n",
+        ]
+        assert rows_now(mut reader, "SELECT session FROM visits")? == ["1", "3"]
+    }
+}
+
+test "if a sync fails, the statements that saw its commit say only that nothing was saved" {
+    let lines = [
+        "UPDATE visits SET session = 3 WHERE id = 2;", "INSERT INTO visits VALUES (2, 4);", "INSERT OR FAIL INTO visits VALUES (7, 7), (2, 4);", "INSERT OR ROLLBACK INTO visits VALUES (2, 4);",
+        "DELETE FROM visits WHERE session = 7;", "DELETE FROM nowhere;", "INSERT INTO deferred VALUES (77);",
+        "INSERT OR FAIL INTO visits SELECT 2, 4;",
+    ]
+    for line in lines {
+        provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+            let database = make_visits(true)?
+            defer database.close()
+            let first = database.open_session(1)?
+            defer first.close()
+            first.begin_statement()?
+            let _ = run(mut first, "CREATE TABLE deferred(x REFERENCES visits(id) DEFERRABLE INITIALLY DEFERRED)")?
+            first.commit()?
+            first.begin_statement()?
+            let _ = run(mut first, "INSERT INTO visits VALUES (2, 2)")?
+            first.append_statement()?
+            let gate = Gate.new(true)
+            defer gate.release()
+            gate.open()
+            // The second session finds nobody who syncs the log, so it does that for both.
+            let answer = type_in_thread(database.share(), 2, line, gate.share())
+            dbg("$line $answer")
+            let lost = "the change was not saved: Permission denied. Nobody sees it, but a power loss before the next commit could bring it back."
+            assert answer == "error near line 1: $lost\n* 2: no transaction\n"
+            assert why_no_answer(mut first) == lost
+            assert rows_now(mut first, "SELECT * FROM visits")?.is_empty()
+        }
+    }
+}
+
+test "a long statement holds up nobody who has done his work already" {
+    provide { std.sys.MemFs } {
+        let database = make_visits(true)?
+        defer database.close()
+        let one = database.open_session(1)?
+        defer one.close()
+        let two = database.open_session(2)?
+        defer two.close()
+        one.begin_concurrent()?
+        visit(mut one)?
+        one.append_in_turn()?
+        two.begin_statement()?
+        visit(mut two)?
+        // The statement is in the middle of its work. The commit before it gets its sync and its answer, and everybody sees it.
+        one.wait_for_answer()?
+        assert visits(database)? == ["1"]
+        // Nobody else writes yet.
+        one.busy_timeout = 0
+        assert !(try { one.begin_statement()?; true } catch { Refused { .. } => false, _ => ? })
+        let stranger = Pager.open(SCHOOL)?
+        defer stranger.close()
+        assert !(try { stranger.begin_to_write()?; true } catch { Refused { .. } => false, _ => ? })
+        visit(mut two)?
+        two.commit()?
+        assert visits(database)? == ["1", "2", "2"]
+        stranger.begin_to_write()?
+    }
+}
+
+test "BEGIN IMMEDIATE does not wait for the statements that come after it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let database = make_visits(true)?
+        defer database.close()
+        let first = database.open_session(1)?
+        defer first.close()
+        first.begin_statement()?
+        visit(mut first)?
+        first.append_statement()?
+        scope {
+            let immediate = fork { visit_in_thread(database.share(), 2, .Write, LONG_TIMEOUT) }
+            wait_for_line(database, 1)
+            // The group is still there, and this one could share its lock. But it may not go around the other one.
+            let next = fork { visit_in_thread(database.share(), 3, .Statement, LONG_TIMEOUT) }
+            wait_for_line(database, 2)
+            assert why_no_answer(mut first) == ""
+            assert std.tasks.Task.join_ok(move immediate).error == ""
+            assert std.tasks.Task.join_ok(move next).error == ""
+        }
+        assert visits(database)? == ["1", "2", "3"]
+    }
+}
+
+/// Every page that this session reads from the log has only zeros, as after a sync that failed.
+priv layer ZeroPages: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let read = std.sys.Fs.read_at(fd, from, len, mut into)?
+        if len == 4096 && from % 4096 != 0 { into = std.bytes.Bytes.zeroed(into.len()) }
+        read
+    }
+    ..
+}
+
+/// One session has a commit in the log that is not safe. On top of it, `work` runs in another one. Then the sync fails.
+priv fn lose_ground(mut one: Pager, mut two: Pager, mut known: Known, from_one: str, from_two: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    one.begin_statement()?
+    let _ = run(mut one, from_one)?
+    one.append_statement()?
+    two.begin_statement()?
+    let _ = run_again(mut two, mut known, from_two, .Cheapest)?
+    match move one.next_step() {
+        .Sync(sync) => one.end_sync(sync, .Some("the disk is broken")),
+        .Wait(flag) => { std.sync.Shared.release(move flag); assert false }
+        .Take(_) => { assert false }
+    }
+    assert commit_error(mut two).contains("the change was not saved: the disk is broken")
+    assert why_no_answer(mut one).contains("the change was not saved: the disk is broken")
+}
+
+priv fn run_alone(mut p: Pager, mut known: Known, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.begin_statement()?
+    let error = try { let _ = run_again(mut p, mut known, sql, .Cheapest)?; "" } catch { Refused { reason } => reason, _ => ? }
+    if error == "" { p.commit()? } else { p.give_up()? }
+    error
+}
+
+test "after a state was taken back, nothing of it stays in what a session knows" {
+    provide { std.sys.MemFs } {
+        let database = make_visits(true)?
+        defer database.close()
+        let one = database.open_session(1)?
+        defer one.close()
+        let two = database.open_session(2)?
+        defer two.close()
+        let known = Known.new()
+        assert run_alone(mut two, mut known, "INSERT INTO visits VALUES (1, 1)")? == ""
+        // A table that never was.
+        lose_ground(mut one, mut two, mut known, "CREATE TABLE more(x, y)", "INSERT INTO more VALUES (1, 2)")?
+        assert run_alone(mut two, mut known, "INSERT INTO more VALUES (1, 2)")?.contains("no table")
+        // Now its page belongs to another table with this name.
+        assert run_alone(mut one, mut known, "CREATE TABLE more(z)")? == ""
+        assert run_alone(mut two, mut known, "INSERT INTO more VALUES (1, 2)")? != ""
+        assert run_alone(mut two, mut known, "INSERT INTO more VALUES (3)")? == ""
+        // A plan and the path to the last row, and the next rowids.
+        lose_ground(mut one, mut two, mut known, "INSERT INTO visits VALUES (NULL, 5), (NULL, 5), (NULL, 5)", "INSERT INTO visits VALUES (NULL, 5)")?
+        lose_ground(mut one, mut two, mut known, "INSERT INTO visits VALUES (NULL, 5)", "UPDATE visits SET session = 6 WHERE id = 1")?
+        assert run_alone(mut two, mut known, "INSERT INTO visits VALUES (NULL, 7)")? == ""
+        assert run_alone(mut two, mut known, "UPDATE visits SET session = 8 WHERE id = 1")? == ""
+        assert rows_now(mut one, "SELECT id, session FROM visits")? == ["1|8", "2|7"]
+        assert rows_now(mut one, "SELECT z FROM more")? == ["3"]
+    }
+}
+
+test "what a broken disk gave is not used again, also if somebody makes the same commit again" {
+    provide { std.sys.MemFs } {
+        let database = make_visits(true)?
+        defer database.close()
+        let one = database.open_session(1)?
+        defer one.close()
+        let two = database.open_session(2)?
+        defer two.close()
+        // An empty log gets a new salt with each commit. So there is one commit already.
+        one.begin_statement()?
+        visit(mut one)?
+        one.commit()?
+        let states: Vec<Snapshot> = []
+        for _ in 0..2 {
+            one.begin_statement()?
+            visit(mut one)?
+            one.append_statement()?
+            two.begin_statement()?
+            states.push(two.wal.now)
+            provide { ZeroPages } { let _ = try { rows_of_visits(mut two)?.is_empty() } catch { Refused { .. } | std.sys.IoError { .. } => true } }
+            match move one.next_step() {
+                .Sync(sync) => one.end_sync(sync, .Some("the disk is broken")),
+                .Wait(flag) => { std.sync.Shared.release(move flag); assert false }
+                .Take(_) => { assert false }
+            }
+            assert why_no_answer(mut one) != ""
+            assert try { two.give_up()?; false } catch { Refused { .. } => true }
+        }
+        // This has the same bytes in the log as the ones that failed.
+        one.begin_statement()?
+        visit(mut one)?
+        one.append_statement()?
+        two.begin_statement()?
+        assert states == [two.wal.now, two.wal.now]
+        assert rows_of_visits(mut two)? == ["1", "1"]
+        two.commit()?
+        one.wait_for_answer()?
+    }
+}
+
+priv fn rows_of_visits(mut p: Pager) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { run(mut p, "SELECT session FROM visits")? }
+
+test "a statement that fails or changes nothing leaves the rowids free, and a concurrent transaction goes around the others" {
+    provide { std.sys.MemFs } {
+        let database = make_visits(true)?
+        defer database.close()
+        let one = database.open_session(1)?
+        defer one.close()
+        let two = database.open_session(2)?
+        defer two.close()
+        let three = database.open_session(3)?
+        defer three.close()
+        one.begin_statement()?
+        visit(mut one)?
+        one.append_statement()?
+        // It chose rowid 2, and 3 broke the rule.
+        two.begin_statement()?
+        assert try { let _ = run(mut two, "INSERT INTO visits VALUES (NULL, 2), (1, 2)")?; false } catch { Refused { .. } => true, _ => ? }
+        assert two.leave_group()?
+        three.begin_statement()?
+        visit(mut three)?
+        three.append_statement()?
+        // Another transaction ends. Its end must not make anybody forget the rowids that are not published yet.
+        let reader = database.open_session(4)?
+        defer reader.close()
+        assert rows_now(mut reader, "SELECT id FROM visits")?.is_empty()
+        // It sees no row. But if it took rowid 1, its commit would fail.
+        reader.begin_concurrent()?
+        let _ = run(mut reader, "INSERT INTO visits VALUES (NULL, 4)")?
+        one.wait_for_answer()?
+        two.wait_for_others()?
+        three.wait_for_answer()?
+        reader.commit()?
+        assert rows_now(mut reader, "SELECT id, session FROM visits")? == ["1|1", "2|3", "3|4"]
+        // After that, there are no gaps.
+        one.begin_statement()?
+        let _ = run(mut one, "DELETE FROM visits WHERE id > 1")?
+        one.commit()?
+        two.begin_statement()?
+        visit(mut two)?
+        two.commit()?
+        assert rows_now(mut reader, "SELECT id, session FROM visits")? == ["1|1", "2|2"]
+        // A statement that fails does not free the rowids of the commits before it, because an open transaction can still need them.
+        reader.begin_concurrent()?
+        one.begin_statement()?
+        visit(mut one)?
+        one.commit()?
+        one.begin_statement()?
+        assert try { let _ = run(mut one, "INSERT INTO visits VALUES (1, 2)")?; false } catch { Refused { .. } => true, _ => ? }
+        one.give_up()?
+        let _ = run(mut reader, "INSERT INTO visits VALUES (NULL, 4)")?
+        reader.commit()?
+        assert rows_now(mut reader, "SELECT id, session FROM visits")? == ["1|1", "2|2", "3|1", "4|4"]
+    }
+}
+
+test "a concurrent transaction fails if nobody knows what a commit in the group changed" {
+    provide { std.sys.MemFs } {
+        let database = make_visits(true)?
+        defer database.close()
+        let one = database.open_session(1)?
+        defer one.close()
+        // It is the only session now, so it keeps no list of its changes.
+        one.begin_statement()?
+        visit(mut one)?
+        let two = database.open_session(2)?
+        defer two.close()
+        two.begin_concurrent()?
+        let _ = run(mut two, "INSERT INTO visits SELECT 10, count(*) FROM visits")?
+        one.append_statement()?
+        assert commit_error(mut two).contains("somebody else changed the file after this transaction began")
+        one.wait_for_answer()?
+        assert visits(database)? == ["1"]
+    }
+}
+
+/// The log may have at most so many bytes.
+priv layer SmallDisk(size: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if from + bytes.len() > size { fail std.sys.io(.Other { code: std.os.ENOSPC }, "") }
+        std.sys.Fs.write_at(fd, from, bytes)?
+    }
+    ..
+}
+
+test "a statement that does not fit on the disk fails alone" {
+    provide { std.sys.MemFs } {
+        let database = make_visits(true)?
+        defer database.close()
+        let one = database.open_session(1)?
+        defer one.close()
+        let two = database.open_session(2)?
+        defer two.close()
+        let three = database.open_session(3)?
+        defer three.close()
+        one.begin_statement()?
+        visit(mut one)?
+        one.append_statement()?
+        provide { SmallDisk(300000) } {
+            two.begin_statement()?
+            let _ = run(mut two, "INSERT INTO visits VALUES (NULL, '${"x".repeat(1000000)}')")?
+            assert commit_error(mut two).contains("the change was not saved: No space left on device. The file is as it was before.")
+            three.begin_statement()?
+            visit(mut three)?
+            three.commit()?
+        }
+        one.wait_for_answer()?
+        assert one.together == 2
+        assert visits(database)? == ["1", "3"]
+    }
+}

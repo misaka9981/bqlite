@@ -53,12 +53,28 @@ priv fn commits_left(commits: [u64], at_least: u64) -> u64 needs { std.sys.Fs } 
 
 // --- All steps in random orders ---
 
+/// What a session does with its transaction.
+@derive(Copy, Eq, Show)
+priv enum Deed {
+    /// BEGIN CONCURRENT, with a change of its own rows.
+    Concurrent,
+    /// The same, and it reads all rows. So every other commit is a conflict.
+    ReadsAll,
+    /// The same change as a statement without BEGIN.
+    Statement,
+    /// A statement that finds no row, and one that breaks a rule.
+    FindsNothing,
+    BreaksRule,
+}
+
 @derive(Copy, Eq, Show)
 priv enum Stage {
     Idle,
-    /// Its transaction changed its counters.
+    /// Its concurrent transaction changed its counters.
     Changed,
-    /// Its commit is in the log, and it has no answer yet.
+    /// Its statement has the turn, and did nothing yet.
+    Runs,
+    /// Its transaction is over, and it has no answer yet.
     Waits,
     /// It must sync the log for all.
     Syncs,
@@ -66,10 +82,12 @@ priv enum Stage {
     Synced,
 }
 
-/// What must be true for a session. `lost` is whether its commit failed together with others. `disturbed` is whether the disk
-/// failed during its transaction.
+/// What must be true for a session. `needs` is how many commits must be published before it gets its answer: those that it saw, and its
+/// own. `lost` is whether one of them failed. `disturbed` is whether the disk failed during its transaction.
 @derive(Copy)
-priv struct Member { stage: Stage = .Idle, snapshot: u64 = 0, read_all: bool = false, place: u64 = 0, lost: bool = false, disturbed: bool = false }
+priv struct Member { stage: Stage = .Idle, plan: Deed = .Concurrent, snapshot: u64 = 0, needs: u64 = 0, lost: bool = false, disturbed: bool = false }
+
+priv fn Member.waits(m: Member) -> bool { !m.lost && (m.stage == .Waits || m.stage == .Syncs || m.stage == .Synced) }
 
 /// What must be true for the file.
 priv struct GroupTruth {
@@ -77,19 +95,36 @@ priv struct GroupTruth {
     /// All commits in the log, and how many of them everybody sees.
     log: Vec<u64> = [],
     published: u64 = 0,
+    /// The commits that the statement saw which runs now.
+    seen: Vec<u64> = [],
     /// Whether the disk still has a failure to come.
     fault: bool = false,
-    /// The sync that runs now, and whether it failed.
+    /// The sync that runs now, how many commits are safe after it, and whether it failed.
     sync: GroupSync = GroupSync { count: 0, state: NO_FRAMES },
+    synced: u64 = 0,
     sync_failed: bool = false,
+    /// Whether the snapshot is only half in the index. Only the next one who writes can repair it, so nobody can begin to read as long
+    /// as the statement runs that has the turn now.
+    half_published: bool = false,
 }
 
 @derive(Show)
-priv struct GroupEvents { commits: u64 = 0, together: u64 = 0, on_unpublished: u64 = 0, conflicts: u64 = 0, lost: u64 = 0, faults: u64 = 0, stranger: u64 = 0, stranger_waits: u64 = 0, kept: u64 = 0, not_kept: u64 = 0 }
+priv struct GroupEvents {
+    commits: u64 = 0, together: u64 = 0, on_unpublished: u64 = 0, conflicts: u64 = 0, lost: u64 = 0, faults: u64 = 0, stranger: u64 = 0, stranger_waits: u64 = 0, kept: u64 = 0, not_kept: u64 = 0,
+    statements: u64 = 0, waited_for_others: u64 = 0, lost_while_running: u64 = 0, had_to_wait: u64 = 0, failed_alone: u64 = 0,
+}
 
-/// Every commit that is not published fails.
+priv fn GroupTruth.runs(e: GroupTruth) -> bool { e.members.any { m => m.stage == .Runs } }
+
+/// Every commit that is not published fails, and every statement that saw one.
 priv fn GroupTruth.lose(mut e: GroupTruth, mut happened: GroupEvents) {
-    for i in 0..e.members.len() { if e.members[i].stage != .Idle && e.members[i].stage != .Changed && e.members[i].place >= e.published && !e.members[i].lost { e.members[i].lost = true; happened.lost += 1 } }
+    for i in 0..e.members.len() {
+        let m = e.members[i]
+        if m.stage == .Idle || m.stage == .Changed || m.needs <= e.published || m.lost { continue }
+        e.members[i].lost = true
+        happened.lost += 1
+        if m.stage == .Runs { happened.lost_while_running += 1 }
+    }
     e.log.truncate(e.published)
 }
 
@@ -97,65 +132,130 @@ priv fn GroupTruth.lose(mut e: GroupTruth, mut happened: GroupEvents) {
 /// one. Then a commit that builds on that can fail to read it. If the snapshot was only half in the index, the next program
 /// repairs it. Nobody knows then whether a commit is missing, so open transactions can fail without a conflict.
 priv fn GroupTruth.failed(mut e: GroupTruth, mut happened: GroupEvents) {
-    assert e.fault || e.sync_failed
-    e.fault = false
+    let follows = e.sync_failed || e.half_published && e.runs()
+    assert e.fault || follows
+    // If this only follows from the last failure, the next one can still be to come.
+    if !follows { e.fault = false }
     happened.faults += 1
     for i in 0..e.members.len() { e.members[i].disturbed = true }
 }
 
+/// An append failed. Only this one commit may fail, unless the disk could not even remove its frames.
+priv fn GroupTruth.append_failed(mut e: GroupTruth, p: Pager, mut happened: GroupEvents) {
+    e.failed(mut happened)
+    let nobody_waits = std.sync.Shared.with_mutex(p.common.group) { mut group => group.waiting.is_empty() }
+    if nobody_waits { e.lose(mut happened) } else { happened.failed_alone += 1 }
+}
+
+/// What the statement does while it has the turn. Returns its error, or an empty text.
+priv fn run_statement(mut p: Pager, plan: Deed, seen: Vec<u64>) -> str needs { std.sys.Fs } {
+    try {
+        // It sees all commits before it, whether they are published or not.
+        if seen.len() % 2 == 0 { assert run(mut p, READ_COUNTERS)? == counters_after(seen) }
+        match plan {
+            .FindsNothing => { let _ = run(mut p, "UPDATE counters SET n = n + 1 WHERE n = -1")? }
+            .BreaksRule => { let _ = run(mut p, "INSERT INTO counters VALUES (20, 0, ''), (${p.session}, 0, '')")? }
+            _ => change_counters(mut p, p.session)?,
+        }
+        ""
+    } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
+}
+
 /// The next step of a session, and what must happen then.
-priv fn next_step_of(mut p: Pager, me: u64, read_all: bool, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn next_step_of(mut p: Pager, me: u64, plan: Deed, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let m = e.members[me]
     match m.stage {
         .Idle => {
-            try { p.begin_concurrent()? } catch { std.sys.IoError { .. } => return e.failed(mut happened), _ => ? }
-            if read_all { assert run(mut p, READ_COUNTERS)? == counters_after(e.log.view_of()[..e.published]) }
-            change_counters(mut p, p.session)?
-            m = Member { stage: .Changed, snapshot: e.published, read_all }
+            if plan == .Concurrent || plan == .ReadsAll {
+                try { p.begin_concurrent()? } catch { std.sys.IoError { .. } => return e.failed(mut happened), _ => ? }
+                if plan == .ReadsAll { assert run(mut p, READ_COUNTERS)? == counters_after(e.log.view_of()[..e.published]) }
+                change_counters(mut p, p.session)?
+                m = Member { stage: .Changed, plan, snapshot: e.published }
+            } else {
+                let error = try { p.begin_statement()?; "" } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
+                if error.contains("is changing the file") {
+                    assert e.runs()
+                    happened.had_to_wait += 1
+                    return
+                }
+                if error != "" { return e.failed(mut happened) }
+                assert !e.runs()
+                e.half_published = false
+                e.seen = e.log.clone()
+                m = Member { stage: .Runs, plan, needs: e.seen.len() }
+            }
         }
         .Changed => {
             let later = e.log.view_of()[m.snapshot..]
-            let conflict = later.any { session => session == STRANGER || m.read_all }
+            let conflict = later.any { session => session == STRANGER || m.plan == .ReadsAll }
             let on_unpublished = e.log.len() > e.published
             let error = try { p.append_in_turn()?; "" } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
             if error == "" {
-                assert !conflict
+                assert !conflict && !e.runs()
                 if on_unpublished { happened.on_unpublished += 1 }
-                m.stage = .Waits
-                m.place = e.log.len()
                 e.log.push(p.session)
+                m.stage = .Waits
+                m.needs = e.log.len()
+            } else if error.contains("is changing the file") {
+                assert e.runs() && p.in_transaction()
+                happened.had_to_wait += 1
             } else {
                 assert !p.in_transaction()
                 m.stage = .Idle
                 if error.contains("Please try again") {
                     assert conflict || m.disturbed
                     happened.conflicts += 1
-                } else {
-                    e.failed(mut happened)
-                    // Otherwise it failed before it came to the log.
-                    if error.contains("the change was not saved") { e.lose(mut happened) }
-                }
+                // Otherwise it failed before it came to the log.
+                } else if error.contains("the change was not saved") { e.append_failed(p, mut happened) } else { e.failed(mut happened) }
+            }
+        }
+        .Runs => {
+            let error = run_statement(mut p, m.plan, e.seen)
+            // After a sync that failed, this disk has zeros where the frames were. Then the statement can also find a damaged page.
+            if error == "" { assert m.plan != .BreaksRule } else { assert error.contains("UNIQUE") && m.plan == .BreaksRule || m.lost || m.disturbed || e.sync_failed }
+            let commits = error == "" && m.plan == .Statement
+            let waits = false
+            let lost = try { if commits { p.append_statement()? } else { waits = p.leave_group()? }; "" } catch { Refused { reason } => reason }
+            m.stage = .Idle
+            if lost != "" {
+                assert lost.contains("the change was not saved") && !p.in_transaction()
+                e.members[me] = m
+                if !m.lost { assert commits; e.append_failed(p, mut happened) }
+            } else {
+                assert !m.lost
+                if commits {
+                    e.log.push(p.session)
+                    m.needs += 1
+                    happened.statements += 1
+                } else { assert waits == (m.needs > e.published) && !p.in_transaction() }
+                if commits || waits { m.stage = .Waits }
             }
         }
         .Waits => {
             let syncing = e.members.any { other => other.stage == .Syncs || other.stage == .Synced }
             match move p.next_step() {
                 .Take(answer) => {
-                    let error = try { p.take_answer(answer)?; "" } catch { Refused { reason } => reason }
+                    let commits = m.plan != .FindsNothing && m.plan != .BreaksRule
+                    let error = if commits { try { p.take_answer(answer)?; "" } catch { Refused { reason } => reason } } else if answer is .Failed { reason, gone } { p.lost_ground(reason, gone).reason } else { "" }
                     if m.lost { assert error.contains("the change was not saved") } else {
-                        assert error == "" && m.place < e.published
-                        happened.commits += 1
+                        assert error == "" && m.needs <= e.published
+                        if commits { happened.commits += 1 } else { happened.waited_for_others += 1 }
                     }
                     assert !p.in_transaction()
                     m = Member {}
                 }
                 .Sync(sync) => {
-                    assert !syncing && !m.lost && sync.count == e.log.len() - e.published
+                    // Nobody makes a sync only to hear that all is safe.
+                    assert !syncing && !m.lost && m.needs > e.published
+                    let waiting: u64 = 0
+                    for other in e.members { if other.waits() && other.needs > e.published { waiting += 1 } }
+                    assert sync.count == waiting
                     m.stage = .Syncs
                     e.sync = sync
+                    e.synced = e.log.len()
                 }
                 .Wait(flag) => {
-                    assert syncing && !m.lost && m.place >= e.published
+                    assert syncing && !m.lost && m.needs > e.published
                     std.sync.Shared.release(move flag)
                 }
             }
@@ -170,10 +270,10 @@ priv fn next_step_of(mut p: Pager, me: u64, read_all: bool, mut e: GroupTruth, m
             let saved = std.sync.Shared.with_mutex(p.common.group) { mut group => group.answers.get_view(p.session) is .Some(CommitAnswer.Saved { .. }) }
             if saved {
                 assert !m.lost && !e.sync_failed
-                e.published += e.sync.count
-                if e.sync.count > 1 { happened.together += 1 }
+                if e.synced > e.published + 1 { happened.together += 1 }
+                e.published = e.synced
             } else {
-                if !m.lost && !e.sync_failed { e.failed(mut happened) }
+                if !m.lost && !e.sync_failed { e.failed(mut happened); e.half_published = true }
                 if !m.lost || e.sync_failed { e.lose(mut happened) }
                 m.lost = true
             }
@@ -203,12 +303,12 @@ priv fn commit_of_stranger(mut p: Pager, mut e: GroupTruth, mut happened: GroupE
     } catch { Refused { reason } => reason, std.sys.IoError { .. } => "the disk failed" }
     p.rollback()
     if error == "" {
-        assert e.log.len() == e.published
+        assert e.log.len() == e.published && !e.runs()
         e.log = next
         e.published += 1
         happened.stranger += 1
     } else if error.contains("is changing the file") {
-        assert e.log.len() > e.published
+        assert e.log.len() > e.published || e.runs()
         happened.stranger_waits += 1
     } else { e.failed(mut happened) }
 }
@@ -267,11 +367,11 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
                     e.repair_disk()
                 }
                 _ => {
-                    let read_all = rng.below(6) == 0
+                    let plan = [Deed.ReadsAll, .Concurrent, .Concurrent, .Concurrent, .Statement, .Statement, .Statement, .FindsNothing, .BreaksRule][rng.below(9)]
                     match me {
-                        0 => next_step_of(mut one, 0, read_all, mut e, mut happened)?,
-                        1 => next_step_of(mut two, 1, read_all, mut e, mut happened)?,
-                        _ => next_step_of(mut three, 2, read_all, mut e, mut happened)?,
+                        0 => next_step_of(mut one, 0, plan, mut e, mut happened)?,
+                        1 => next_step_of(mut two, 1, plan, mut e, mut happened)?,
+                        _ => next_step_of(mut three, 2, plan, mut e, mut happened)?,
                     }
                 }
             }
@@ -284,21 +384,23 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
     if e.log.len() > e.published { if count == e.log.len() { happened.kept += 1 } else { happened.not_kept += 1 } }
 }
 
-test "commits of three sessions share their syncs in every order, also when the disk or the power fails" {
+test "statements and commits of three sessions share their syncs in every order, also when the disk or the power fails" {
     let file = make_counters()
     let happened = GroupEvents {}
-    for seed in 0..600 { provide { std.sim.SimDisk, std.sys.SimFs } { play_group(file, seed, mut happened)? } }
+    for seed in 0..1200 { provide { std.sim.SimDisk, std.sys.SimFs } { play_group(file, seed, mut happened)? } }
     dbg("$happened")
     let e = happened
     assert e.commits > 1000 && e.together > 100 && e.on_unpublished > 100 && e.conflicts > 100 && e.lost > 10 && e.faults > 50
+    assert e.statements > 1000 && e.waited_for_others > 100 && e.lost_while_running > 10 && e.had_to_wait > 100 && e.failed_alone > 10
     assert e.stranger > 50 && e.stranger_waits > 50 && e.kept > 10 && e.not_kept > 10
 }
 
 // --- One order, and a power loss at every call ---
 
 /// Three commits. The pages of the later ones are made on those of the first, which is not safe yet. With `late`, the third
-/// one comes while the log is synced for the first two. `answers` counts the answers.
-priv fn three_commits(late: bool, mut answers: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// one comes while the log is synced for the first two. With `statements`, the second and third one have no BEGIN, and between them there
+/// is one that finds nothing. `answers` counts the answers.
+priv fn three_commits(late: bool, statements: bool, mut answers: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let database = Database.new(SCHOOL)
     defer database.close()
     let one = database.open_session(1)?
@@ -307,18 +409,27 @@ priv fn three_commits(late: bool, mut answers: u64) needs { std.sys.Fs } fails {
     defer two.kill()
     let three = database.open_session(3)?
     defer three.kill()
+    let nothing = database.open_session(4)?
+    defer nothing.kill()
     one.begin_concurrent()?
-    two.begin_concurrent()?
-    three.begin_concurrent()?
     change_counters(mut one, 1)?
-    change_counters(mut two, 2)?
-    change_counters(mut three, 3)?
+    if !statements {
+        two.begin_concurrent()?
+        change_counters(mut two, 2)?
+        three.begin_concurrent()?
+        change_counters(mut three, 3)?
+    }
     one.append_in_turn()?
-    two.append_in_turn()?
-    if !late { three.append_in_turn()? }
+    append_counters(mut two, 2, statements)?
+    if statements {
+        nothing.begin_statement()?
+        let _ = run(mut nothing, "DELETE FROM counters WHERE n = 7")?
+        assert nothing.leave_group()?
+    }
+    if !late { append_counters(mut three, 3, statements)? }
     match move one.next_step() {
         .Sync(sync) => {
-            if late { three.append_in_turn()? }
+            if late { append_counters(mut three, 3, statements)? }
             let error: Option<str> = try { one.wal.sync()?; Option.None } catch { e => Option.Some("${e.kind}") }
             one.end_sync(sync, error)
         }
@@ -327,15 +438,25 @@ priv fn three_commits(late: bool, mut answers: u64) needs { std.sys.Fs } fails {
     }
     one.wait_for_answer()?
     answers += 1
+    // An answer to this one says that the second commit is safe too.
+    if statements { nothing.wait_for_others()?; answers += 1 }
     two.wait_for_answer()?
-    answers += 1
+    if !statements { answers += 1 }
     three.wait_for_answer()?
     answers += 1
 }
 
+/// Appends the commit of a session. A statement does all of its work now.
+priv fn append_counters(mut p: Pager, session: u64, statement: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !statement { return p.append_in_turn()? }
+    p.begin_statement()?
+    change_counters(mut p, session)?
+    p.append_statement()?
+}
+
 test "a power loss while three commits share a sync leaves a start of their order, with all that were answered" {
     let file = make_counters()
-    for late in [false, true] {
+    for (late, statements) in [(false, false), (true, false), (false, true), (true, true)] {
         let found: Vec<u64> = [0, 0, 0, 0]
         let step: u64 = 1
         loop {
@@ -345,7 +466,7 @@ test "a power loss while three commits share a sync leaves a start of their orde
                     prepare(file, false)?
                     let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
                     answers = 0
-                    let _ = try { three_commits(late, mut answers)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false }
+                    let _ = try { three_commits(late, statements, mut answers)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false }
                     let _ = std.sim.Disk.run(.CutCrash { seed })?
                     found[commits_left([1, 2, 3], answers)?] += 1
                 }
@@ -399,9 +520,23 @@ test "when a sync fails, the commits that wait for it fail, and so do those that
 
 priv fn why_no_answer(mut p: Pager) -> str needs { std.sys.Fs } { try { p.wait_for_answer()?; "" } catch { Refused { reason } => reason } }
 
-/// Two commits. While the log is synced for the first one, the write or sync number `at` of the second one fails. Then another
-/// program makes a commit, if `stranger_comes`, and the sync of the first one fails too. Returns whether the second one failed.
-priv fn two_failures(at: u64, stranger_comes: bool) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The write, truncate, or sync number `at` fails. With `stays`, all later ones fail too.
+priv layer BreaksAt(at: u64, stays: bool): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { break_at(calls, at, stays)?; std.sys.Fs.write_at(fd, from, bytes)? }
+    fn truncate(fd: std.os.Fd, size: u64) fails { std.sys.IoError } { break_at(calls, at, stays)?; std.sys.Fs.truncate(fd, size)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { break_at(calls, at, stays)?; std.sys.Fs.sync(fd, how)? }
+    ..
+}
+
+priv fn break_at(calls: view std.sync.Shared<std.sync.Mutex<u64>>, at: u64, stays: bool) fails { std.sys.IoError } {
+    let now = std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n += 1; n })
+    if now == at || stays && now > at { fail std.sys.io(.Denied, "") }
+}
+
+/// Two commits. While the log is synced for the first one, the call number `at` of the second one fails. With `stays`, the disk also
+/// refuses to remove what is in the log already. Returns whether the second one failed.
+priv fn failing_append(at: u64, stays: bool, statement: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let database = Database.new(SCHOOL)
     defer database.close()
     let one = database.open_session(1)?
@@ -412,50 +547,54 @@ priv fn two_failures(at: u64, stranger_comes: bool) -> bool needs { std.sim.Disk
     for _ in 0..4 { commit_of(mut one, 1)? }
     let _ = one.checkpoint(.Passive)?
     one.begin_concurrent()?
-    two.begin_concurrent()?
     change_counters(mut one, 1)?
-    change_counters(mut two, 2)?
+    if !statement { two.begin_concurrent()?; change_counters(mut two, 2)? }
     one.append_in_turn()?
     let failed = false
     match move one.next_step() {
         .Sync(sync) => {
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
-            failed = why_no_append(mut two).contains("the change was not saved")
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-            if failed && stranger_comes {
-                // Nothing waits in the log now, so another program can write to it.
-                let stranger = Pager.open(SCHOOL)?
-                defer stranger.kill()
-                commit_of(mut stranger, STRANGER)?
-            }
-            one.end_sync(sync, .Some("the disk is broken"))
+            if statement { two.begin_statement()?; change_counters(mut two, 2)? }
+            provide { BreaksAt(at, stays) } { failed = why_no_append(mut two).contains("the change was not saved") }
+            assert failed != two.in_transaction()
+            let stranger = Pager.open(SCHOOL)?
+            defer stranger.kill()
+            let stranger_waits = (try { commit_of(mut stranger, STRANGER)?; "" } catch { Refused { reason } => reason, _ => ? }).contains("is changing the file")
+            // If all commits failed, nothing waits in the log now, so another program can write to it.
+            assert stranger_waits == !(failed && stays)
+            // The sync can also work, because it began before the disk broke. That does not bring the commits back.
+            one.end_sync(sync, if failed && stays && at % 2 == 0 { .Some("the disk is broken") } else { one.wal.sync()?; .None })
         }
         .Wait(flag) => { std.sync.Shared.release(move flag); assert false }
         .Take(_) => { assert false }
     }
-    assert why_no_answer(mut one).contains("the change was not saved")
+    assert why_no_answer(mut one).contains("the change was not saved") == (failed && stays)
+    if !failed { two.wait_for_answer()? }
     failed
 }
 
-priv fn why_no_append(mut p: Pager) -> str needs { std.sys.Fs } { try { p.append_in_turn()?; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" } }
+priv fn why_no_append(mut p: Pager) -> str needs { std.sys.Fs } {
+    try { if p.concurrent { p.append_in_turn()? } else { p.append_statement()? }; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+}
 
-test "a write that fails ends all commits that wait, and the sync that still runs for them changes nothing any more" {
+test "a write that fails ends only its own commit, or all that wait if the disk cannot even remove it" {
     let file = make_counters()
-    let failures: u64 = 0
-    for at in 1..80u64 {
-        for stranger_comes in [false, true] {
-            provide { std.sim.SimDisk, std.sys.SimFs } {
-                prepare(file, false)?
-                let failed = two_failures(at, stranger_comes)?
-                std.sim.Disk.crash(at)
-                // This also checks that nothing of the failed commits is there.
-                let _ = if failed && stranger_comes { commits_left([1, 1, 1, 1, STRANGER], 5)? } else { commits_left([1, 1, 1, 1], 4)? }
-                if failed { failures += 1 }
+    for statement in [false, true] {
+        for stays in [false, true] {
+            let failures: u64 = 0
+            for at in 1..40u64 {
+                provide { std.sim.SimDisk, std.sys.SimFs } {
+                    prepare(file, false)?
+                    let failed = failing_append(at, stays, statement)?
+                    std.sim.Disk.crash(at)
+                    // This also checks that nothing of the failed commits is there.
+                    let _ = if !failed { commits_left([1, 1, 1, 1, 1, 2], 6)? } else if stays { commits_left([1, 1, 1, 1, STRANGER], 5)? } else { commits_left([1, 1, 1, 1, 1], 5)? }
+                    if failed { failures += 1 }
+                }
             }
+            dbg("writes that failed: $failures")
+            assert failures > 2
         }
     }
-    dbg("writes that failed: $failures")
-    assert failures > 5
 }
 
 test "after the last session deleted the log, the next commit locks the new one" {
@@ -486,48 +625,54 @@ priv fn commit_of(mut p: Pager, session: u64) needs { std.sys.Fs } fails { std.s
     p.commit()?
 }
 
-test "a commit that cannot read the pages of one before it leaves nothing of them behind" {
-    let file = make_counters()
-    let failed: u64 = 0
-    for at in 1..200u64 {
-        provide { std.sim.SimDisk, std.sys.SimFs } {
-            prepare(file, false)?
-            let database = Database.new(SCHOOL)
-            defer database.close()
-            let one = database.open_session(1)?
-            defer one.close()
-            let two = database.open_session(2)?
-            defer two.close()
-            one.begin_concurrent()?
-            two.begin_concurrent()?
-            change_counters(mut one, 1)?
-            change_counters(mut two, 2)?
-            one.append_in_turn()?
-            // The read number `at` fails. Often that is before this commit or after it.
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
-            let appended = try { two.append_in_turn()?; true } catch { Refused { .. } | std.sys.IoError { .. } => false }
-            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-            if !appended { failed += 1 }
-            match move one.next_step() {
-                .Sync(sync) => {
-                    one.end_sync(sync, .Some("the disk is broken"))
-                    assert why_no_answer(mut one) != ""
-                }
-                .Wait(flag) => { std.sync.Shared.release(move flag); assert false }
-                // The other commit failed when some of its frames were in the log already.
-                .Take(answer) => { assert (try { one.take_answer(answer)?; "" } catch { Refused { reason } => reason }) != "" }
-            }
-            if appended { assert why_no_answer(mut two) != "" }
-            // The frames of the failed commit now have other pages.
-            one.begin_concurrent()?
-            let _ = run(mut one, "INSERT INTO counters VALUES (20, 0, '${"y".repeat(9000)}')")?
-            one.commit()?
-            assert rows_now(mut two, "SELECT length(filler) FROM counters WHERE id > 14")? == ["9000"]
-            assert rows_now(mut two, "SELECT n FROM counters WHERE id < 20 ORDER BY id")? == counters_after([])
+/// The first session has a commit in the log, and then its sync fails. Meanwhile, the second one commits or begins a statement on top
+/// of it, and its read number `at` fails. Often that is before this step or after it. Returns whether the step failed.
+priv fn unreadable_commit(file: Vec<u8>, at: u64, statement: bool) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    prepare(file, false)?
+    let database = Database.new(SCHOOL)
+    defer database.close()
+    let one = database.open_session(1)?
+    defer one.close()
+    let two = database.open_session(2)?
+    defer two.close()
+    one.begin_concurrent()?
+    change_counters(mut one, 1)?
+    if !statement { two.begin_concurrent()?; change_counters(mut two, 2)? }
+    one.append_in_turn()?
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+    let failed = try { if statement { two.begin_statement()? } else { two.append_in_turn()? }; false } catch { Refused { .. } | std.sys.IoError { .. } => true }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    match move one.next_step() {
+        .Sync(sync) => {
+            one.end_sync(sync, .Some("the disk is broken"))
+            assert why_no_answer(mut one) != ""
         }
+        .Wait(flag) => { std.sync.Shared.release(move flag); assert false }
+        // The other commit failed when some of its frames were in the log already.
+        .Take(answer) => { assert (try { one.take_answer(answer)?; "" } catch { Refused { reason } => reason }) != "" }
     }
-    dbg("a read of the commit failed: $failed times")
-    assert failed > 5
+    if !failed {
+        if statement { assert try { two.give_up()?; false } catch { Refused { .. } => true } } else { assert why_no_answer(mut two) != "" }
+    }
+    // The frames of the failed commit now have other pages.
+    one.begin_concurrent()?
+    let _ = run(mut one, "INSERT INTO counters VALUES (20, 0, '${"y".repeat(9000)}')")?
+    one.commit()?
+    assert rows_now(mut two, "SELECT length(filler) FROM counters WHERE id > 14")? == ["9000"]
+    assert rows_now(mut two, "SELECT n FROM counters WHERE id < 20 ORDER BY id")? == counters_after([])
+    failed
+}
+
+test "who cannot read the pages of a commit before it keeps nothing of them" {
+    let file = make_counters()
+    for statement in [false, true] {
+        let failures: u64 = 0
+        for at in 1..200u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } { if unreadable_commit(file, at, statement)? { failures += 1 } }
+        }
+        dbg("statement: $statement, a read failed: $failures times")
+        assert failures > 5
+    }
 }
 
 /// Before the call number `at` to the file system, another session makes a commit. Its own calls go around this layer.

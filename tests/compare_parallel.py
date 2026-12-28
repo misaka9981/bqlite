@@ -106,8 +106,9 @@ def check_closing(folder, number):
 
 
 def check_kills(folder, number, kills):
-    """Kills the program in the middle of its commits, again and again with the same file. Each commit adds one row. So the rows
-    say how many commits are left, and each answer says which number its commit had. Returns how many commits had no answer yet."""
+    """Kills the program in the middle of its commits, again and again with the same file. Each commit adds one row, some of
+    them by a statement without BEGIN. So the rows say how many commits are left, and each answer says which number its commit had.
+    Returns how many commits had no answer yet."""
     rng = random.Random(f"kill {number}")
     db = new_file(folder, f"kill-{number}.db", "CREATE TABLE t(id INTEGER PRIMARY KEY, x)")
     before, unanswered = set(), 0
@@ -115,7 +116,7 @@ def check_kills(folder, number, kills):
         sessions = rng.randint(4, 8)
         ids = [[(round * 1000 + i) * 10 + session for i in range(1000)] for session in range(sessions)]
         answers = [folder / f"kill-{number}-{session}.txt" for session in range(sessions)]
-        files = write_files(db, [f".output {answer}\n" + "".join(f"BEGIN CONCURRENT;\nINSERT INTO t VALUES ({id}, '{'x' * rng.choice([1, 100, 3000])}');\nCOMMIT;\n.sessions\n" for id in rows) for answer, rows in zip(answers, ids)])
+        files = write_files(db, [f".output {answer}\n" + "".join(KINDS[rng.choice(["concurrent", "alone"])].format(f"INSERT INTO t VALUES ({id}, '{'x' * rng.choice([1, 100, 3000])}')") + "\n.sessions\n" for id in rows) for answer, rows in zip(answers, ids)])
         for answer in answers:
             answer.write_text("")
         process = subprocess.Popen([programs.bqlite, "parallel", str(db), *map(str, files)], stdout=subprocess.DEVNULL)

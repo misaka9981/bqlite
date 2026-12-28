@@ -23,7 +23,7 @@ import measure_wal
 import programs
 from programs import check
 
-COMMITS = 600  # Of each session with BEGIN CONCURRENT.
+COMMITS = 600  # Of each session whose commits can share a sync.
 ONE_BY_ONE = 800  # Of all sessions together, for commits that cannot share a sync, because more sessions do not make them faster.
 KINDS = {
     "BEGIN CONCURRENT": "BEGIN CONCURRENT; {insert} COMMIT;",
@@ -77,7 +77,7 @@ def write(folder, name, kind, writers):
     db = folder / f"{name}-{kind}-{writers}.db".replace(" ", "-")
     programs.create(db)
     programs.run_bqlite(db, "PRAGMA journal_mode = WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, writer, n);")
-    each = COMMITS if kind == "BEGIN CONCURRENT" else ONE_BY_ONE // writers
+    each = COMMITS if name == "bqlite" and kind != "BEGIN IMMEDIATE" else ONE_BY_ONE // writers
     files = [folder / f"{number}.sql" for number in range(writers)]
     lines = [[KINDS[kind].format(insert=f"INSERT INTO t(writer, n) VALUES ({number}, {i});") + "\n" for i in range(each)] for number in range(writers)]
     times = []

@@ -492,18 +492,23 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
     }
     // Without BEGIN, the statement is a transaction of its own.
     if !shell.session.pager.in_transaction() {
+        let writes = !typed.only_reads()
         // Taking the lock before anything is read means that another program cannot make a commit in between. If this must wait for
         // the lock, nothing is known yet that could get old.
-        try { shell.start(!typed.only_reads())? } catch { Refused { reason } => return shell.report(reason), _ => ? }
+        try { if alone && writes { shell.session.pager.begin_statement()? } else { shell.start(writes)? } } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
-    errdefer { if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() } }
-    let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, whole_second(std.sys.Clock.wall()), shell.joins)?
+    // A statement alone that writes can see commits of others that are not safe yet. So it prints nothing before its transaction is
+    // over, also no error.
+    let failed: Option<str> = .None
+    let planned = false
     try {
+        let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, whole_second(std.sys.Clock.wall()), shell.joins)?
+        planned = true
         match move work {
             .Print(plan) => { shell.print_rows(mut plan)?; shell.session.known.keep(typed.shape, .Print(plan)) }
-            .Insert(insert) => if run_plain_insert(mut shell.session.pager, mut shell.session.known, insert)? is .Some(reason) { shell.report(reason) },
+            .Insert(insert) => failed = run_plain_insert(mut shell.session.pager, mut shell.session.known, insert)?,
             .Change(change) => {
-                if run_change(mut shell.session.pager, mut change)? is .Some(reason) { shell.report(reason) }
+                failed = run_change(mut shell.session.pager, mut change)?
                 shell.session.known.keep(typed.shape, .Change(change))
             }
             .Explain(text) => shell.print(text)?,
@@ -511,11 +516,19 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
         if alone { shell.session.pager.commit()? }
     } catch {
         Refused { reason } => {
-            if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() }
-            shell.report(reason)
-        },
-        e => fail e,
+            if alone && !shell.give_up() { return }
+            if !planned { fail Refused { reason } }
+            failed = .Some(reason)
+        }
+        e => { if alone && !shell.give_up() { return }; fail e }
     }
+    if failed is .Some(reason) { shell.report(reason) }
+}
+
+/// Ends the transaction of a statement that failed. If what the statement saw does not exist any more, its own error means nothing. Then
+/// this reports the other one, and returns false.
+fn Shell.give_up(mut shell: Shell) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try { shell.session.pager.give_up()?; true } catch { Refused { reason } => { shell.report(reason); false } }
 }
 
 /// Starts the transaction of the pager. If this fails, a BEGIN that came before still counts.

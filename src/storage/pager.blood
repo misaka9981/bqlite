@@ -69,6 +69,8 @@ pub linear struct Pager {
     /// Whether this transaction began with BEGIN CONCURRENT, and what it read then. See src/txn/database.blood.
     concurrent: bool,
     reads: Reads,
+    /// Whether this transaction is a statement without BEGIN that has the turn in the group now. See src/txn/group.blood.
+    in_group: bool,
     /// Whether somebody can need the rows that this transaction changed, and these rows.
     keeps_changes: bool,
     changes: Vec<RowChange>,
@@ -135,6 +137,7 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pag
         unmet_before: Map.new(),
         concurrent: false,
         reads: Reads.new(),
+        in_group: false,
         keeps_changes: false,
         changes: [],
         changes_before: 0,
@@ -187,14 +190,26 @@ fn Pager.begin_if_free(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sy
 
 /// Starts a transaction that will write, and keeps all other writers away. If one is there already, this waits for its end.
 /// The transaction has no lock and knows nothing of the file until then, so it stops nobody, and nothing that it knows gets old.
-pub fn Pager.begin_to_write(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
+pub fn Pager.begin_to_write(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None { p.begin_in_turn(.Write)? }
+
+/// Starts the transaction of one statement that will write. With a log, it shares its sync with the statements of other sessions.
+/// It can see commits that are not safe yet. So nobody may hear anything of what it saw before `commit` or `give_up` returned, and if
+/// that fails, it saw nothing.
+pub fn Pager.begin_statement(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None { p.begin_in_turn(.Statement)? }
+
+fn Pager.begin_in_turn(mut p: Pager, want: Want) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .None {
     let patience = p.patience()
-    if p.wait_for_turn(.Write, patience) {
+    if p.wait_for_turn(want, patience) {
         errdefer p.leave_turn()
         loop {
-            if p.begin_if_free()? {
-                if p.lock_to_write()? { return p.begin_operation() }
+            if want == .Statement && p.wal.is_open() {
+                if p.begin_in_group()? { return p.begin_operation() }
+            } else if p.begin_if_free()? {
+                // The first transaction of a session finds out whether there is a log.
+                let shares = want == .Statement && p.wal.is_open()
+                if !shares && p.lock_to_write()? { return p.begin_operation() }
                 p.end_transaction()
+                if shares { continue }
             }
             if !patience.pause() { break }
         }
@@ -306,8 +321,8 @@ pub fn Pager.start_writing(mut p: Pager) needs { std.sys.Fs } fails { std.sys.Io
 /// A concurrent transaction needs no lock here, because it only changes its own copies of the pages. See `Pager.catch_up`.
 fn Pager.lock_to_write(mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !p.can_write { fail Refused { reason: "you may only read this file. Check its permissions." } }
-    if p.concurrent {
-        // Its commit takes the lock.
+    if p.concurrent || p.in_group {
+        // Its commit takes the lock, or the group has it.
     } else if !p.wal.is_open() {
         if !lock_reserved(p.file)? { return false }
     } else {
@@ -396,12 +411,17 @@ fn Pager.forget_changes(mut p: Pager) {
 }
 
 /// Forgets the changes and ends the transaction. The file was never touched.
-pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } {
+pub fn Pager.rollback(mut p: Pager) needs { std.sys.Fs } { p.give_up() ?? () }
+
+/// The same, and it fails if what this transaction saw was taken back. This can happen only after `begin_statement`. Then this waits
+/// until that is safe.
+pub fn Pager.give_up(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
+    if p.in_group { return if p.leave_group()? { p.wait_for_others()? } }
     p.end_transaction()
     p.leave_turn()
 }
 
-/// The same, but it is still the turn of this session.
+/// Forgets the changes and ends the transaction, but it is still the turn of this session.
 fn Pager.end_transaction(mut p: Pager) needs { std.sys.Fs } {
     p.forget_changes()
     p.unmet = Map.new()
@@ -422,11 +442,14 @@ pub fn Pager.commit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, 
     for rule in p.unmet.keys() { fail Refused { reason: rule.clone() } }
     // Everything must be in the pages before the first byte goes to the journal or to the log.
     try { p.write_all_waiting()? } catch {
-        std.sys.IoError { kind, .. } => { p.rollback(); fail not_even_begun("$kind") }
-        Refused { reason } => { p.rollback(); fail not_even_begun(reason) }
+        std.sys.IoError { kind, .. } => { p.give_up()?; fail not_even_begun("$kind") }
+        Refused { reason } => { p.give_up()?; fail not_even_begun(reason) }
     }
-    if p.changed.is_empty() { return p.rollback() }
-    if p.concurrent { p.commit_in_group()? } else if p.wal.is_open() { p.commit_to_log()? } else { p.commit_with_journal()? }
+    if p.changed.is_empty() { return p.give_up()? }
+    if p.concurrent || p.in_group {
+        if p.concurrent { p.append_in_turn()? } else { p.append_statement()? }
+        p.wait_for_answer()?
+    } else if p.wal.is_open() { p.commit_to_log()? } else { p.commit_with_journal()? }
 }
 
 fn not_even_begun(reason: str) -> Refused { Refused { reason: "the change was not saved: $reason. The file is as it was before." } }
@@ -606,7 +629,7 @@ fn Pager.open_log_if_used(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoE
     p.wal.start_reading()?
 }
 
-/// The commit of a transaction that holds the write lock itself. Those of BEGIN CONCURRENT are in src/txn/group.blood.
+/// The commit of a transaction that holds the write lock itself. All others are in src/txn/group.blood.
 fn Pager.commit_to_log(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
     let before = p.wal.now
     try {
@@ -620,7 +643,7 @@ fn Pager.commit_to_log(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
         std.sys.IoError { kind, .. } => { let gone = p.wal.take_back(before); fail p.not_saved("$kind", gone) }
         Refused { reason } => { let gone = p.wal.take_back(before); fail p.not_saved(reason, gone) }
     }
-    p.remember_commit(before)
+    if p.noted_commit(before) is .Some(commit) { std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.commits.push(commit) } }
     p.saved(1)
 }
 
@@ -631,11 +654,17 @@ fn Pager.make_room(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, R
     p.wal.make_room()?
 }
 
+/// Forgets everything that this session knows about the frames of the log, because some of them can be gone: its own ones, or others that
+/// were not published. The next frames with these numbers can have other pages. If somebody makes the same commit again, the
+/// state is even the same as before, but the pages in the cache can have what a broken disk gave.
+fn Pager.forget_frames(mut p: Pager) {
+    p.wal.forget_pages()
+    p.cache = Cache.new(.Counter(0))
+}
+
 /// The commit failed, so this transaction ends with nothing. `gone` is what `Wal.take_back` returned.
 fn Pager.not_saved(mut p: Pager, reason: str, gone: bool) -> Refused needs { std.sys.Fs } {
-    // What this session knows about the frames includes its own ones, and maybe others that failed. The next frames with these
-    // numbers can have other pages.
-    p.wal.forget_pages()
+    p.forget_frames()
     p.rollback()
     Refused { reason: "the change was not saved: $reason. ${if gone { "The file is as it was before." } else { "Nobody sees it, but a power loss before the next commit could bring it back." }}" }
 }

@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 12, and 13a.
+Done: blocks 1 to 12, and 13a and 13b.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -385,7 +385,7 @@ COMMIT: nobody committed since 7
 - **One sync for many commits:** the commit of a `BEGIN CONCURRENT` takes its turn, checks its reads, and adds its pages to the log, but does not sync yet. The next one can already build on it. Then one of them syncs the log for all that are in it, and only then others see these commits, and each one is answered. While that sync runs, the next commits gather. So eight writers do not wait for eight syncs. If the sync or an append fails, all commits that nobody sees yet fail, also those that came during the sync, because they build on the others.
 - **After a crash,** the log can hold commits that were not answered yet. Recovery keeps the first ones that are complete. This is right: they are a start of the same order.
 - **The commit knows every changed row, its old and new values, and its place in the order.** A later stream of changes can start from there.
-- **Other transactions keep their own sync.** `BEGIN`, `BEGIN IMMEDIATE`, and statements alone work as in block 8.
+- **Other transactions keep their own sync.** `BEGIN` and `BEGIN IMMEDIATE` work as in block 8. Since block 13b, statements alone share syncs too.
 - **Other programs get their turn.** Busy writers would never release the write lock. So after 2 seconds they leave it free for 200 ms. A waiting sqlite3 got it after 2.1 seconds at most.
 - **The log grows up to 4 MB ahead,** with zeros. On macOS, a write that makes a file longer waits until a running sync of this file is done. A write inside the file does not.
 - **Measured** with `tests/measure_writers.py`, commits per second:
@@ -638,3 +638,34 @@ now:     session 1   writes ........ commits, wakes 2
 
   sqlite3 has no line. Whoever has just written usually gets the lock again, and the others sleep. bqlite is fair, and pays for it with its breaks, which cost about a tenth of the commits.
 - **Not covered:** each wait for a lock may take the whole time, so a statement with a journal can wait twice as long as the pragma says. A session that never waits makes no break for other programs. A TRUNCATE checkpoint of sqlite3 and a waiting concurrent `COMMIT` can stop each other until one of them gives up.
+
+### 13b: single statements share a sync
+
+```text
+session 1   run, append | sync for 1 ................ publish, answer |
+session 2                 run, append | wait ............................| sync for 2 and 3 ... |
+session 3                               run, append | wait ............................|
+```
+
+| File | Owns |
+|---|---|
+| `src/txn/group.blood` | Who shares a sync, and why nobody hears anything that could still disappear |
+| `src/txn/statement_tests.blood` | Statements on top of commits that are not safe yet |
+
+- **With a log, a statement without `BEGIN` runs in the turn of the group.** It begins on the newest state, also if that is not on the disk yet, and adds its pages behind it. Then the next one runs, while the disk still works for the first.
+- **It cannot conflict.** Only one statement runs at a time, so nothing that it read gets old. It needs no check of its reads and no second run.
+- **It says nothing before everything it saw is safe.** This is also true for an error, and for an UPDATE that found no row: "nothing there" is only right if the DELETE before it survives.
+- **If a sync fails, everything built on it falls too,** also the statement that runs at that moment. Each one gets the error of the commit that was lost, whatever it saw or said meanwhile. The session forgets all pages that it knows, because a broken disk can give zeros for them.
+- **If the pages of one commit do not fit on the disk, only this commit fails.** In 9b, that ended the whole group.
+- **A statement holds no mutex while it runs.** It can take seconds, and those before it still get their answers.
+- **Measured,** single INSERTs per second with a log. One sync takes 3.9 ms, so no more than 255 fit into one second:
+
+| Sessions | 1 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| block 13a | 234 | 209 | 198 | 199 |
+| block 13b | 232 | 459 | 914 | 1,844 |
+| commits per sync | 1.0 | 2.0 | 3.9 | 7.7 |
+| sqlite3 | 241 | 235 | 238 | 235 |
+
+- **Checked:** random orders of three sessions with a failing disk and a power loss, 1,000 random histories, and 150 kills. Every answered commit was left.
+- **Not covered:** explicit transactions with `BEGIN` or `BEGIN IMMEDIATE` still sync alone. A `RETURNING` (block 14) must keep its rows until the commit is answered. A session that writes alone without a pause makes no break for other programs.

@@ -27,7 +27,7 @@ pub fn run_change(mut pager: Pager, mut change: ChangePlan) -> Option<str> needs
 fn Pager.after_broken(mut pager: Pager, reason: str, action: OnConflict) -> str needs { std.sys.Fs } fails { Refused } {
     if action == .Fail { return reason.clone() }
     if action != .Rollback { fail Refused { reason: reason.clone() } }
-    pager.rollback()
+    pager.give_up()?
     fail Refused { reason: "$reason. The whole transaction was rolled back." }
 }
 

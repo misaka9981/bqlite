@@ -62,7 +62,7 @@ fn Pager.keep_writers_away(p: Pager, mut patience: Patience) -> bool needs { std
 /// Sleeps before a checkpoint asks again for what readers hold. Returns false if it must go on without that.
 fn Pager.pause_for_readers(p: Pager, mut patience: Patience) -> bool {
     // A COMMIT after BEGIN CONCURRENT is a reader too. If it stands in line behind this checkpoint, each would wait for the other.
-    let commit_waits = std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.line.view_linear().any { waiter => waiter.want == .Group } }
+    let commit_waits = std.sync.Shared.with_mutex(p.common.turns) { mut turns => turns.line.view_linear().any { waiter => waiter.want == .Commit } }
     !commit_waits && patience.pause()
 }
 

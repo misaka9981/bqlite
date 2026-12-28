@@ -524,9 +524,9 @@ class ParallelHistory(History):
     def play(self):
         self.make_file()
         self.first = self.last
-        # In half of the histories, only concurrent transactions write.
-        self.only_concurrent = self.rng.random() < 0.5
-        with_other = not self.only_concurrent and self.rng.random() < 0.5
+        # In half of the histories, all writers can share their syncs: concurrent transactions, and statements without BEGIN.
+        self.all_share = self.rng.random() < 0.5
+        with_other = not self.all_share and self.rng.random() < 0.5
         with_lists = self.rng.random() < 0.1
         plans = [self.random_file(with_lists) for _ in range(self.rng.randint(4, 8))]
         files = [self.path.with_name(f"{self.path.name}-{number}.sql") for number in range(1, len(plans) + 1)]
@@ -557,11 +557,12 @@ class ParallelHistory(History):
         """The steps of one session. A text is a statement that starts or ends a transaction, or a checkpoint."""
         plan = []
         for _ in range(self.rng.randint(3, 8)):
-            kind = "BEGIN CONCURRENT" if self.only_concurrent else self.rng.choice(["BEGIN CONCURRENT"] * 7 + ["BEGIN", "BEGIN IMMEDIATE", "alone"])
+            kind = self.rng.choice(["BEGIN CONCURRENT"] * 5 + ["alone"] * 5 + ([] if self.all_share else ["BEGIN", "BEGIN IMMEDIATE"]))
             if self.rng.random() < 0.04:
-                plan.append(f"PRAGMA wal_checkpoint({'PASSIVE' if self.only_concurrent else self.rng.choice(['PASSIVE', 'TRUNCATE'])});")
+                plan.append(f"PRAGMA wal_checkpoint({'PASSIVE' if self.all_share else self.rng.choice(['PASSIVE', 'TRUNCATE'])});")
             if kind == "alone":
-                plan.append(self.random_step(False))
+                # Several in a row, because one is much shorter than a transaction.
+                plan += [self.generator.change_list() if with_lists and self.rng.random() < 0.08 else self.random_step(False) for _ in range(self.rng.randint(1, 4))]
                 continue
             plan.append(f"{kind};")
             for _ in range(self.rng.randint(1, 5)):
@@ -669,6 +670,7 @@ class ParallelHistory(History):
 
     def finish_in_file(self, transaction, how):
         transaction.how, transaction.snapshot, transaction.made = how, self.saw, self.made if how == "committed" else 0
+        transaction.together = self.together
         self.done.append(transaction)
         if transaction.made:
             self.seen[f"commits whose sync saved {self.together}"] += 1
@@ -691,12 +693,15 @@ class ParallelHistory(History):
         for number, transaction in zip(free, theirs):
             transaction.snapshot, self.commits[number] = number - 1, transaction
         self.seen["sqlite3: committed"] += len(theirs)
+        self.check_syncs(last)
 
         for self.last in range(self.first, last + 1):
             if self.last > self.first:
                 transaction = self.commits[self.last]
                 if transaction.snapshot >= self.last:
                     self.fail(f"commit {self.last} says that it saw commit {transaction.snapshot}")
+                if transaction.kind == "alone" and transaction.snapshot != self.last - 1:
+                    self.fail(f"a statement without BEGIN made commit {self.last}, but it did not see the commit before it, only commit {transaction.snapshot}")
                 if different := transaction.run_again(self.serial):
                     self.fail(f"not serializable: the transaction of session {transaction.session} saw commit {transaction.snapshot}, and in its place as commit {self.last} it gives another result", different)
                 self.seen["made again on newer pages"] += transaction.kind == "BEGIN CONCURRENT" and transaction.snapshot < self.last - 1
@@ -705,6 +710,20 @@ class ParallelHistory(History):
                     self.check_transaction(transaction, last)
         if wrong := [transaction.snapshot for transaction in self.done if not self.first <= transaction.snapshot <= last]:
             self.fail("transactions saw commits that nobody made", wrong)
+
+    def check_syncs(self, last):
+        """The commits of one sync come one after another, and all of them know how many they are."""
+        number = self.first + 1
+        while number <= last:
+            together = 1 if self.commits[number].kind == "sqlite3" else self.commits[number].together
+            group = [self.commits.get(other) for other in range(number, number + together)]
+            if together > 1 and not all(other and other.kind != "sqlite3" and other.together == together for other in group):
+                self.fail(f"commit {number} says that its sync saved {together} commits, but the next ones say something else", [other and (other.kind, other.made, other.kind != "sqlite3" and other.together) for other in group])
+            kinds = {other.kind for other in group}
+            if together > 1 and "alone" in kinds:
+                self.seen["syncs that statements without BEGIN shared"] += 1
+                self.seen["syncs that they shared with concurrent transactions"] += "BEGIN CONCURRENT" in kinds
+            number += together
 
     def check_transaction(self, transaction, last):
         """Here the serial copy is in the state of its snapshot."""
@@ -743,6 +762,8 @@ def main():
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
     both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits")
+    for what in ("syncs that statements without BEGIN shared", "syncs that they shared with concurrent transactions"):
+        check(seen[f"threads, {what}"] > counts[ParallelHistory] / 20, f"there are hardly any {what}", seen)
     check(seen["threads, refused because it read something before"], "no transaction of a thread was refused", seen)
     for what in ("read an old state", *both, *(f"threads, {what}" for what in both)):
         check(seen[what], f"this never happened: {what}", seen)
