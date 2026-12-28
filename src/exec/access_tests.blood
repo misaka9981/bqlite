@@ -135,7 +135,7 @@ test "an index gives the order, or the rows are sorted" {
             ("t WHERE a IN (3, 1) ORDER BY a DESC", "7 8 4 2", false), ("t WHERE a IN (3, 1) ORDER BY b, id", "8 2 4 7", true), ("t WHERE id IN (5, 1, 3) ORDER BY id DESC", "5 3 1", false),
             ("t WHERE a > 1 ORDER BY a DESC LIMIT 2", "7 5", false), ("t WHERE a IS NULL ORDER BY b", "6 3", false),
             // A join keeps the order of its first table, but not that of the second one.
-            ("t JOIN u ON x = a ORDER BY a DESC, t.id DESC", "5 1 8 4 2", true), ("t JOIN u ON x = a ORDER BY a DESC", "5 1 8 4 2", false), ("t JOIN u WHERE id = 1 ORDER BY id, x", "1 1", true), ("t RIGHT JOIN u ON x = a ORDER BY a DESC, id", "1 5 2 4 8", true),
+            ("t JOIN u ON x = a ORDER BY a DESC, t.id DESC", "5 1 8 4 2", true), ("t CROSS JOIN u ON x = a ORDER BY a DESC", "5 1 8 4 2", false), ("t JOIN u WHERE id = 1 ORDER BY id, x", "1 1", true), ("t RIGHT JOIN u ON x = a ORDER BY a DESC, id", "1 5 2 4 8", true),
         ] {
             let found = std.text.join(run(mut db, "SELECT id FROM $query")?, " ")
             let sorted = std.text.join(run(mut db, "EXPLAIN SELECT id FROM $query")?, "\n").contains("sort by")

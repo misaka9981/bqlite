@@ -17,13 +17,9 @@ pub struct Scope {
     pub end: u64,
     /// A query in FROM does not see the tables next to it.
     pub hidden: bool,
-    /// Whether an expression used a name of an outer query.
-    pub uses_outer: bool,
-    /// The first value that was used so far, and the position after the last one. A condition can run as soon as these
-    /// values are there. See `Planner.conditions`.
-    pub least: u64,
-    pub needs: u64,
-    /// Every value that was used so far.
+    /// The values of outer queries that were used so far. If there are any, the query is correlated.
+    pub outer: Vec<u64>,
+    /// Every value of its own that was used so far.
     pub used: Vec<u64>,
 }
 
@@ -42,7 +38,7 @@ pub struct Shared { pub name: str, pub kind: JoinKind }
 
 pub struct Alias { pub name: str, pub value: Expr }
 
-pub fn Scope.new(first: u64) -> Scope { Scope { tables: [], aliases: [], calls: [], first, end: first, hidden: false, uses_outer: false, least: std.u64.MAX, needs: 0, used: [] } }
+pub fn Scope.new(first: u64) -> Scope { Scope { tables: [], aliases: [], calls: [], first, end: first, hidden: false, outer: [], used: [] } }
 
 /// Adds a table after the others. The values of its rows are its columns and then the rowid.
 pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
@@ -129,11 +125,9 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
         let found = find_columns(p.scopes[level].tables, prefix, name.text)?
         if !found.is_empty() {
             for column in found {
-                p.scopes[level].least = std.num.min(p.scopes[level].least, column.at)
-                p.scopes[level].needs = std.num.max(p.scopes[level].needs, column.at + 1)
                 p.scopes[level].used.push(column.at)
+                for inner in level + 1..p.scopes.len() { p.scopes[inner].outer.push(column.at) }
             }
-            for inner in level + 1..p.scopes.len() { p.scopes[inner].uses_outer = true }
             return bound_columns(found)
         }
         if prefix.is_some() { continue }

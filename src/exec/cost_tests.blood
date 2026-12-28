@@ -8,8 +8,8 @@ test "EXPLAIN ANALYZE puts the real rows next to the estimated ones" {
         for sql in ["CREATE INDEX By_G ON spread(g)", "CREATE TABLE Few(x)", "INSERT INTO few VALUES (3), (3), (99)", "ANALYZE"] { let _ = run(mut db, sql)? }
         // Each g has 200 rows. The numbers say that, but not that nobody has 99. Large and small letters do not matter in names.
         assert run(mut db, "EXPLAIN ANALYZE SELECT id FROM few JOIN spread ON g = x WHERE x < 1000")? == [
-            "project id -- about 200 rows, really 400", "`-- join: for each row of the first input, run the second one -- about 200 rows, really 400",
-            "    |-- filter (x < 1000) -- about 1 row, really 3", "    |   `-- scan Few: all rows -- about 3 rows, really 3",
+            "project id -- about 300 rows, really 400", "`-- join: for each row of the first input, run the second one -- about 300 rows, really 400",
+            "    |-- filter (x < 1000) -- about 2 rows, really 3", "    |   `-- scan Few: all rows -- about 3 rows, really 3",
             "    `-- filter (g = x) -- about 200 rows for each start, really 400 in 3 starts",
             "        `-- scan spread: with the index By_G, without reading the table, only where (g = x) -- about 200 rows for each start, really 400 in 3 starts",
             "pages used: 7, read from the file: 0",
@@ -74,7 +74,7 @@ test "INDEXED BY forces an index, or the statement is refused" {
             assert std.text.join(run(mut db, "SELECT $query")?, " ") == rows
         }
         // Only the condition of the join says that b is large enough.
-        assert run(mut db, "SELECT x, a FROM u JOIN t INDEXED BY some ON b > 1 AND x = a")? == ["1|1", "3|3"]
+        assert run(mut db, "SELECT x, a FROM u JOIN t INDEXED BY some ON b > 1 AND x = a ORDER BY x")? == ["1|1", "3|3"]
         assert why_not(mut db, "SELECT a FROM t INDEXED BY some WHERE b > 0")? == "the index some cannot be used for this query, because it does not have all rows that the query needs"
         for sql in ["SELECT a FROM t INDEXED BY gone", "UPDATE t INDEXED BY x SET a = 1", "DELETE FROM t INDEXED BY x"] { assert why_not(mut db, sql)?.starts_with("the table t has no index ") }
         let _ = run(mut db, "UPDATE t INDEXED BY a SET c = 9 WHERE a = 2")?

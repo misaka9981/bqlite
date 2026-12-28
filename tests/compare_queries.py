@@ -10,6 +10,8 @@ Half of the databases have random indexes. sqlite3 gets only the unique ones, an
 answers come from the tables alone. bqlite answers twice: with NOT INDEXED, and with its indexes. Then it has no statistics,
 right ones, or random wrong ones, which may only change the plans. The script counts how many queries used an index.
 
+Then bqlite answers twice more: with hash joins or loops wherever they are possible, and with random orders and joins.
+
 Run from the repository root: python3 -I tests/compare_queries.py [--full]
 """
 
@@ -346,16 +348,22 @@ def compare(folder, seed):
         programs.create(ours)
         given = [(sql.replace(NOT_INDEXED, ""), ordered) for sql, ordered in statements] if use_indexes else statements
         counts += compare_answers(ours, seed, given, answers, use_indexes)
+        for joins in ("hashes" if seed % 2 else "loops", str(seed)) if use_indexes == writer.indexed else ():
+            again = folder / f"{seed}-{joins}.db"
+            programs.create(again)
+            # Without the COMMIT at the end, nobody must wait for the disk.
+            compare_answers(again, seed, given[:-1], answers, use_indexes, joins)
+            counts[f"databases with {joins if joins == 'hashes' or joins == 'loops' else 'random joins'}"] += 1
         if use_indexes:
             counts += plans(ours, [sql for sql, _ in given if sql.startswith("SELECT") and not sql.startswith("SELECT rowid")])
     return counts
 
 
-def compare_answers(ours, seed, statements, answers, use_indexes):
+def compare_answers(ours, seed, statements, answers, use_indexes, joins=""):
     texts = [sql for sql, _ in statements]
     if use_indexes:
         texts = programs.with_statistics(seed, texts)
-    one, our_errors = run([programs.bqlite, "shell", str(ours)], texts)
+    one, our_errors = run([programs.bqlite, "shell", str(ours)], texts, joins=joins)
     other, their_errors = answers
     counts = collections.Counter(statements=len(statements))
     for number, (sql, ordered) in enumerate(statements):
@@ -368,7 +376,7 @@ def compare_answers(ours, seed, statements, answers, use_indexes):
             a, b = sorted(a), sorted(b)
         if (reason is None) != (wanted is None) or a != b:
             setup = [text for text in texts[:number] if not text.startswith("SELECT")]
-            check(False, f"seed {seed}, statement {number}", ";\n  ".join(setup) + ";", f"\n  {sql};\n", f"bqlite:  {one[number].decode()[:700]!r} {reason}", f"sqlite3: {other[number].decode()[:700]!r} {wanted}")
+            check(False, f"seed {seed}, statement {number}, joins {joins or 'by cost'}", ";\n  ".join(setup) + ";", f"\n  {sql};\n", f"bqlite:  {one[number].decode()[:700]!r} {reason}", f"sqlite3: {other[number].decode()[:700]!r} {wanted}")
         counts["refused by both"] += reason is not None
         counts["with rows"] += len(a) > 1
         for word in ("JOIN", "GROUP BY", "EXISTS", " IN (SELECT", "UNION", "EXCEPT", "INTERSECT", "UPDATE"):

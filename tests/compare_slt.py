@@ -4,13 +4,11 @@ Each query is right, wrong, or refused. Refused means that bqlite says which par
 One wrong answer ends the script with 1. So does another number of right answers than RIGHT.
 
 Many queries of select5.test join up to 64 tables, and they name them in an order where most tables have nothing in
-common with those before. bqlite joins in the order of the text until block 10, so 20 tables can already mean 10 to the
-power of 8 rows. Queries on more tables than --joins (16) are not run. They are counted on their own, and never as right.
+common with those before. In that order, 20 tables would already mean 10 to the power of 8 rows, and 64 would never end.
 
-Run from the repository root: python3 -I tests/compare_slt.py [--joins 20]
+Run from the repository root: python3 -I tests/compare_slt.py
 """
 
-import argparse
 import collections
 import concurrent.futures
 import decimal
@@ -27,7 +25,7 @@ import programs
 from programs import check
 
 # When bqlite learns more SQL, this number grows. It must never get smaller.
-RIGHT = 152_677
+RIGHT = 153_253
 
 # In how many parts to run the files that take long.
 SLOW = {"select4.test": 8, "select5.test": 3}
@@ -39,7 +37,6 @@ ERROR = re.compile(r"error near line \d+: ")
 UNSUPPORTED = re.compile(r"bqlite (?:does not support|cannot keep) (.*?)(?: yet|, because|\.|$)")
 CHANGED_TABLE = re.compile(r"\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(\w+)", re.IGNORECASE)
 CREATED_TABLE = re.compile(r"\s*CREATE\s+(?:TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)", re.IGNORECASE)
-FROM = re.compile(r"\bFROM\s+(\w+(?:\s*,\s*\w+)+)\s+WHERE\b", re.IGNORECASE)
 WORDS = re.compile(r"\w+")
 
 
@@ -94,21 +91,14 @@ def is_right(lines, printed):
     return values == wanted
 
 
-def tables_joined(lines):
-    tables = FROM.search(sql_of(lines))
-    return tables[1].count(",") + 1 if tables else 1
-
-
-def compare_file(bqlite, path, most_tables, part=0, parts=1):
+def compare_file(bqlite, path, part=0, parts=1):
     """Compares a file. With several parts, each part runs all statements, but only its share of the queries."""
     started = time.monotonic()
     every = [lines for lines in programs.public_records(path) if lines[0].startswith(("statement ", "query "))]
     queries = [number for number, lines in enumerate(every) if lines[0].startswith("query ")]
     others = {number for i, number in enumerate(queries) if i % parts != part}
-    every = [lines for number, lines in enumerate(every) if number not in others]
-    records = [lines for lines in every if tables_joined(lines) <= most_tables]
+    records = [lines for number, lines in enumerate(every) if number not in others]
     counts, reasons = collections.Counter(), collections.Counter()
-    counts["not run"] = len(every) - len(records)
     # The tables that bqlite could not create or change, and why. Queries on them have no right answer.
     broken = {}
     for lines, printed in zip(records, answers(bqlite, path, records)):
@@ -141,9 +131,6 @@ def compare_file(bqlite, path, most_tables, part=0, parts=1):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--joins", type=int, default=16, help="run queries on up to this many tables")
-    most_tables = parser.parse_args().joins
     started = time.monotonic()
     files = programs.public_files()
     # Alone, one of the slow files would take as long as all others together.
@@ -152,18 +139,16 @@ def main():
     counts, reasons, times = collections.Counter(), collections.Counter(), []
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor() as pool:
         programs.build(pathlib.Path(folder))
-        for job in concurrent.futures.as_completed([pool.submit(compare_file, programs.bqlite, path, most_tables, part, parts) for path, part, parts in jobs]):
+        for job in concurrent.futures.as_completed([pool.submit(compare_file, programs.bqlite, path, part, parts) for path, part, parts in jobs]):
             more, why, took = job.result()
             times.append(took)
             counts.update(more)
             reasons.update(why)
-    total = counts["queries"] + counts["not run"]
-    print(f"compare_slt: of {total:,} public queries, {counts['right']:,} right ({counts['right, with rows']:,} of them have rows), 0 wrong, {counts['refused']:,} refused, {counts['not run']:,} not run ({time.monotonic() - started:.0f} s)")
-    print(f"  not run {counts['not run']:,}: joins of more than {most_tables} tables. They need block 10, which chooses the order of the tables")
+    print(f"compare_slt: of {counts['queries']:,} public queries, {counts['right']:,} right ({counts['right, with rows']:,} of them have rows), 0 wrong, {counts['refused']:,} refused ({time.monotonic() - started:.0f} s)")
     print("  slowest files:", ", ".join(f"{path} {seconds:.1f} s" for seconds, path in sorted(times, reverse=True)[:4]))
     for reason, count in reasons.most_common():
         print(f"  refused {count:,}: {reason}")
-    check(counts["right"] == RIGHT or most_tables != parser.get_default("joins"), f"the number of right answers changed from {RIGHT:,} to {counts['right']:,}. If it grew, write the new number into RIGHT.")
+    check(counts["right"] == RIGHT, f"the number of right answers changed from {RIGHT:,} to {counts['right']:,}. If it grew, write the new number into RIGHT.")
 
 
 if __name__ == "__main__":

@@ -1,87 +1,55 @@
 namespace bqlite
 
-// Two inputs into one: for each row on the left, all rows on the right that fit.
+// Joins two inputs. The plan can take the tables in another order than the text, but no value ever changes its position:
+//
+//   FROM a, b, c        a row:       | a1 a2 | b1 b2 | c1 c2 |
+//   first a, then c     in between:  | a1 a2 |  -  - | c1 c2 |      b is not there yet, so its values are NULL
+//
+// So a name means the same position in every step, `SELECT *` has the order of the text, and nothing must be put back at the
+// end. This costs some room for the values that are not there yet.
 
-/// What RIGHT JOIN and FULL JOIN need.
-pub struct FullJoin {
-    on: Vec<Formula>,
-    /// Whether a row of the left input without a partner counts too.
-    full: bool,
-    /// How many values a row of each input has.
-    left_width: u64,
-    right_width: u64,
+/// Where the values of both inputs go in the joined row.
+@derive(Copy)
+pub struct Places {
+    /// The position of the first value of the left and of the right input.
+    left: u64,
+    right: u64,
+    /// The position after the last value of the right input. There can be tables of the left input on both sides of it.
+    right_end: u64,
+    /// The length of the joined row. It ends after the last table that is there.
+    width: u64,
 }
 
-fn next_joined(optional: bool, width: u64, mut inputs: Vec<Operator>, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn next_joined(optional: bool, places: Places, first: u64, mut inputs: Vec<Operator>, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     loop {
         if state.current.is_none() {
             let .Some(left) = inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            state.current = .Some(joined(outer, left))
+            // For the right input, the row on the left is an outer row.
+            let row = Here { outer, row: [] }.all(first + places.width)
+            put(mut row, first + places.left, move left)
+            state.current = .Some(row)
             state.matched = false
-            inputs[1].restart(false)
+            inputs[1].restart()
         }
-        // For the right input, the row on the left is an outer row.
         let .Some(left) = state.current else { return .None }
-        let found = inputs[1].next(mut pager, mut queries, left)?
-        if found is .Some(right) {
+        if inputs[1].next(mut pager, mut queries, left)? is .Some(right) {
             state.matched = true
-            return .Some(joined(left.view_of()[outer.len()..], right))
+            let row = left.view_of()[first..].to_vec()
+            put(mut row, places.right, move right)
+            return .Some(row)
         }
-        let alone: Option<Vec<Value>> = if optional && !state.matched { .Some(joined(left.view_of()[outer.len()..], nulls(width))) } else { .None }
-        state.current = .None
-        if alone.is_some() { return alone }
+        let row = std.mem.take(mut state.current) ?? []
+        if optional && !state.matched { return .Some(row.view_of()[first..].to_vec()) }
     }
 }
 
-fn next_full_joined(join: FullJoin, mut inputs: Vec<Operator>, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if state.kept.is_none() {
-        // No condition was applied inside the right input, so every row of it is here. It uses nothing from the left, but
-        // its positions come after those of the left.
-        let rows = all_rows_of(mut inputs[1], mut pager, mut queries, joined(outer, nulls(join.left_width)))?
-        state.partners = Vec.filled<bool>(rows.len(), false)
-        state.count = rows.len()
-        state.kept = .Some(rows)
+/// Moves the values into the row, from position `at` on.
+fn put(mut row: Vec<Value>, at: u64, move values: Vec<Value>) {
+    let i = at
+    for v in move values {
+        row[i] = move v
+        i += 1
     }
-    let .Some(rows) = state.kept else { return .None }
-    // `count` is the next row on the right for the current row on the left.
-    loop {
-        if state.count == rows.len() {
-            if state.current is .Some(left) && join.full && !state.matched {
-                let alone = joined(left, nulls(join.right_width))
-                state.current = .None
-                return .Some(alone)
-            }
-            state.current = inputs[0].next(mut pager, mut queries, outer)?
-            if state.current.is_none() { break }
-            state.count = 0
-            state.matched = false
-        }
-        let .Some(left) = state.current else { break }
-        while state.count < rows.len() {
-            let i = state.count
-            state.count += 1
-            let row = joined(left, rows[i])
-            if all_true(join.on, Here { outer, row }, mut pager, mut queries)? {
-                state.matched = true
-                state.partners[i] = true
-                return .Some(row)
-            }
-        }
-    }
-    // The left input has ended. What is left are the rows on the right without a partner.
-    while state.checked < rows.len() {
-        let i = state.checked
-        state.checked += 1
-        if !state.partners[i] { return .Some(joined(nulls(join.left_width), rows[i])) }
-    }
-    .None
-}
-
-fn joined(left: [Value], right: [Value]) -> Vec<Value> {
-    let row = Vec.with_capacity<Value>(left.len() + right.len())
-    for v in left { row.push(v.clone()) }
-    for v in right { row.push(v.clone()) }
-    row
 }
 
 fn nulls(count: u64) -> Vec<Value> { Vec.filled<Value>(count, .Null) }

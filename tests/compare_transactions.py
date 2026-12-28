@@ -21,6 +21,7 @@ commit it saw, which one it made, and how many commits its sync saved. This is e
 import collections
 import concurrent.futures
 import contextlib
+import os
 import pathlib
 import random
 import re
@@ -71,12 +72,21 @@ class Step:
         if "ORDER BY" not in self.sql:
             self.rows.sort()
 
-    def for_sqlite(self, free=FREE):
-        """The same statement, but with the rowids that bqlite chose. The rows that bqlite did not add get those from `free` on."""
+    def for_sqlite(self, free=FREE, db=None):
+        """The same statement, but with the rowids that bqlite chose. The rows that are not there in the end get those from `free` on."""
         if not self.tokens:
             return in_rowid_order(self.sql)
-        chosen = dict(line.split("|") for line in self.rows)
-        return self.rowids({token: int(chosen.get(str(token), free + i)) for i, token in enumerate(self.tokens)})
+        chosen = {int(token): int(rowid) for token, rowid in (line.split("|") for line in self.rows)}
+        rowids = {token: chosen.get(token, free + i) for i, token in enumerate(self.tokens)}
+        if db and chosen and not self.error:
+            # A later row of the same statement can replace one. Until then, a row of c could refer to it. So its rowid matters,
+            # and it is the one next to that of its neighbor.
+            known = next(i for i, token in enumerate(self.tokens) if token in chosen)
+            for i, token in enumerate(self.tokens):
+                guess = chosen[self.tokens[known]] + i - known
+                if guess > 0 and guess not in rowids.values() and not db.execute(f"SELECT 1 FROM {self.table} WHERE rowid = {guess}").fetchall():
+                    rowids[token] = chosen.get(token, guess)
+        return self.rowids(rowids)
 
     def answer_of(self, db, sql):
         rows, error = [], ""
@@ -95,7 +105,7 @@ class Step:
 
     def run_again(self, db):
         """What is different in SQLite, or an empty text."""
-        sql = self.for_sqlite(self.free_rowid(db))
+        sql = self.for_sqlite(self.free_rowid(db), db)
         lines, error = self.answer_of(db, sql)
         same = lines == self.rows and bool(error) == bool(self.error) and self.error.startswith(error)
         return "" if same else f"{sql}\n    bqlite:  {self.rows} {self.error}\n    sqlite3: {lines} {error}"
@@ -140,7 +150,8 @@ class Transaction:
     def changed(self):
         """Whether it changed something. If not, its commit writes nothing, and its place in the order is its snapshot."""
         version, changes = self.state()
-        return (version, changes - self.undone) != self.before
+        # SQLite does not count the rows that ANALYZE writes.
+        return (version, changes - self.undone) != self.before or any(step.sql == "ANALYZE" and not step.error for step in self.steps)
 
     def run_first(self, step):
         """Runs a step in the state of the snapshot. Returns what is different."""
@@ -252,6 +263,7 @@ class Generator:
             f"SELECT {number}, rowid FROM {table} WHERE {where} ORDER BY {number}{self.rng.choice([', rowid', ' DESC, rowid DESC'])} LIMIT {self.rng.randint(1, 3)}",
             f"SELECT {number}, count(*) FROM {table} GROUP BY {number}",
             f"SELECT p.id, c.id, c.b FROM p JOIN c ON c.p = p.id WHERE p.a > {self.number()}" if self.rng.random() < 0.8 else "SELECT p.id, c.id FROM p LEFT JOIN c ON c.p = p.id",
+            f"SELECT p.id, c.id, k.rowid FROM k JOIN c ON c.b = k.x JOIN p ON p.id = c.p WHERE k.x < {self.number()}", "SELECT c.id, (SELECT count(*) FROM p JOIN k ON k.x = p.a WHERE p.id = c.p) FROM c",
             "SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.p = p.id)",
             f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {where})",
         ]))  # fmt: skip
@@ -273,7 +285,7 @@ class Generator:
         return Step(f"UPDATE {words}{table} SET {change} WHERE {where}")
 
     def change_list(self):
-        return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more"]))
+        return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more", "ANALYZE", "ANALYZE"]))
 
 
 class History:
@@ -282,6 +294,8 @@ class History:
     def __init__(self, path, seed):
         self.path, self.seed, self.seen, self.log = path, seed, collections.Counter(), []
         self.rng = random.Random(f"transactions {seed}")
+        # How a query joins decides which pages it reads, and so what bqlite writes down.
+        self.joins = ["", "loops", "hashes", str(seed)][seed % 4]
         self.generator = Generator(self.rng)
         # The commits so far, one after another.
         self.serial = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
@@ -308,7 +322,7 @@ class History:
         """The same random tables for both programs. The shell stays open as long as this history lasts."""
         programs.create(self.path)
         programs.use_wal(self.path, always=True)
-        self.shell = programs.bqlite_session(self.path)
+        self.shell = programs.bqlite_session(self.path, self.joins)
         self.shell.run(".nullvalue NULL")
         schema = list(self.generator.schema())
         for sql in schema:
@@ -491,6 +505,8 @@ class History:
                 self.fail("the file has other rows in the end", sql, ours, wanted)
         file.close()
         self.serial.close()
+        if self.joins == "hashes":
+            self.seen["hash joins in commits"] += sum("JOIN" in step.sql for transaction in self.commits.values() if transaction.kind != "sqlite3" for step in transaction.steps)
 
 
 # What `.sessions` says after each statement in a file of `parallel`.
@@ -515,7 +531,7 @@ class ParallelHistory(History):
             file.write_text(".nullvalue NULL\n" + "".join(f"{step}\n.sessions\n" for step in steps))
             self.log += [f"-- {file}", file.read_text()]
 
-        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen([programs.bqlite, "parallel", str(self.path), *map(str, files)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, "BQLITE_TEST_JOINS": self.joins})
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             other = pool.submit(self.write_with_sqlite3, process) if with_other else None
             out, errors = process.communicate(timeout=120)
@@ -726,7 +742,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
-    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed")
+    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits")
     for what in ("read an old state", *both, *(f"threads, {what}" for what in both)):
         check(seen[what], f"this never happened: {what}", seen)
     print(f"compare_transactions: {counts[History]} random histories in turns and {counts[ParallelHistory]} with threads are serializable, {time.monotonic() - started:.0f} seconds")

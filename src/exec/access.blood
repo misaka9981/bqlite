@@ -13,8 +13,10 @@ struct ColumnLimit {
     rule: Rule,
     /// The SQL text, for EXPLAIN.
     text: str,
-    /// Whether it uses a row of a table to the left.
+    /// Whether it uses a row of another table.
     from_left: bool,
+    /// See `Condition.part`.
+    part: Option<f64>,
 }
 
 enum Wanted {
@@ -42,7 +44,7 @@ struct Access {
     in_order: bool,
     /// Whether the index has all values that the query needs, so that the table is not read.
     covers: bool,
-    /// The rows that this way finds, and how many of them fulfil all conditions. `TableSource.choose` sets both.
+    /// The rows that this way finds, and how many of them fulfil all conditions. `TableSource.priced` sets both.
     estimate: Estimate,
     left: f64,
 }
@@ -116,7 +118,7 @@ fn access_by(move index: Option<Index>, parts: Vec<KeyColumn>, schema: Schema, f
     if order.first_only && access.range.is_empty() && access.equal.len() < parts.len() {
         let at = parts[access.equal.len()].at
         if at == order.keys[0].position && at != rowid {
-            access.range.push(ColumnLimit { at, wanted: .NotNull, rule: Rule { affinity: .Blob, collation: .Binary }, text: "${schema.columns[at - first].name} IS NOT NULL", from_left: false })
+            access.range.push(ColumnLimit { at, wanted: .NotNull, rule: Rule { affinity: .Blob, collation: .Binary }, text: "${schema.columns[at - first].name} IS NOT NULL", from_left: false, part: .None })
         }
     }
     access
@@ -126,7 +128,8 @@ fn ColumnLimit.is_one_value(limit: ColumnLimit) -> bool { limit.wanted is .Compa
 
 fn ColumnLimit.is_list(limit: ColumnLimit) -> bool { limit.wanted is .OneOf(_) | .InQuery(_) }
 
-/// The conditions that say something about one column alone.
+/// The conditions that say something about one column alone. What they compare it with comes from other tables, and the
+/// caller gives only conditions whose tables are joined already.
 fn column_limits(schema: Schema, first: u64, conditions: Vec<Condition>) -> Vec<ColumnLimit> {
     let limits: Vec<ColumnLimit> = []
     let rowid = first + schema.columns.len()
@@ -147,20 +150,21 @@ fn column_limits(schema: Schema, first: u64, conditions: Vec<Condition>) -> Vec<
         }
         for (column, wanted, rule) in move pairs {
             let .Column(at) = column else { continue }
-            if at < first || at > rowid || !wanted.known_before(first) { continue }
+            if at < first || at > rowid || !wanted.known_outside(first, rowid + 1) { continue }
             // For `column = 5`, a text column with '5.0' and '5' has the number 5 twice, but these texts do not stand together.
             if at != rowid && rule.affinity.is_number() && !schema.columns[at - first].affinity.is_number() { continue }
-            limits.push(ColumnLimit { at, wanted, rule, text: condition.text.clone(), from_left: condition.least < first })
+            limits.push(ColumnLimit { at, wanted, rule, text: condition.text.clone(), from_left: !condition.is_alone(first, rowid + 1), part: condition.part })
         }
     }
     limits
 }
 
-/// Whether a scan can start with this limit. `<>` finds almost everything, so it does not help.
-fn Wanted.known_before(wanted: Wanted, first: u64) -> bool {
+/// Whether a scan can start with this limit: it uses no value of the table, from `first` to `end`. `<>` finds almost
+/// everything, so it does not help.
+fn Wanted.known_outside(wanted: Wanted, first: u64, end: u64) -> bool {
     match wanted {
-        .Compare { op, value } => op != .NotEqual && value.known_before(first, true),
-        .OneOf(list) => list.view_of().all { value => value.known_before(first, true) },
+        .Compare { op, value } => op != .NotEqual && value.avoids(first, end, true),
+        .OneOf(list) => list.view_of().all { value => value.avoids(first, end, true) },
         .InQuery(_) | .NotNull => true,
     }
 }

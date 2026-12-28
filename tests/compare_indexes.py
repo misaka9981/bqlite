@@ -144,7 +144,8 @@ def first_format(folder):
 
 
 def damaged(folder, seed):
-    """Random bytes in the pages of indexes. bqlite may refuse the file or use it, but must never crash or hang."""
+    """Random bytes in the pages of indexes. bqlite may refuse the file or use it, but must never crash or hang.
+    A commit only writes the pages and waits for the disk, so most of these transactions end without one."""
     rng = random.Random(f"damaged indexes {seed}")
     db = folder / f"damaged-{seed}.db"
     new_file(db, (512, 0))
@@ -155,16 +156,16 @@ def damaged(folder, seed):
     sql = "BEGIN;\n" + "\n".join([
         "INSERT INTO t VALUES (3, 1000);", "INSERT INTO t VALUES (3, 5);", "INSERT OR REPLACE INTO t VALUES (3, 6);", "UPDATE t SET a = a || 'x' WHERE b % 40 = 0;", "DELETE FROM t WHERE b % 7 = 0;",
         "UPDATE OR IGNORE t SET b = b - 1;", f"INSERT INTO t VALUES ('{'x' * 3000}', 'new');", "CREATE UNIQUE INDEX k ON t(b, a);", "DELETE FROM t WHERE rowid < 300;", "DROP INDEX i;", "DROP TABLE t;",
-    ]) + "\nCOMMIT;"
+    ])
     used = 0
-    for _ in range(25):
+    for number in range(25):
         data = bytearray(good)
         for _ in range(rng.randint(1, 4)):
             page = (rng.choice(pages) - 1) * 512
             data[rng.choice([page + rng.randrange(16), page + rng.randrange(512)])] = rng.choice([0, 1, 2, 5, 10, 13, 127, 255, rng.randrange(256)])
         db.write_bytes(data)
         try:
-            done = subprocess.run([programs.bqlite, "shell", str(db)], input=sql.encode(), capture_output=True, timeout=20)
+            done = subprocess.run([programs.bqlite, "shell", str(db)], input=f"{sql}\n{'ROLLBACK' if number % 5 else 'COMMIT'};".encode(), capture_output=True, timeout=20)
         except subprocess.TimeoutExpired:
             check(False, f"bqlite hangs on a damaged index, seed {seed}")
         check(done.returncode in (0, 1) and b"trap" not in done.stderr, f"bqlite crashed on a damaged index, seed {seed}", done.stderr[-500:])

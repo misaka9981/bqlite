@@ -152,11 +152,11 @@ def both(db, sql):
 class Session:
     """A program that stays open, so that its transaction does too."""
 
-    def __init__(self, db, command, ask, end, translate=str):
+    def __init__(self, db, command, ask, end, translate=str, joins=""):
         """After each answer, the line `ask` makes the program print something that matches `end`. It must not read the file,
         because that would start a transaction after BEGIN."""
         self.ask, self.end, self.translate = ask, re.compile(end), translate
-        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.process = subprocess.Popen([*command, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, "BQLITE_TEST_JOINS": joins})
 
     def run(self, sql):
         """Runs SQL and returns what the program printed for it, errors too."""
@@ -201,8 +201,9 @@ def sqlite_session(db):
     return Session(db, [arg for arg in SQLITE if arg != "-bail"], ".print end of answer", rb"end of answer\n$")
 
 
-def bqlite_session(db):
-    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite)
+def bqlite_session(db, joins=""):
+    """`joins` says how to join: see TestJoins in src/exec/order.blood."""
+    return Session(db, [bqlite, "shell"], ".stats", rb"pages used: \d+, read from the file: \d+\n$", for_bqlite, joins)
 
 
 def with_statistics(seed, statements):

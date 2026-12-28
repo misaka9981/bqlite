@@ -123,6 +123,26 @@ test "a transaction that plans with the numbers of ANALYZE still writes down wha
     }
 }
 
+test "ANALYZE can be a part of a concurrent transaction" {
+    provide { std.sys.MemFs } {
+        let two = two_sessions()?
+        defer two.close()
+        // The first one makes the table for the numbers, and the second one replaces them.
+        for ages in ["3", "4"] {
+            two.a.begin_concurrent()?
+            let _ = run(mut two.a, "ANALYZE")?
+            two.a.commit()?
+            assert rows_now(mut two.b, "SELECT stat FROM sqlite_stat1 WHERE idx = 'by_age'")? == ["$ages 1"]
+            commit_alone(mut two.b, ["INSERT INTO people(name, age) VALUES ('Dan', 70 + $ages)"])?
+        }
+        // It read all rows.
+        two.a.begin_concurrent()?
+        let _ = run(mut two.a, "ANALYZE")?
+        commit_alone(mut two.b, ["DELETE FROM people WHERE id = 9"])?
+        assert why_no_commit(mut two.a)?.contains("deleted row 9 of people")
+    }
+}
+
 test "a commit on newer pages keeps the table and its indexes together" {
     provide { std.sys.MemFs } {
         let two = two_sessions()?

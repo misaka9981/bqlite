@@ -92,9 +92,9 @@ test "EXPLAIN shows where each condition of a join runs" {
         // The conditions of LEFT JOIN stay on its right side, and WHERE stays above for that side.
         assert steps(mut db, "SELECT pet FROM people LEFT JOIN pets ON owner = id AND name = 'Ann' AND pet = 'cat' WHERE id = 1 AND pets.city IS NULL")? == [
             "project pet", "`-- filter (pets.city IS NULL)",
-            "    `-- left join: for each row of the first input, run the second one. Without a match, use NULLs",
+            "    `-- left hash join on (owner = id): keep the first input in memory, and look up each row of the second one, only where (name = 'Ann'). Without a match, use NULLs",
             "        |-- filter (id = 1)", "        |   `-- scan people: only rowid 1",
-            "        `-- filter (owner = id) AND (name = 'Ann')", "            `-- keep the rows in memory", "                `-- filter (pet = 'cat')", "                    `-- scan pets: all rows",
+            "        `-- filter (pet = 'cat')", "            `-- scan pets: all rows",
         ]
     }
 }

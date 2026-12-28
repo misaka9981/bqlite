@@ -158,7 +158,7 @@ pub fn plan_change(move catalog: Catalog, statement: Statement, now: std.time.Da
     }
 }
 
-fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values([]), queries: [] }, writer: Writer { tables: [], keys: [], unmet: Map.new() }, chosen: .None, kind } }
+fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values(0, []), queries: [] }, writer: Writer { tables: [], keys: [], unmet: Map.new() }, chosen: .None, kind } }
 
 fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } {
     let writer = p.writer(insert.table.text, false)?
@@ -175,7 +175,7 @@ fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } 
     } else {
         // DEFAULT VALUES gives no column a value.
         targets = []
-        Operator.values([[]])
+        Operator.values(0, [[]])
     }
     ChangePlan { label: "insert into $name", source: p.finish(rows), writer, chosen: insert.on_conflict, kind: .Insert(targets) }
 }

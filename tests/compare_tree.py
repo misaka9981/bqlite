@@ -236,7 +236,8 @@ def open_during_changes(folder):
 
 
 def damaged(folder, seed):
-    """Random bytes in a file from sqlite3. bqlite may refuse it or read it, but must never crash or hang."""
+    """Random bytes in a file from sqlite3. bqlite may refuse it or read it, but must never crash or hang.
+    A commit only writes the pages and waits for the disk, so most of these transactions end without one."""
     rng = random.Random(seed)
     db = folder / f"damaged-{seed}.db"
     new_file(db, (512, 0))
@@ -252,9 +253,8 @@ DELETE FROM t WHERE rowid IN (600, 1500);
 INSERT INTO t VALUES(1, '{'x' * 3000}');
 CREATE TABLE v(a);
 DELETE FROM t WHERE rowid < 900;
-DROP TABLE t;
-COMMIT;"""
-    for _ in range(25):
+DROP TABLE t;"""
+    for number in range(25):
         data = bytearray(good)
         for _ in range(rng.randint(1, 5)):
             page = rng.randrange(len(good) // 512) * 512
@@ -262,7 +262,7 @@ COMMIT;"""
             data[at] = rng.choice([0, 1, 2, 5, 13, 127, 255, rng.randrange(256)])
         db.write_bytes(data)
         try:
-            done = subprocess.run([programs.bqlite, "shell", str(db)], input=sql.encode(), capture_output=True, timeout=20)
+            done = subprocess.run([programs.bqlite, "shell", str(db)], input=f"{sql}\n{'ROLLBACK' if number % 5 else 'COMMIT'};".encode(), capture_output=True, timeout=20)
         except subprocess.TimeoutExpired:
             check(False, f"bqlite hangs on a damaged file, seed {seed}")
         check(done.returncode in (0, 1) and b"trap" not in done.stderr, f"bqlite crashed on a damaged file, seed {seed}", done.stderr[-500:])

@@ -9,6 +9,8 @@ struct JoinStep {
     /// The positions of its values.
     first: u64,
     end: u64,
+    /// The values of outer queries that a query or a join in parentheses uses.
+    outer: Vec<u64>,
     /// Conditions that a row of this step must fulfil to join a row on the left.
     inside: Vec<Condition>,
     /// Conditions for the rows after this join. They cannot run earlier.
@@ -23,8 +25,27 @@ enum StepSource {
     Joined(Vec<JoinStep>),
 }
 
-/// One part of a chain of ANDs. It uses values of this query from position `least` up to, but without, `needs`.
-struct Condition { formula: Formula, text: str, least: u64, needs: u64 }
+/// One part of a chain of ANDs.
+struct Condition {
+    formula: Formula,
+    /// The SQL text, for EXPLAIN.
+    text: str,
+    /// The positions of the values that it uses: those of this query, and those of outer queries.
+    uses: Vec<u64>,
+    outer: Vec<u64>,
+    /// The part of all pairs of rows for which `a.x = b.y` is true, if an index of one of the two tables says it.
+    part: Option<f64>,
+}
+
+/// The position after the last value of this query that it uses. The condition can run as soon as these values are there.
+fn Condition.needs(condition: Condition) -> u64 {
+    let end: u64 = 0
+    for at in condition.uses { end = std.num.max(end, at + 1) }
+    end
+}
+
+/// Whether it uses only values of one table, from position `first` to `end`, and maybe of outer queries.
+fn Condition.is_alone(condition: Condition, first: u64, end: u64) -> bool { condition.uses.view_of().all { at => at >= first && at < end } }
 
 /// Reads FROM and WHERE, and adds the tables to the current scope. Without FROM there is one empty row.
 /// How each table is read is decided later, by `Planner.join_steps`, when it is known which values the query uses.
@@ -35,7 +56,7 @@ fn Planner.steps_of(mut p: Planner, from: Option<From>, where: Option<Expr>) -> 
         p.add_sources(tables, mut steps, mut on)?
     } else {
         let end = p.end()
-        steps.push(JoinStep { kind: .Inner, source: .Rows(Operator.values([[]])), first: end, end, inside: [], above: [] })
+        steps.push(JoinStep { kind: .Inner, source: .Rows(Operator.values(end, [[]])), first: end, end, outer: [], inside: [], above: [] })
     }
     for (step, expr) in on { for condition in move p.conditions(expr)? { place_on(mut steps, step, move condition)? } }
     let last = steps.len() - 1
@@ -51,10 +72,9 @@ fn Planner.conditions(mut p: Planner, expr: Expr) -> Vec<Condition> fails { Refu
         return parts
     }
     let top = p.scopes.len() - 1
-    p.scopes[top].least = std.u64.MAX
-    p.scopes[top].needs = 0
+    let (used, used_outer) = (p.scopes[top].used.len(), p.scopes[top].outer.len())
     let formula = p.bind(expr)?.formula.clone()
-    [Condition { formula, text: "$expr", least: p.scopes[top].least, needs: p.scopes[top].needs }]
+    [Condition { formula, text: "$expr", uses: p.scopes[top].used.view_of()[used..].to_vec(), outer: p.scopes[top].outer.view_of()[used_outer..].to_vec(), part: .None }]
 }
 
 // --- Where a condition runs ---
@@ -62,7 +82,7 @@ fn Planner.conditions(mut p: Planner, expr: Expr) -> Vec<Condition> fails { Refu
 /// Places a condition after ON, which belongs to the join of this step.
 fn place_on(mut steps: Vec<JoinStep>, step: u64, move condition: Condition) fails { Refused } {
     let is_outer = steps[step].kind != .Inner && steps[step].kind != .Cross
-    if condition.needs > steps[step].end {
+    if condition.needs() > steps[step].end {
         for s in steps { if is_outer || s.kind == .Right || s.kind == .Full { fail Refused { reason: "ON clause references tables to its right: ${condition.text}" } } }
     }
     // ON of an outer join decides who is a partner. It does not remove rows of the join, so it cannot move.
@@ -72,8 +92,9 @@ fn place_on(mut steps: Vec<JoinStep>, step: u64, move condition: Condition) fail
 /// Places a condition that removes rows after the join of step `last`. The earlier it runs, the fewer rows are left to join.
 fn place_condition(mut steps: Vec<JoinStep>, last: u64, move condition: Condition) {
     // The first step where all its values are there.
+    let needs = condition.needs()
     let at: u64 = 0
-    while at + 1 < steps.len() && steps[at].end < condition.needs { at += 1 }
+    while at + 1 < steps.len() && steps[at].end < needs { at += 1 }
     // RIGHT and FULL add rows with NULLs for everything on the left. The condition must see these rows too.
     for i in at + 1..std.num.max(at, last) + 1 { if steps[i].kind == .Right || steps[i].kind == .Full { at = i } }
     match steps[at].kind {
@@ -85,79 +106,110 @@ fn place_condition(mut steps: Vec<JoinStep>, last: u64, move condition: Conditio
 
 // --- The plan ---
 
-/// Joins the steps from left to right, in the order of the text. This is the place where another way to join, or another
-/// order of the tables, would be chosen. The estimate of each operator says what the plan costs up to there.
-/// Every name of the query must have its position before. Also returns whether the rows come in the wanted order.
+/// Joins the steps in the best order that `JoinSearch` finds. Every name of the query must have its position before. Also
+/// returns whether the rows come in the wanted order.
 fn Planner.join_steps(p: Planner, move steps: Vec<JoinStep>, order: RowOrder) -> (Operator, bool) fails { Refused } {
-    let start = steps[0].first
-    // A join keeps the order of its left input. But RIGHT and FULL add more rows at the end.
-    let keeps_order = !(steps.view_of().any { step => step.kind == .Right || step.kind == .Full })
-    let plan: Option<Operator> = .None
-    let in_order = false
-    for step in move steps {
-        let JoinStep { kind, source, first, end, inside, above } = move step
-        let next = if move plan is .Some(left) {
-            if kind == .Right || kind == .Full {
-                let formulas = [condition.formula.clone() for condition in inside]
-                left.full_join(p.rows_of(move source, first, [])?, FullJoin { on: formulas, full: kind == .Full, left_width: first - start, right_width: end - first }, inside)
-            } else {
-                let right = p.right_input(move source, first, inside, left.estimate.rows)?
-                left.join(right, kind == .Left, end - first)
-            }
-        } else if source is .Table(table) {
-            let access = p.access_of(table, first, inside, if keeps_order { order } else { RowOrder.any() })?
-            in_order = access.in_order
-            table.scan(move access, inside)
-        } else {
-            p.rows_of(move source, first, inside)?
-        }
-        plan = .Some(next.filter(above))
+    let used = p.scopes[p.scopes.len() - 1].used
+    let ready: Vec<JoinStep> = []
+    for step in move steps { ready.push(p.without_parentheses(move step)?) }
+    if ready.len() == 1 && ready[0].source is .Table(table) {
+        let access = table.choose(ready[0].first, ready[0].inside, used, order)?
+        let in_order = access.in_order
+        return (table.scan(ready[0].first, move access, ready[0].inside), in_order)
     }
-    (plan ?? Operator.values([[]]), in_order)
+    // As in SQLite. A set of tables is one number, with one bit for each.
+    if ready.len() > 64 { fail Refused { reason: "at most 64 tables can be joined, but this query joins ${ready.len()}" } }
+    let search = JoinSearch.new(move ready, used.clone(), order.clone(), p.catalog.joins)
+    let plan = search.run()?
+    (search.operators(plan.choices), !order.keys.is_empty() && plan.in_order)
 }
 
-/// The best way to read a table of the current query.
-fn Planner.access_of(p: Planner, source: TableSource, first: u64, conditions: Vec<Condition>, order: RowOrder) -> Access fails { Refused } {
-    source.choose(first, conditions, p.scopes[p.scopes.len() - 1].used, order)?
+/// A join in parentheses is planned alone, and is then like a query in FROM.
+fn Planner.without_parentheses(p: Planner, move step: JoinStep) -> JoinStep fails { Refused } {
+    let JoinStep { kind, source, first, end, outer, inside, above } = move step
+    let rows: StepSource = match move source {
+        .Joined(steps) => {
+            for inner in steps {
+                outer.append_copy(inner.outer)
+                for condition in inner.inside { outer.append_copy(condition.outer) }
+                for condition in inner.above { outer.append_copy(condition.outer) }
+            }
+            .Rows(p.join_steps(move steps, RowOrder.any())?.0)
+        }
+        other => other,
+    }
+    JoinStep { kind, source: rows, first, end, outer, inside, above }
 }
 
 /// The conditions stay in a filter, so the access may give too many rows, but never too few.
-fn TableSource.scan(source: TableSource, move access: Access, conditions: Vec<Condition>) -> Operator {
+fn TableSource.scan(source: TableSource, first: u64, move access: Access, conditions: Vec<Condition>) -> Operator {
     let left = access.left
-    Operator.scan(source.table.clone(), source.name.clone(), move access).filter_to(conditions, left)
+    Operator.scan(source.table.clone(), source.name.clone(), first, move access).filter_to(conditions, left)
 }
 
-/// The right input of a join. It starts again for each of the `starts` rows on the left.
-fn Planner.right_input(p: Planner, move source: StepSource, first: u64, conditions: Vec<Condition>, starts: f64) -> Operator fails { Refused } {
-    // Conditions that use nothing from the left give the same rows each time. So they run once, and the rows stay in memory.
-    let alone = [condition.clone() for condition in conditions if condition.least >= first]
-    let with_left = [condition.clone() for condition in conditions if condition.least < first]
-    let .Table(table) = source else {
-        let input = p.rows_of(move source, first, alone)?.keep()
-        return input.filter(with_left)
+/// The operators for the chosen order.
+fn JoinSearch.operators(mut search: JoinSearch, choices: Vec<JoinChoice>) -> Operator {
+    let start = search.steps[0].first
+    let plan = search.input(choices[0])
+    let places = Places { left: search.steps[choices[0].step].first - start, right: 0, right_end: 0, width: search.steps[choices[0].step].end - start }
+    // The values of outer queries that the plan uses so far.
+    let outer = search.outer_of(choices[0])
+    for choice in choices.view_of()[1..] {
+        let right = search.input(choice)
+        let step = search.steps[choice.step]
+        places.right = step.first - start
+        places.right_end = step.end - start
+        places.width = std.num.max(places.width, places.right_end)
+        if choice.way == .Loop {
+            plan = plan.join(right, start, step.kind == .Left, places, choice.estimate)
+        } else {
+            let (keys, equal, on): (Vec<JoinKey>, Vec<Condition>, Vec<Condition>) = ([], [], [])
+            for condition in search.conditions_with(choice) {
+                if search.key_of(choice.step, condition) is .Some(key) { keys.push(key); equal.push(condition.clone()) } else { on.push(condition.clone()) }
+            }
+            let keeps_left = choice.way == .KeepLeft
+            let kept = if keeps_left { outer.clone() } else { search.outer_of(choice) }
+            for condition in equal { kept.append_copy(condition.outer) }
+            let (all_left, all_right) = (step.kind == .Left || step.kind == .Full, step.kind == .Right || step.kind == .Full)
+            plan = plan.hash_join(right, start, HashJoin { keys, on: formulas_in(on), keeps_left, all_left, all_right, places, outer: kept }, equal, on, choice.estimate)
+        }
+        plan = plan.filter(step.above)
+        places.left = 0
+        outer.append_copy(search.outer_of(choice))
+        for condition in search.conditions_with(choice) { outer.append_copy(condition.outer) }
+        for condition in step.above { outer.append_copy(condition.outer) }
     }
-    let access = p.access_of(table, first, conditions, RowOrder.any())?
-    let (left, uses_left) = (access.left, access.uses_left())
-    let direct = table.scan(move access, conditions)
-    // But a whole table does not stay in memory.
-    if alone.is_empty() { return direct }
-    let kept = try { table.scan(p.access_of(table, first, alone, RowOrder.any())?, alone).keep() } catch {
-        // Only a condition with the left allows the index after INDEXED BY.
-        Refused { .. } => return direct,
-    }
-    left = std.f64.min(left, kept.estimate.rows)
-    kept = kept.filter_to(with_left, left)
-    // A search for the values on the left finds its rows faster, unless there are only a few rows to keep.
-    if uses_left && direct.estimate.cost_of(starts) <= kept.estimate.cost_of(starts) { direct } else { kept }
+    plan
 }
 
-/// The rows of a step for which the conditions are true.
-fn Planner.rows_of(p: Planner, move source: StepSource, first: u64, conditions: Vec<Condition>) -> Operator fails { Refused } {
-    match move source {
-        .Table(table) => table.scan(p.access_of(table, first, conditions, RowOrder.any())?, conditions),
-        .Rows(rows) => rows.filter(conditions),
-        .Joined(steps) => p.join_steps(move steps, RowOrder.any())?.0.filter(conditions),
+/// The table of this choice as an input. The conditions that it can check alone are in it.
+fn JoinSearch.input(mut search: JoinSearch, choice: JoinChoice) -> Operator {
+    let i = choice.step
+    let first = search.steps[i].first
+    if search.steps[i].source is .Table(table) {
+        if choice.way == .Loop {
+            let meeting = search.meetings.values_view()[choice.meeting]
+            if meeting.direct is .Some(access) { return table.scan(first, access.clone(), meeting.conditions) }
+        }
+        let alone = search.alone[i]
+        if (if choice.way == .InOrder { alone.in_order } else { alone.access }) is .Some(access) { return table.scan(first, access.clone(), alone.conditions) }
     }
+    let .Rows(rows) = std.mem.replace(mut search.steps[i].source, .Joined([])) else { return Operator.values(first, []) }
+    rows.filter(search.alone[i].conditions)
+}
+
+/// The conditions that the join of this choice checks for pairs of rows.
+fn JoinSearch.conditions_with(search: JoinSearch, choice: JoinChoice) -> Vec<Condition> {
+    let conditions = search.meetings.values_view()[choice.meeting].conditions
+    if search.steps[choice.step].keeps_all() { return conditions.clone() }
+    [condition.clone() for condition in conditions if !condition.is_alone(search.steps[choice.step].first, search.steps[choice.step].end)]
+}
+
+/// The values of outer queries that decide which rows this table gives.
+fn JoinSearch.outer_of(search: JoinSearch, choice: JoinChoice) -> Vec<u64> {
+    let outer = search.steps[choice.step].outer.clone()
+    for condition in search.alone[choice.step].conditions { outer.append_copy(condition.outer) }
+    outer
 }
 
 // --- The tables ---
@@ -191,6 +243,7 @@ fn Planner.add_sources(mut p: Planner, from: From, mut steps: Vec<JoinStep>, mut
 fn Planner.source(mut p: Planner, source: Source) -> JoinStep fails { Refused } {
     let top = p.scopes.len() - 1
     let first = p.end()
+    let outer: Vec<u64> = []
     let rows: StepSource = match source {
         .Table { name, alias, indexing } => {
             let table = p.catalog.open(name.text)?
@@ -213,6 +266,7 @@ fn Planner.source(mut p: Planner, source: Source) -> JoinStep fails { Refused } 
             let shown = if alias is .Some(other) { other.text.clone() } else { "(subquery ${p.scopes[top].tables.len()})" }
             p.scopes[top].tables.push(ScopeTable { name: shown, columns: query.columns(first), rowid: .None, shared: [] })
             p.scopes[top].end = first + query.names.len()
+            outer = query.outer.clone()
             .Rows(query.plan)
         }
         .Joined(from) => {
@@ -224,7 +278,7 @@ fn Planner.source(mut p: Planner, source: Source) -> JoinStep fails { Refused } 
             .Joined(steps)
         }
     }
-    JoinStep { kind: .Inner, source: rows, first, end: p.end(), inside: [], above: [] }
+    JoinStep { kind: .Inner, source: rows, first, end: p.end(), outer, inside: [], above: [] }
 }
 
 /// The indexes of a table, each with its WHERE split into conditions about a row whose values start at `first`.
@@ -288,6 +342,7 @@ fn Planner.share(mut p: Planner, left: u64, name: str, kind: JoinKind, has_right
     let (a, b) = (bound_columns(before), bound_columns(after))
     a.affinity = affinity
     a.declared = declared
-    let text = "$name is the same on both sides"
-    Condition { formula: .Compare { op: .Equal, left: a.formula.clone(), right: b.formula.clone(), rule: rule_for(a, b) }, text, least: 0, needs: p.end() }
+    let uses = [column.at for column in before]
+    for column in after { uses.push(column.at) }
+    Condition { formula: .Compare { op: .Equal, left: a.formula.clone(), right: b.formula.clone(), rule: rule_for(a, b) }, text: "$name is the same on both sides", uses, outer: [], part: .None }
 }

@@ -101,13 +101,15 @@ pub struct Catalog {
     format: u32,
     /// Empty until `Catalog.read_statistics`.
     statistics: Statistics,
+    /// Only tests change this.
+    joins: TestJoins,
 }
 
 /// Reads the list of tables and checks that bqlite understands the file.
 pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let first = pager.read_page(1)?
     if std.bytes.load_u32_be(first, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
-    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44), statistics: Statistics.new() }
+    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44), statistics: Statistics.new(), joins: .Cheapest }
     let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     while cursor.next(mut pager)? is .Some(raw) {
         let row = decode_record(raw.record)?

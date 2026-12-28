@@ -28,14 +28,18 @@ const COMPARE_COST: f64 = 0.004
 
 /// A table that ANALYZE did not count. SQLite also takes a million rows, because only for large tables the way matters.
 const UNKNOWN_SIZE: Size = Size { rows: 1000000.0, pages: 10000.0, levels: 3.0, overflow: 0.0 }
-/// The part of the rows with a certain value, in a column without an index.
-const SAME_VALUE: f64 = 0.005
-/// The part of the rows in a range with one end, and with two ends. The real part can be anything. These are small on purpose:
+/// The part of the rows with a certain value, in a column without an index. If a search for it found very few rows, somebody would
+/// have made an index. sqlite3 takes a quarter here.
+const SAME_VALUE: f64 = 0.1
+/// The part of all pairs of rows for which `a.x = b.y` is true, if there is no index on x or y. PostgreSQL takes the same.
+const SAME_COLUMNS: f64 = 0.005
+/// The part of the rows in a range with one end, and with two ends, in a column with an index. The real part can be anything. These are small on purpose:
 /// an index for half of the table makes a query some 10 times slower, but a scan for one row of a million reads 1,000 times
 /// as many pages as needed. sqlite3 also prefers the index here.
 const ONE_END: f64 = 0.005
 const TWO_ENDS: f64 = 0.001
-/// The part of the rows that any other condition leaves.
+/// The part of the rows that any other condition leaves. A range in a column without an index is one of them: there is no index
+/// to choose, and if a join expects too few rows from it, it makes a slow search for each of them.
 const OTHER_CONDITION: f64 = 0.5
 /// If LIMIT waits for rows that fulfil a condition, they can stand far from the start: by date, the open orders come last.
 /// So the way to them counts as this many times what it would be if they were spread evenly.
@@ -49,39 +53,30 @@ pub struct Estimate {
     /// The rows of one start. Never less than 1, so that a wrong guess of nothing does not make all that follows free.
     pub rows: f64,
     pub cost: f64,
-    /// What each start after the first one costs. The right input of a join starts once for each row on the left.
-    pub again: f64,
 }
 
-pub fn Estimate.new(rows: f64, cost: f64) -> Estimate { Estimate { rows: at_least_one(rows), cost: bounded(cost), again: bounded(cost) } }
+pub fn Estimate.new(rows: f64, cost: f64) -> Estimate { Estimate { rows: at_least_one(rows), cost: bounded(cost) } }
 
 /// Wrong statistics can be huge, and a join multiplies.
 fn bounded(cost: f64) -> f64 { std.f64.min(cost, MOST * MOST) }
-
-pub fn Estimate.cost_of(e: Estimate, starts: f64) -> f64 { bounded(e.cost + (starts - 1.0) * e.again) }
 
 /// The same work, with another number of rows.
 pub fn Estimate.with_rows(e: Estimate, rows: f64) -> Estimate { Estimate { rows: at_least_one(rows), ..e } }
 
 /// With more work for each row.
-fn Estimate.with_work(e: Estimate, for_each_row: f64) -> Estimate {
-    let more = e.rows * for_each_row
-    Estimate { cost: bounded(e.cost + more), again: bounded(e.again + more), ..e }
-}
-
-/// The input is read once. After that, the rows come from memory.
-fn Estimate.kept(input: Estimate) -> Estimate { Estimate { again: input.rows * ROW_COST, ..input } }
-
-/// The right input starts for each row on the left. Its rows are those that join one row on the left.
-fn Estimate.join(left: Estimate, right: Estimate, optional: bool) -> Estimate {
-    let rows = left.rows * right.rows
-    Estimate { rows: at_least_one(if optional { std.f64.max(rows, left.rows) } else { rows }), cost: bounded(left.cost + right.cost_of(left.rows)), again: bounded(left.again + left.rows * right.again) }
-}
+fn Estimate.with_work(e: Estimate, for_each_row: f64) -> Estimate { Estimate { cost: bounded(e.cost + e.rows * for_each_row), ..e } }
 
 fn sort_cost(rows: f64) -> f64 { rows * rows.log2() * COMPARE_COST }
 
 /// The part of the rows that a condition leaves, if nothing is known about the values.
-fn Condition.guess(condition: Condition) -> f64 { if condition.formula is .Compare { op: .Equal, .. } { SAME_VALUE } else { OTHER_CONDITION } }
+fn Condition.guess(condition: Condition) -> f64 {
+    if condition.part is .Some(part) { return part }
+    match condition.formula {
+        .Compare { op: .Equal, left: .Constant(_), .. } | .Compare { op: .Equal, right: .Constant(_), .. } => SAME_VALUE,
+        .Compare { op: .Equal, .. } => SAME_COLUMNS,
+        _ => OTHER_CONDITION,
+    }
+}
 
 fn guess_all(conditions: Vec<Condition>) -> f64 {
     let part = 1.0
@@ -91,7 +86,8 @@ fn guess_all(conditions: Vec<Condition>) -> f64 {
 
 // --- How many rows ---
 
-/// How many rows of the table fulfil the conditions. The way to read them does not change this.
+/// How many rows of the table fulfil the conditions. The way to read them does not change this. In a join, it can be less
+/// than 1: then only some of the rows on the left find one.
 pub fn TableSource.rows_with(source: TableSource, first: u64, conditions: Vec<Condition>) -> f64 {
     let schema = source.table.schema
     let size = source.table.size ?? UNKNOWN_SIZE
@@ -107,7 +103,7 @@ pub fn TableSource.rows_with(source: TableSource, first: u64, conditions: Vec<Co
             if !(limits.view_of().any { limit => limit.at == at && limit.is_one_value() }) { break }
             known.push(at)
         }
-        if known.len() > together.len() { rows = index.sharing(known.len(), size.rows); together = known }
+        if known.len() > std.num.max(together.len(), 1) { rows = index.sharing(known.len(), size.rows); together = known }
     }
     // For everything else, each condition is taken to be independent of the others.
     let done: Vec<u64> = []
@@ -117,7 +113,7 @@ pub fn TableSource.rows_with(source: TableSource, first: u64, conditions: Vec<Co
         rows = rows * source.part_of([other.clone() for other in limits if other.at == limit.at], first)
     }
     for condition in conditions { if column_limits(schema, first, [condition.clone()]).is_empty() { rows = rows * condition.guess() } }
-    at_least_one(rows)
+    rows
 }
 
 /// The part of the rows that fulfil all limits on one column.
@@ -125,13 +121,24 @@ fn TableSource.part_of(source: TableSource, limits: Vec<ColumnLimit>, first: u64
     let schema = source.table.schema
     let size = source.table.size ?? UNKNOWN_SIZE
     let at = limits[0].at
-    let same = SAME_VALUE
-    if at == first + schema.columns.len() { same = 1.0 / size.rows }
-    for index in source.table.indexes { if index.where.is_none() && index.position(0, schema, first) == at { same = index.sharing(1, size.rows) / size.rows } }
+    let known = source.known_part(first, at)
+    let same = known ?? if (limits.view_of().any { limit => limit.from_left }) { SAME_COLUMNS } else { SAME_VALUE }
+    // A join compares two columns, and the other table can say more about it.
+    for limit in limits { if limit.is_one_value() && limit.part is .Some(part) { same = std.f64.min(known ?? part, part) } }
     if (limits.view_of().any { limit => limit.is_one_value() }) { return same }
     if (limits.find_index { limit => limit.is_list() }) is .Some(i) { return std.f64.min(1.0, limits[i].searches() * same) }
     if at == first + schema.columns.len() && constant_range(limits) is .Some(range) { return rows_in(range, size) / size.rows }
+    if known.is_none() { return OTHER_CONDITION }
     std.f64.max(range_guess(limits), same)
+}
+
+/// The part of the rows with the same value in this column, on average. `None` if no index says it.
+fn TableSource.known_part(source: TableSource, first: u64, at: u64) -> Option<f64> {
+    let schema = source.table.schema
+    let rows = (source.table.size ?? UNKNOWN_SIZE).rows
+    if at == first + schema.columns.len() { return .Some(1.0 / rows) }
+    for index in source.table.indexes { if index.where.is_none() && index.position(0, schema, first) == at { return .Some(index.sharing(1, rows) / rows) } }
+    .None
 }
 
 /// How many searches the values of a limit need.
@@ -206,25 +213,52 @@ fn TableSource.estimate(source: TableSource, access: Access) -> Estimate {
 
 // --- The choice ---
 
-/// Chooses the cheapest way to read a table. If two cost the same, the first one wins, and the table itself comes first.
-fn TableSource.choose(source: TableSource, first: u64, conditions: Vec<Condition>, used: Vec<u64>, order: RowOrder) -> Access fails { Refused } {
-    let left = source.rows_with(first, conditions)
-    let best: Option<Access> = .None
-    let least = 0.0
-    for access in move source.accesses(first, conditions, used, order) {
+/// All ways to read the table, each with its estimate.
+fn TableSource.priced(source: TableSource, first: u64, conditions: Vec<Condition>, used: Vec<u64>, order: RowOrder) -> Vec<Access> {
+    let left = at_least_one(source.rows_with(first, conditions))
+    let ways = source.accesses(first, conditions, used, order)
+    for access in mut ways {
         access.estimate = source.estimate(access)
         access.left = std.f64.min(left, access.estimate.rows)
+    }
+    ways
+}
+
+/// Chooses the cheapest way to read a table that is not joined. If two cost the same, the first one wins, and the table itself comes first.
+fn TableSource.choose(source: TableSource, first: u64, conditions: Vec<Condition>, used: Vec<u64>, order: RowOrder) -> Access fails { Refused } {
+    let best: Option<Access> = .None
+    let least = 0.0
+    for access in move source.priced(first, conditions, used, order) {
         // A min or max needs no sort: it can look at all rows instead.
         let sorts = !order.keys.is_empty() && !access.in_order
         if order.limit is .Some(limit) && !sorts && limit < access.left {
             let part = limit / access.left
-            // The conditions that this way cannot use decide when enough rows were found.
-            let reads = if access.left < access.estimate.rows { std.f64.min(1.0, part * DISTANCE) } else { part }
-            access.estimate = Estimate.new(access.estimate.rows * part, access.estimate.cost * reads)
+            access.estimate = Estimate.new(access.estimate.rows * part, access.estimate.cost * part_until(limit, access.left, access.estimate.rows))
             access.left = limit
         }
         let total = access.estimate.cost + (if sorts && !order.first_only { sort_cost(access.left) } else { 0.0 })
         if best.is_none() || total < least { best = .Some(access); least = total }
     }
-    best ?? fail Refused { reason: "the index ${source.forced ?? ""} cannot be used for this query, because it does not have all rows that the query needs" }
+    best ?? fail source.unusable()
+}
+
+/// The part of `found` rows that a scan reads until it has `limit` of those `left` rows that count.
+fn part_until(limit: f64, left: f64, found: f64) -> f64 {
+    // The conditions that this way cannot use decide when enough rows were found.
+    std.f64.min(1.0, limit / left * (if left < found { DISTANCE } else { 1.0 }))
+}
+
+/// The cheapest way to read a table for a join. With `in_order`, only ways that give the wanted order count. `None` if there is none.
+fn TableSource.cheapest(source: TableSource, first: u64, conditions: Vec<Condition>, used: Vec<u64>, order: RowOrder, in_order: bool) -> Option<Access> {
+    let best: Option<Access> = .None
+    for access in move source.priced(first, conditions, used, order) {
+        if in_order && !access.in_order { continue }
+        if best is .Some(other) && other.estimate.cost <= access.estimate.cost { continue }
+        best = .Some(access)
+    }
+    best
+}
+
+fn TableSource.unusable(source: TableSource) -> Refused {
+    Refused { reason: "the index ${source.forced ?? ""} cannot be used for this query, because it does not have all rows that the query needs" }
 }

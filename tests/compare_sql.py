@@ -11,6 +11,7 @@ Run from the repository root: python3 -I tests/compare_sql.py [--full]
 """
 
 import collections
+import os
 import pathlib
 import random
 import re
@@ -210,11 +211,12 @@ class Writer:
         return f"UPDATE {self.table} SET {', '.join(changes)}{self.without_errors(self.where)}"
 
     def statements(self):
+        # Most statements share a transaction, because each commit waits for the disk.
+        yield "BEGIN"
         yield self.create()
         yield from self.indexes
         yield self.insert()
-        # Most statements share a transaction, because each commit waits for the disk.
-        yield "BEGIN"
+        yield from ["COMMIT", "BEGIN"]
         for _ in range(11):
             yield self.insert()
         for number in range(STATEMENTS):
@@ -238,13 +240,14 @@ class Writer:
         yield "COMMIT"
 
 
-def run(command, statements, concurrent=False):
-    """Returns the bytes that each statement printed, and the errors by the number of their statement."""
+def run(command, statements, concurrent=False, joins=""):
+    """Returns the bytes that each statement printed, and the errors by the number of their statement. `joins` tells bqlite
+    how to join: see TestJoins in src/exec/order.blood."""
     text = "\n".join(f"{sql};\nSELECT '=== {number}';" for number, sql in enumerate(statements))
     if command[0] == programs.bqlite:
         text = programs.for_bqlite(text, concurrent)
-    done = subprocess.run(command, input=f".nullvalue NULL\n{text}".encode(), capture_output=True, timeout=600)
-    check(done.returncode in (0, 1), "a program stopped", command, done.stderr[-2000:])
+    done = subprocess.run(command, input=f".nullvalue NULL\n{text}".encode(), capture_output=True, timeout=600, env={**os.environ, "BQLITE_TEST_JOINS": joins})
+    check(done.returncode in (0, 1), "a program stopped", command, joins, done.stderr[-2000:])
     parts = re.split(rb"(?:\A|(?<=\n))=== \d+\n", done.stdout)
     check(len(parts) == len(statements) + 1, "a program did not answer everything", command, done.stderr[-2000:])
     errors = {(int(line) - 2) // 2: reason for line, reason in re.findall(r"error near line (\d+): (.*)", done.stderr.decode(), re.IGNORECASE)}

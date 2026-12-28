@@ -1,0 +1,416 @@
+namespace bqlite
+
+// The order in which tables are joined, and how each one is joined with those before it.
+//
+// A plan is a list of tables. Each new one is joined with everything on its left:
+//
+//   loop          For each row on the left, search its partners in an index of the new table.
+//   hash join     Read both inputs once, and keep one of them in memory. See hash_join.blood.
+//
+// Ten tables have 3,628,800 orders. But the best way to join a, b, and c does not depend on what comes after it. So for each
+// set of tables, only the best plan is kept, and the sets grow by one table at a time (dynamic programming):
+//
+//   {a} {b} {c}   ->   {a, b}: a then b, or b then a?   {b, c}: ...   ->   {a, b, c}: the best of {a, b} then c, {b, c} then a
+//
+// Ten tables have only 1,023 sets. Two things are different from "the cheapest plan of each set":
+//
+// - A plan that gives its first rows early, and in the order of ORDER BY, can win in the end, although it costs more up to
+//   here: it saves the sort, and LIMIT can stop it. So each set also keeps the best plan of this kind.
+// - A table without a condition that links it to those before multiplies the rows. It comes only when no linked one is left.
+//
+// Some tables may not change places. `a LEFT JOIN b` gives other rows than `b LEFT JOIN a`, and a condition that runs before
+// an outer join does not mean the same as after it. So nothing moves over an outer join: the tables before it come first, and
+// those after it come last. CROSS JOIN is the same as in SQLite: with it, a person decides about the order.
+
+/// Up to this many tables that can change places, all useful orders are compared. With more, only the set with the fewest rows
+/// goes on after each step. Ten tables took 0.2 ms to plan if all are linked to one of them. The worst case, where each pair has
+/// a condition, took 14 ms, and 85 ms with 12 tables. More than 10 are rare, and nobody should wait for a plan.
+const ALL_ORDERS: u64 = 10
+
+/// What it costs to put a row into a hash table, and to look for one. Both take about as long as reading a row, but if a million
+/// rows are kept, a lookup takes four times as long: then most of them are not in the cache of the processor. To put a row in costs
+/// more here, because it also needs memory. So of two inputs, the smaller one is kept.
+const KEEP_COST: f64 = 0.05
+const LOOKUP_COST: f64 = 0.03
+
+/// Added to the cost of a hash join if an index could do the same, but nobody counted the tables. If there are only a few rows
+/// on the left, a search for each of them can be 1,000 times faster than reading all of a large table. If there are many, it is
+/// some 5 times slower. So without ANALYZE, the search is the smaller risk.
+const RISK: f64 = 1000000000000.0
+
+/// How often a query runs that uses values of a row outside. Nobody knows, but it is once for each such row. An input that does
+/// not depend on these values is kept only once for all runs, so its cost is divided by this.
+const RUNS: f64 = 100.0
+
+/// How to join, for tests. Every way must give the same rows. The shell reads it from the variable BQLITE_TEST_JOINS.
+@derive(Copy, Eq)
+pub enum TestJoins {
+    Cheapest,
+    /// No hash table: a search in an index, or a comparison of each pair.
+    Loops,
+    /// No search with values of another table.
+    Hashes,
+    /// A random order, and random ways. The number is the seed.
+    Random(u64),
+}
+
+pub fn TestJoins.of(name: Option<str>) -> TestJoins {
+    match name ?? "" { "" => .Cheapest, "loops" => .Loops, "hashes" => .Hashes, seed => .Random(std.num.parse_u64(seed) ?? 0) }
+}
+
+struct JoinSearch {
+    steps: Vec<JoinStep>,
+    /// The positions of all values that the query uses.
+    used: Vec<u64>,
+    order: RowOrder,
+    joins: TestJoins,
+    random: std.rand.Rng,
+    /// The conditions, each with the set of the steps that must be there before it can run.
+    links: Vec<(Condition, u64)>,
+    /// For each step: the others that a condition links it to, and those that must come before it.
+    linked: Vec<u64>,
+    before: Vec<u64>,
+    /// The steps that use values of a row outside.
+    asking: u64,
+    alone: Vec<Alone>,
+    /// What is known about a step after some of those that it is linked to. Many orders ask for the same.
+    meetings: Map<(u64, u64), Meeting>,
+    /// Whether ANALYZE counted all tables.
+    counted: bool,
+    /// The part of all rows that LIMIT needs.
+    part: f64,
+}
+
+/// How to read a table without the others.
+struct Alone {
+    /// The conditions that only need this table.
+    conditions: Vec<Condition>,
+    estimate: Estimate,
+    /// The cheapest way, and the cheapest one in the wanted order. A query in FROM has neither.
+    access: Option<Access>,
+    in_order: Option<Access>,
+    /// INDEXED BY can name an index that needs a value of another table.
+    possible: bool,
+}
+
+/// A step with others on its left.
+struct Meeting {
+    conditions: Vec<Condition>,
+    /// How many of its rows join one row on the left, on average.
+    partners: f64,
+    /// A search with values from the left.
+    direct: Option<Access>,
+    has_key: bool,
+    /// Whether a hash join is a risk. See RISK.
+    risky: bool,
+}
+
+/// `Alone` and `InOrder` are for the first table.
+@derive(Copy, Eq)
+enum JoinWay { Alone, InOrder, Loop, KeepLeft, KeepRight }
+
+@derive(Copy)
+struct JoinChoice {
+    step: u64,
+    way: JoinWay,
+    /// Its place in `JoinSearch.meetings`.
+    meeting: u64,
+    /// Of everything up to here, without the conditions above an outer join.
+    estimate: Estimate,
+}
+
+struct JoinPlan {
+    choices: Vec<JoinChoice>,
+    rows: f64,
+    /// The cost until the first row comes, and until the last one. A hash join must first fill its table.
+    start: f64,
+    cost: f64,
+    /// The sum of all RISKs.
+    risk: f64,
+    in_order: bool,
+    /// The smallest numbers win: for the cost of all rows, and for the cost of those that LIMIT needs.
+    rank: f64,
+    early_rank: f64,
+}
+
+/// The best plans for a set of tables.
+struct JoinedSet {
+    steps: u64,
+    best: Option<JoinPlan>,
+    /// The best one that gives rows in the wanted order. It can be the same as `best`.
+    early: Option<JoinPlan>,
+}
+
+/// Whether all rows of the right input count, even without a partner. Then no condition may remove one before the join.
+fn JoinStep.keeps_all(step: JoinStep) -> bool { step.kind == .Right || step.kind == .Full }
+
+fn JoinStep.can_move(step: JoinStep) -> bool { step.kind == .Inner }
+
+fn JoinSearch.new(move steps: Vec<JoinStep>, move used: Vec<u64>, move order: RowOrder, joins: TestJoins) -> JoinSearch {
+    let counted = steps.view_of().all { step => if step.source is .Table(table) { table.table.size.is_some() } else { true } }
+    let links: Vec<(Condition, u64)> = []
+    let before: Vec<u64> = []
+    let fixed: u64 = 0
+    let asking: u64 = 0
+    let text = ""
+    for i in 0..steps.len() {
+        let bit = 1u64 << i
+        // Behind a step that cannot move, everything stays behind it.
+        before.push(if steps[i].can_move() { fixed } else { bit - 1 })
+        if !steps[i].can_move() { fixed = bit | (bit - 1) }
+        if !steps[i].outer.is_empty() { asking = asking | bit }
+        for condition in steps[i].inside {
+            // ON of an outer join belongs to its step, even if it only uses tables on the left.
+            let needs = bit
+            for j in 0..steps.len() { if (condition.uses.view_of().any { at => at >= steps[j].first && at < steps[j].end }) { needs = needs | 1u64 << j } }
+            let part: Option<f64> = if needs == bit { .None } else { known_part_of(steps, condition) }
+            links.push((Condition { part, ..condition.clone() }, needs))
+            if !condition.outer.is_empty() { asking = asking | needs }
+            text.push(condition.text)
+        }
+    }
+    let linked = Vec.filled<u64>(steps.len(), 0)
+    for (_, needs) in links { for i in 0..steps.len() { if needs & 1u64 << i != 0 { linked[i] = linked[i] | needs & ~(1u64 << i) } } }
+    let seed = if joins is .Random(seed) { std.hash.wyhash(std.bytes.of_str(text), seed) } else { 0 }
+    JoinSearch { steps, used, order, joins, random: std.rand.seeded(seed), links, linked, before, asking, alone: [], meetings: Map.new(), counted, part: 1.0 }
+}
+
+/// What the indexes of both tables say about `a.x = b.y`. If a has 1,000 different values and b has 50, at most 50 can meet.
+fn known_part_of(steps: Vec<JoinStep>, condition: Condition) -> Option<f64> {
+    let .Compare { op: .Equal, left: .Column(a), right: .Column(b), .. } = condition.formula else { return .None }
+    let found: Option<f64> = .None
+    for step in steps {
+        let .Table(table) = step.source else { continue }
+        for at in [a, b] {
+            if at < step.first || at >= step.end { continue }
+            if table.known_part(step.first, at) is .Some(part) { found = .Some(std.f64.min(found ?? part, part)) }
+        }
+    }
+    found
+}
+
+/// Reads everything that is known about a step without the others.
+fn JoinSearch.look_alone(mut search: JoinSearch, i: u64) {
+    let step = search.steps[i]
+    let conditions = if step.keeps_all() { [] } else { search.conditions_for(i, 0) }
+    let alone = Alone { conditions, estimate: Estimate.new(1.0, 0.0), access: .None, in_order: .None, possible: true }
+    match step.source {
+        .Table(table) => {
+            alone.access = table.cheapest(step.first, alone.conditions, search.used, search.order, false)
+            if alone.access is .Some(access) { alone.estimate = access.estimate.with_rows(access.left) } else { alone.possible = false }
+            // Only this table can give the order of ORDER BY, because every other one is behind it in the list.
+            if !search.order.keys.is_empty() && search.before[i] == 0 { alone.in_order = table.cheapest(step.first, alone.conditions, search.used, search.order, true) }
+        }
+        .Rows(rows) => alone.estimate = rows.estimate.with_rows(rows.estimate.rows * guess_all(alone.conditions)),
+        .Joined(_) => {}
+    }
+    search.alone.push(alone)
+}
+
+/// The conditions of this step that can run if these other steps are there.
+fn JoinSearch.conditions_for(search: JoinSearch, i: u64, there: u64) -> Vec<Condition> {
+    let bit = 1u64 << i
+    [condition.clone() for (condition, needs) in search.links if needs & bit != 0 && needs & ~(there | bit) == 0]
+}
+
+/// What is known about a step with these steps on its left. Returns its place in `meetings`.
+fn JoinSearch.meet(mut search: JoinSearch, i: u64, left: u64) -> u64 {
+    // The others make no difference.
+    let there = left & search.linked[i]
+    if search.meetings.index_of_opt((i, there)) is .Some(at) { return at }
+    let conditions = search.conditions_for(i, there)
+    let step = search.steps[i]
+    let meeting = Meeting { conditions, partners: 1.0, direct: .None, has_key: false, risky: false }
+    match step.source {
+        .Table(table) => {
+            meeting.partners = table.rows_with(step.first, meeting.conditions)
+            if !step.keeps_all() && (search.joins != .Hashes || !search.alone[i].possible) {
+                let direct = table.cheapest(step.first, meeting.conditions, search.used, RowOrder.any(), false)
+                // Without a value from the left, each search would find the same.
+                if direct is .Some(access) && (access.uses_left() || !search.alone[i].possible) { meeting.direct = direct }
+            }
+        }
+        .Rows(rows) => meeting.partners = rows.estimate.rows * guess_all(meeting.conditions),
+        .Joined(_) => {}
+    }
+    meeting.risky = !search.counted && (meeting.direct.is_some() || (meeting.conditions.view_of().any { condition => condition.part.is_some() }))
+    meeting.has_key = meeting.conditions.view_of().any { condition => search.key_of(i, condition).is_some() }
+    search.meetings.ensure((i, there), meeting)
+}
+
+/// The two sides of `left = right`, if one of them uses only this step, and the other one only steps on its left.
+fn JoinSearch.key_of(search: JoinSearch, i: u64, condition: Condition) -> Option<JoinKey> {
+    let .Compare { op, left, right, rule } = condition.formula else { return .None }
+    if search.joins == .Loops || op != .Equal && op != .Is { return .None }
+    let JoinStep { first, end, .. } = search.steps[i]
+    let start = search.steps[0].first
+    if left.avoids(first, end, true) && right.is_only_from(start, first, end) { return .Some(JoinKey { left: left.clone(), right: right.clone(), rule, finds_null: op == .Is }) }
+    if right.avoids(first, end, true) && left.is_only_from(start, first, end) { return .Some(JoinKey { left: right.clone(), right: left.clone(), rule, finds_null: op == .Is }) }
+    .None
+}
+
+/// Whether the formula uses values from `first` to `end`, and no others of a query whose values begin at `start`.
+fn Formula.is_only_from(formula: Formula, start: u64, first: u64, end: u64) -> bool {
+    !formula.avoids(first, end, true) && formula.avoids(start, first, true) && formula.avoids(end, std.u64.MAX, true)
+}
+
+// --- The search ---
+
+/// Finds the best plan for all steps.
+fn JoinSearch.run(mut search: JoinSearch) -> JoinPlan fails { Refused } {
+    let count = search.steps.len()
+    for i in 0..count { search.look_alone(i) }
+    if search.order.limit is .Some(limit) { search.part = std.f64.min(1.0, limit / search.all_rows()) }
+    let level = search.first_tables()
+    let many = search.most_that_move() > ALL_ORDERS
+    for _ in 1..count {
+        if many { search.keep_smallest(mut level) }
+        level = search.next_level(level)
+    }
+    if level.is_empty() {
+        for i in 0..count { if !search.alone[i].possible && search.steps[i].source is .Table(table) { fail table.unusable() } }
+        fail not_yet("this join")
+    }
+    search.choose(level[0])?
+}
+
+/// The largest number of steps that can change places with each other.
+fn JoinSearch.most_that_move(search: JoinSearch) -> u64 {
+    let (most, count): (u64, u64) = (0, 0)
+    for i in 0..search.steps.len() {
+        count = if i > 0 && search.before[i] == search.before[i - 1] { count + 1 } else { 1 }
+        most = std.num.max(most, count)
+    }
+    most
+}
+
+/// About how many rows all steps give together.
+fn JoinSearch.all_rows(mut search: JoinSearch) -> f64 {
+    let rows = 1.0
+    for i in 0..search.steps.len() {
+        let meeting = search.meet(i, (1u64 << i) - 1)
+        rows = search.rows_after(rows, i, meeting)
+    }
+    rows
+}
+
+/// How many rows there are if a step joins `left` rows.
+fn JoinSearch.rows_after(search: JoinSearch, left: f64, i: u64, meeting: u64) -> f64 {
+    let rows = left * search.meetings.values_view()[meeting].partners
+    let step = search.steps[i]
+    if step.kind == .Left || step.kind == .Full { rows = std.f64.max(rows, left) }
+    if step.keeps_all() { rows = std.f64.max(rows, search.alone[i].estimate.rows) }
+    at_least_one(rows)
+}
+
+/// The sets with only one table.
+fn JoinSearch.first_tables(mut search: JoinSearch) -> Vec<JoinedSet> {
+    let level: Vec<JoinedSet> = []
+    for i in 0..search.steps.len() {
+        if search.before[i] != 0 || !search.alone[i].possible { continue }
+        let set = JoinedSet { steps: 1u64 << i, best: .None, early: .None }
+        let meeting = search.meet(i, 0)
+        let estimate = search.alone[i].estimate
+        let start = if search.steps[i].source is .Table(_) { 0.0 } else { estimate.cost }
+        search.add(mut set, [], JoinChoice { step: i, way: .Alone, meeting, estimate }, start, 0.0, search.order.keys.is_empty())
+        if search.alone[i].in_order is .Some(access) {
+            search.add(mut set, [], JoinChoice { step: i, way: .InOrder, meeting, estimate: access.estimate.with_rows(access.left) }, start, 0.0, true)
+        }
+        level.push(set)
+    }
+    level
+}
+
+/// Adds one more table to each set, in all useful ways.
+fn JoinSearch.next_level(mut search: JoinSearch, level: Vec<JoinedSet>) -> Vec<JoinedSet> {
+    let next: Vec<JoinedSet> = []
+    let places: Map<u64, u64> = Map.new()
+    for set in level {
+        // A random plan may also join tables that nothing links.
+        for only_linked in [true, false] {
+            if only_linked && search.joins is .Random(_) { continue }
+            let found = false
+            for i in 0..search.steps.len() {
+                let bit = 1u64 << i
+                if set.steps & bit != 0 || search.before[i] & ~set.steps != 0 || only_linked && search.linked[i] & set.steps == 0 { continue }
+                let meeting = search.meet(i, set.steps)
+                if search.meetings.values_view()[meeting].direct.is_none() && !search.alone[i].possible { continue }
+                found = true
+                let at = places.ensure(set.steps | bit, next.len())
+                if at == next.len() { next.push(JoinedSet { steps: set.steps | bit, best: .None, early: .None }) }
+                if set.best is .Some(plan) { search.extend(plan, set.steps, i, meeting, mut next[at]) }
+                if set.early is .Some(plan) && !(set.best is .Some(best) && best.in_order && best.early_rank == plan.early_rank) { search.extend(plan, set.steps, i, meeting, mut next[at]) }
+            }
+            if found { break }
+        }
+    }
+    next
+}
+
+/// Joins a step with the rows of a plan for these other steps, in each possible way.
+fn JoinSearch.extend(mut search: JoinSearch, plan: JoinPlan, left: u64, i: u64, meeting: u64, mut set: JoinedSet) {
+    let Meeting { direct, has_key, risky, .. } = search.meetings.values_view()[meeting]
+    let search_cost: Option<f64> = if direct is .Some(access) { .Some(access.estimate.cost) } else { .None }
+    let compares_all = !has_key
+    let risk = plan.risk + (if risky { RISK } else { 0.0 })
+    let rows = search.rows_after(plan.rows, i, meeting)
+    let keeps_all = search.steps[i].keeps_all()
+    if search_cost is .Some(cost) {
+        search.add(mut set, plan.choices, JoinChoice { step: i, way: .Loop, meeting, estimate: Estimate.new(rows, plan.cost + plan.rows * cost) }, plan.start + cost, plan.risk, plan.in_order)
+    }
+    if !search.alone[i].possible { return }
+    let right = search.alone[i].estimate
+    let pairs = (if compares_all { plan.rows * right.rows } else { rows }) * ROW_COST
+    let keep_right = (right.cost + right.rows * KEEP_COST) * search.part_of_runs(1u64 << i)
+    let keep_left = (plan.cost + plan.rows * KEEP_COST) * search.part_of_runs(left)
+    // A join keeps the order of the input that it does not keep in memory. Without a partner, kept rows come at the end.
+    let any_order = search.order.keys.is_empty()
+    search.add(mut set, plan.choices, JoinChoice { step: i, way: .KeepRight, meeting, estimate: Estimate.new(rows, plan.cost + keep_right + plan.rows * LOOKUP_COST + pairs) }, plan.start + keep_right, risk, any_order || plan.in_order && !keeps_all)
+    search.add(mut set, plan.choices, JoinChoice { step: i, way: .KeepLeft, meeting, estimate: Estimate.new(rows, keep_left + right.cost + right.rows * LOOKUP_COST + pairs) }, keep_left, risk, any_order)
+}
+
+/// In which part of all runs an input made of these steps must be read again.
+fn JoinSearch.part_of_runs(search: JoinSearch, steps: u64) -> f64 { if search.asking == 0 || steps & search.asking != 0 { 1.0 } else { 1.0 / RUNS } }
+
+/// Adds a plan to a set, if it is better than the one that is there.
+fn JoinSearch.add(mut search: JoinSearch, mut set: JoinedSet, choices: Vec<JoinChoice>, choice: JoinChoice, start: f64, risk: f64, in_order: bool) {
+    let cost = choice.estimate.cost
+    let (rank, early_rank) = if search.joins is .Random(_) { (search.random.unit(), search.random.unit()) } else { (cost + risk, start + (cost - start) * search.part + risk) }
+    let is_best = if set.best is .Some(other) { rank < other.rank } else { true }
+    let wants_early = in_order && (search.part < 1.0 || !search.order.keys.is_empty())
+    let is_early = wants_early && (if set.early is .Some(other) { early_rank < other.early_rank } else { true })
+    if !is_best && !is_early { return }
+    let all = choices.clone()
+    all.push(choice)
+    let plan = JoinPlan { choices: all, rows: at_least_one(choice.estimate.rows * guess_all(search.steps[choice.step].above)), start, cost, risk, in_order, rank, early_rank }
+    if is_early { set.early = .Some(plan.clone()) }
+    if is_best { set.best = .Some(plan) }
+}
+
+/// Keeps the set with the fewest rows, and the one with the fewest rows of those with an early plan.
+fn JoinSearch.keep_smallest(search: JoinSearch, mut level: Vec<JoinedSet>) {
+    let kept: Vec<JoinedSet> = []
+    for early in [false, true] {
+        let smallest: Option<JoinedSet> = .None
+        for set in level {
+            if early && set.early.is_none() { continue }
+            if smallest is .Some(other) && other.size() <= set.size() { continue }
+            smallest = .Some(set.clone())
+        }
+        if smallest is .Some(set) && !(kept.view_of().any { other => other.steps == set.steps }) { kept.push(set) }
+    }
+    level = kept
+}
+
+/// The rows of a set. Of two with as many rows, the cheaper one is smaller.
+fn JoinedSet.size(set: JoinedSet) -> f64 { if set.best is .Some(plan) { plan.rows + plan.cost / MOST } else { std.f64.INFINITY } }
+
+/// Decides between the cheapest plan and the one that saves the sort, or that LIMIT can stop.
+fn JoinSearch.choose(mut search: JoinSearch, all: JoinedSet) -> JoinPlan fails { Refused } {
+    let .Some(best) = all.best else { fail not_yet("this join") }
+    let .Some(early) = all.early else { return best.clone() }
+    if search.joins is .Random(_) { return if search.random.unit() < 0.5 { best.clone() } else { early.clone() } }
+    let whole = best.rank + (if search.order.keys.is_empty() || search.order.first_only { 0.0 } else { sort_cost(best.rows) })
+    let part = if search.order.limit is .Some(limit) && limit < early.rows { part_until(limit, early.rows, early.choices[0].estimate.rows) } else { 1.0 }
+    if early.start + (early.cost - early.start) * part + early.risk <= whole { early.clone() } else { best.clone() }
+}

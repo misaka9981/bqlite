@@ -7,6 +7,8 @@ pub struct Operator {
     pub label: str,
     /// What the planner thinks that this step and those below it do.
     pub estimate: Estimate,
+    /// The position of the first value of its rows. See `Here`.
+    first: u64,
     kind: Kind,
     inputs: Vec<Operator>,
     state: State,
@@ -28,12 +30,10 @@ enum Kind {
     /// Puts more values after those of each row.
     Extend(Vec<Formula>),
     /// Runs the second input again for each row of the first one, with this row as an outer row. So the conditions of the
-    /// join are inside the second input. With `optional`, a row without a partner gets `width` NULLs instead, as in LEFT JOIN.
-    Join { optional: bool, width: u64 },
-    /// RIGHT JOIN and FULL JOIN: a join that also gives the rows of the second input that found no partner.
-    FullJoin(FullJoin),
-    /// Remembers the rows of its input. The second input of a join runs many times, and this makes it cheap.
-    Keep,
+    /// join are inside the second input. With `optional`, a row without a partner gets NULLs instead, as in LEFT JOIN.
+    Join { optional: bool, places: Places },
+    /// Reads each input once. One of them stays in memory.
+    HashJoin(HashJoin),
     /// Makes one row from each group of rows. The input is sorted by the keys, so a group ends when they change.
     /// With `first_only`, the first value that is not NULL is the result of the only call.
     Group { keys: Vec<GroupKey>, calls: Vec<Aggregate>, width: u64, first_only: bool },
@@ -72,27 +72,25 @@ struct State {
     current: Option<Vec<Value>>,
     /// Whether the current row of a join found a partner.
     matched: bool,
-    /// Which kept rows of a full join found a partner.
+    /// The input that a hash join keeps in memory, and which of its rows found a partner.
+    table: Option<HashTable>,
     partners: Vec<bool>,
-    /// How many of them were looked at after the end of the other input.
-    checked: u64,
+    /// Whether the other input of a hash join has no more rows.
+    ended: bool,
     /// The values of LIMIT and OFFSET.
     bounds: Option<(u64, u64)>,
 }
 
-fn State.new() -> State { State { count: 0, in_table: .None, in_index: .None, seen: Set.new(), kept: .None, current: .None, matched: false, partners: [], checked: 0, bounds: .None } }
+fn State.new() -> State { State { count: 0, in_table: .None, in_index: .None, seen: Set.new(), kept: .None, current: .None, matched: false, table: .None, partners: [], ended: false, bounds: .None } }
 
-fn operator(move label: str, move kind: Kind, move inputs: Vec<Operator>, estimate: Estimate) -> Operator { Operator { label, estimate, kind, inputs, state: State.new(), running: false, starts: 0, rows: 0 } }
+fn operator(move label: str, first: u64, move kind: Kind, move inputs: Vec<Operator>, estimate: Estimate) -> Operator { Operator { label, estimate, first, kind, inputs, state: State.new(), running: false, starts: 0, rows: 0 } }
 
-/// Goes back to before the first row. Kept rows stay right, unless a row of an outer query changed.
-fn Operator.restart(mut op: Operator, outer_changed: bool) {
+/// Goes back to before the first row. A row of an outer query can be another one now.
+fn Operator.restart(mut op: Operator) {
     op.running = false
-    if op.kind is .Keep && !outer_changed {
-        op.state.count = 0
-        return
-    }
-    op.state = State.new()
-    for input in mut op.inputs { input.restart(outer_changed) }
+    // The next start of a hash join finds out whether its table is still right.
+    op.state = State { table: std.mem.take(mut op.state.table), ..State.new() }
+    for input in mut op.inputs { input.restart() }
 }
 
 /// The next row, or `None` after the last one. `outer` holds the values of the outer rows.
@@ -116,28 +114,21 @@ fn Operator.next_row(mut op: Operator, mut pager: Pager, mut queries: Vec<Subque
         .Scan { table, access } => next_scanned(table, access, mut op.state, mut pager, mut queries, outer)?,
         .Filter(conditions) => loop {
             let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            if all_true(conditions, Here { outer, row }, mut pager, mut queries)? { return .Some(row) }
+            if all_true(conditions, Here { outer, row, first: op.first }, mut pager, mut queries)? { return .Some(row) }
         },
         .Project(formulas) => {
             let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            .Some([f.value(Here { outer, row }, mut pager, mut queries)? for f in formulas])
+            .Some([f.value(Here { outer, row, first: op.first }, mut pager, mut queries)? for f in formulas])
         }
         .Extend(formulas) => {
             let .Some(row) = op.inputs[0].next(mut pager, mut queries, outer)? else { return .None }
-            let more = [f.value(Here { outer, row }, mut pager, mut queries)? for f in formulas]
+            let more = [f.value(Here { outer, row, first: op.first }, mut pager, mut queries)? for f in formulas]
             for v in move more { row.push(move v) }
             .Some(row)
         }
-        .Join { optional, width } => next_joined(optional, width, mut op.inputs, mut op.state, mut pager, mut queries, outer)?,
-        .FullJoin(join) => next_full_joined(join, mut op.inputs, mut op.state, mut pager, mut queries, outer)?,
-        .Keep => {
-            if op.state.kept.is_none() { op.state.kept = .Some(all_rows_of(mut op.inputs[0], mut pager, mut queries, outer)?) }
-            let .Some(rows) = op.state.kept else { return .None }
-            if op.state.count == rows.len() { return .None }
-            op.state.count += 1
-            .Some(rows[op.state.count - 1].clone())
-        }
-        .Group { keys, calls, width, first_only } => next_group(keys, calls, width, first_only, mut op.inputs[0], mut op.state, mut pager, mut queries, outer)?,
+        .Join { optional, places } => next_joined(optional, places, op.first, mut op.inputs, mut op.state, mut pager, mut queries, outer)?,
+        .HashJoin(join) => next_hash_joined(join, op.first, mut op.inputs, mut op.state, mut pager, mut queries, outer)?,
+        .Group { keys, calls, width, first_only } => next_group(keys, calls, width, first_only, op.first, mut op.inputs[0], mut op.state, mut pager, mut queries, outer)?,
         .Append { second_first } => {
             // `count` is the number of inputs that ended.
             while op.state.count < 2 {

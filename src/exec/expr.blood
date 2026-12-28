@@ -38,11 +38,12 @@ fn Rule.converted(rule: Rule, move v: Value) -> Value {
     if rule.affinity.is_number() { number_if_whole(move v) } else if rule.affinity == .Text { Affinity.Text.convert(move v) } else { v }
 }
 
-/// The values that a formula can use: those of the outer queries, and those of its own row. Positions count through both.
+/// The values that a formula can use. `row` has those from position `first` on, and all others are in `outer`: the values of
+/// the outer queries, and in the right input of a join also those of the other tables.
 @derive(Copy)
-pub struct Here { pub outer: [Value], pub row: [Value] }
+pub struct Here { pub outer: [Value], pub row: [Value], pub first: u64 = 0 }
 
-fn Here.at(here: Here, i: u64) -> Value { if i < here.outer.len() { here.outer[i].clone() } else { here.row[i - here.outer.len()].clone() } }
+fn Here.at(here: Here, i: u64) -> Value { if i >= here.first && i - here.first < here.row.len() { here.row[i - here.first].clone() } else { here.outer[i].clone() } }
 
 /// The value of an expression for one row. Only a query inside the expression needs the pager.
 pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -128,28 +129,29 @@ pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries
     }
 }
 
-/// Whether the formula uses only values before position `end`. `may_ask` allows queries that use nothing from outside.
-pub fn Formula.known_before(formula: Formula, end: u64, may_ask: bool) -> bool {
+/// Whether the formula uses no value from position `from` up to, but without, `to`. `may_ask` allows queries inside it that
+/// use nothing from outside. What the other queries use is not known here, so for them the answer is no.
+pub fn Formula.avoids(formula: Formula, from: u64, to: u64, may_ask: bool) -> bool {
     match formula {
         .Constant(_) => true,
-        .Column(i) => i < end,
-        .Unary { operand, .. } => operand.known_before(end, may_ask),
-        .Binary { left, right, .. } | .Compare { left, right, .. } => left.known_before(end, may_ask) && right.known_before(end, may_ask),
-        .IsTruth { value, .. } | .Cast { value, .. } => value.known_before(end, may_ask),
-        .Between { value, low, high, .. } => value.known_before(end, may_ask) && low.known_before(end, may_ask) && high.known_before(end, may_ask),
-        .InList { value, list, .. } => value.known_before(end, may_ask) && list.view_of().all { f => f.known_before(end, may_ask) },
+        .Column(i) => i < from || i >= to,
+        .Unary { operand, .. } => operand.avoids(from, to, may_ask),
+        .Binary { left, right, .. } | .Compare { left, right, .. } => left.avoids(from, to, may_ask) && right.avoids(from, to, may_ask),
+        .IsTruth { value, .. } | .Cast { value, .. } => value.avoids(from, to, may_ask),
+        .Between { value, low, high, .. } => value.avoids(from, to, may_ask) && low.avoids(from, to, may_ask) && high.avoids(from, to, may_ask),
+        .InList { value, list, .. } => value.avoids(from, to, may_ask) && list.view_of().all { f => f.avoids(from, to, may_ask) },
         .Case { base, branches, otherwise } => {
-            for branch in branches { if !branch.when.known_before(end, may_ask) || !branch.then.known_before(end, may_ask) { return false } }
-            (if base is .Some(f) { f.known_before(end, may_ask) } else { true }) && (if otherwise is .Some(f) { f.known_before(end, may_ask) } else { true })
+            for branch in branches { if !branch.when.avoids(from, to, may_ask) || !branch.then.avoids(from, to, may_ask) { return false } }
+            (if base is .Some(f) { f.avoids(from, to, may_ask) } else { true }) && (if otherwise is .Some(f) { f.avoids(from, to, may_ask) } else { true })
         }
-        .Call { arguments, .. } => arguments.view_of().all { f => f.known_before(end, may_ask) },
+        .Call { arguments, .. } => arguments.view_of().all { f => f.avoids(from, to, may_ask) },
         .Subquery { correlated, .. } => may_ask && !correlated,
-        .InSubquery { value, correlated, .. } => may_ask && !correlated && value.known_before(end, may_ask),
+        .InSubquery { value, correlated, .. } => may_ask && !correlated && value.avoids(from, to, may_ask),
     }
 }
 
 /// Whether the value is the same for every row, and known before the statement runs.
-pub fn Formula.is_constant(formula: Formula) -> bool { formula.known_before(0, false) }
+pub fn Formula.is_constant(formula: Formula) -> bool { formula.avoids(0, std.u64.MAX, false) }
 
 // --- Three-valued logic ---
 

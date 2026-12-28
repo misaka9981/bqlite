@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 9, and 10a.
+Done: blocks 1 to 10.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -231,13 +231,13 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 | `src/exec/scope.blood`, `range.blood`, `build.blood` | What a name means, rowid ranges, and the operators with their `EXPLAIN` texts |
 | `tests/compare_queries.py` | Random queries with all of this |
 
-- **Joins** are nested loops: for each row on the left, all rows on the right. Inner, cross, and left joins. Block 10 adds hash joins.
+- **Joins** are nested loops: for each row on the left, all rows on the right. Inner, cross, and left joins. Block 10 adds hash joins and chooses the order.
 - **Aggregates:** `count`, `sum`, `total`, `avg`, `min`, `max`, `group_concat`, with `DISTINCT`, `GROUP BY`, and `HAVING`. Groups come from sorted input, as in SQLite.
 - **Subqueries** as a value, in `IN`, in `EXISTS`, and in `FROM`. One that uses columns of the outer query runs again for each outer row. One that does not runs once.
 - **`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`.**
 - **A condition runs as early as it can:** at the first table where all its values are there. After an outer join it must wait, because it would only remove the partner of a row and not the row.
-- **The right side of a join** stays in memory if nothing on it depends on the left row. Without that, `select4.test` took 116 seconds instead of 26.
-- **Measured:** 152,553 of the 154,705 public queries are right and none is wrong. 1,576 need views, triggers, or a later block. 576 join more than 16 tables and do not run, because in the written order they would need about 10^22 rows. Block 10 chooses the order.
+- **The right side of a join** stayed in memory if nothing on it depended on the left row. Without that, `select4.test` took 116 seconds instead of 26. The hash join of block 10 replaced this.
+- **Measured:** 152,553 of the 154,705 public queries are right and none is wrong. 1,576 need views, triggers, or a later block. 576 joined more than 16 tables and did not run, because in the written order they would need about 10^22 rows. Since block 10 chooses the order, they run in milliseconds.
 - **Not covered:** views, window functions, `WITH`, `FILTER`, an aggregate over the rows of an outer query. A sort and a group keep all rows in memory. Without `ORDER BY`, the rows of a `UNION` come in another order than in sqlite3.
 
 ## Block 6: types and constraints
@@ -416,6 +416,7 @@ question:  WHERE age = 30           index: 12,500 searches, 37,500 pages    scan
 | `src/exec/cost.blood` | How many rows a step gives, and what it costs: estimates. It also picks the way to read a table |
 | `src/exec/order.blood` | The order in which tables are joined |
 | `src/exec/hash_join.blood` | A join that reads each side once |
+| `tests/compare_joins.py`, `measure_joins.py` | The same rows with every way to join, and how fast each one is |
 
 - **A plan never changes the rows,** only the time. Without `ORDER BY`, their order may change. Every query must give the same rows for every plan, also with wrong statistics, and the tests force plans to check it.
 
@@ -431,9 +432,15 @@ question:  WHERE age = 30           index: 12,500 searches, 37,500 pages    scan
 
 ### 10b: join order and hash joins
 
-- **A hash join** reads the smaller side into a hash table in memory, and then looks up each row of the other side. It needs a condition with `=`. An index can still be better if one side is small.
-- **The order of tables:** with few tables, all useful orders are compared. With many, the next table is always the one that keeps the result smallest. Outer joins and `CROSS JOIN` keep their order, as in SQLite.
-- **Not covered:** a hash table that does not fit in memory, merge joins.
+- **A hash join** reads one side into a hash table in memory, and then looks up each row of the other side. `=` and `IS` give the key. Without a key, it compares all pairs, but still reads each side once. So it replaces the kept right side of block 5c.
+- **It keeps the side that costs less,** which is mostly the smaller one. The other side keeps its order, so it can save a sort. For outer joins, either side can be kept: each kept row has a mark that it found a partner.
+- **The order of tables:** with up to 10 tables, all useful orders are compared. For each set of tables, only the cheapest plan goes on, and the best one that gives the order of `ORDER BY`. With more tables, only the set with the fewest rows goes on after each step.
+- **Nothing moves over an outer join or a `CROSS JOIN`.** SQLite does the same for `CROSS JOIN`.
+- **A value never changes its position in the row,** whatever the order of the tables is. Values that are not there yet are NULL.
+- **Without `ANALYZE`,** a search in an index wins over a hash join. For few rows it is 1,000 times faster, and for many about 5 times slower.
+- **Measured:** 100,000 rows join 100,000 others without an index in 72 ms (sqlite3: 66 ms). The nested loop took more than 20 seconds. Planning takes 0.05 ms for 2 tables, 1 ms for 64, and 14 ms in the worst case that was found. 153,253 of the 154,705 public queries are right and none is wrong. The other 1,452 need views or triggers.
+- **Not covered:** a hash table that does not fit in memory (a million rows with two values take 390 MB, and then the system runs out of memory), merge joins, and a join of two joined groups, except in parentheses.
+- **Symptom of a scan that decodes all columns:** if a small table meets a large one without an index, sqlite3 is about 5 times faster.
 
 ## Block 11: user-defined types
 

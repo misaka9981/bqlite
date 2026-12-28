@@ -62,7 +62,8 @@ fn Planner.end(p: Planner) -> u64 { if p.scopes.is_empty() { 0 } else { p.scopes
 /// A query with a plan, and what a query around it needs to know.
 pub struct QueryPlan {
     pub plan: Operator,
-    pub correlated: bool,
+    /// The values of outer queries that it uses.
+    pub outer: Vec<u64>,
     /// The names of the result columns.
     pub names: Vec<str>,
     /// The result columns of each part of a UNION or the like. A simple query has one part.
@@ -72,14 +73,14 @@ pub struct QueryPlan {
 /// Plans a query. Its rows start after the values of all scopes that are open now.
 pub fn Planner.query(mut p: Planner, select: Select) -> QueryPlan fails { Refused } {
     let part = p.part(select.first, select.order_by, select.rest.is_empty(), if select.limit is .Some(limit) { limit.constant() } else { .None })?
-    let QueryPart { plan, columns, names, matches, correlated } = move part
+    let QueryPart { plan, columns, names, matches, outer } = move part
     let parts: Vec<Vec<Bound>> = [columns]
     for next in select.rest {
-        let QueryPart { plan: right, columns, matches: more, correlated: also, .. } = p.part(next.part, select.order_by, false, .None)?
+        let QueryPart { plan: right, columns, matches: more, outer: also, .. } = p.part(next.part, select.order_by, false, .None)?
         if columns.len() != names.len() { fail Refused { reason: "the queries to the left and to the right of ${next.op} have ${names.len()} and ${columns.len()} result columns, but they need the same number" } }
         parts.push(columns)
         for i in 0..matches.len() { if matches[i].is_none() { matches[i] = more[i] } }
-        correlated = correlated || also
+        outer.append_copy(also)
         plan = plan.combine(next.op, move right, collations_of(parts))
     }
     if !select.rest.is_empty() && !select.order_by.is_empty() {
@@ -93,7 +94,7 @@ pub fn Planner.query(mut p: Planner, select: Select) -> QueryPlan fails { Refuse
         plan = plan.sort(keys, names.len(), commas(select.order_by))
     }
     if select.limit is .Some(limit) { plan = plan.limit(limit.constant(), p.limit_formula(limit.count)?, if limit.offset is .Some(e) { .Some(p.limit_formula(e)?) } else { .None }, limit) }
-    QueryPlan { plan, correlated, names, parts }
+    QueryPlan { plan, outer, names, parts }
 }
 
 /// How many rows the query needs until LIMIT stops it. `None` if there is no end, or if this is not just a number.
@@ -174,7 +175,7 @@ struct QueryPart {
     names: Vec<str>,
     /// For each term of ORDER BY, the result column that it means here.
     matches: Vec<Option<u64>>,
-    correlated: bool,
+    outer: Vec<u64>,
 }
 
 /// A column after SELECT. `*` was replaced by all columns that it means. `text` is for EXPLAIN.
@@ -188,7 +189,7 @@ fn Planner.part(mut p: Planner, part: SelectPart, order_by: Vec<OrderTerm>, alon
         .Query(query) => p.simple_query(query, order_by, alone, limit)?,
     }
     let last = p.scopes.len() - 1
-    planned.correlated = p.scopes[last].uses_outer
+    planned.outer = p.scopes[last].outer.clone()
     p.scopes.truncate(last)
     planned
 }
@@ -198,7 +199,7 @@ fn Planner.values(mut p: Planner, rows: Vec<Vec<Expr>>) -> QueryPart fails { Ref
     let formulas: Vec<Vec<Formula>> = [formulas_of(first)]
     for row in rows.view_of()[1..] { formulas.push(formulas_of(p.bind_all(row)?)) }
     let names = ["column${i + 1}" for i in 0..first.len()]
-    QueryPart { plan: Operator.values(formulas), columns: first, names, matches: [], correlated: false }
+    QueryPart { plan: Operator.values(p.end(), formulas), columns: first, names, matches: [], outer: [] }
 }
 
 /// First every name gets its meaning. Only then is it known which columns the query uses and which order it wants, and
@@ -276,7 +277,7 @@ fn Planner.simple_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, 
     collations.truncate(width)
     if query.distinct { plan = plan.distinct(collations) }
     if !sorted { plan = plan.sort(keys, width, commas(order_by)) }
-    QueryPart { plan, columns, names, matches, correlated: false }
+    QueryPart { plan, columns, names, matches, outer: [] }
 }
 
 /// The same keys with the positions of their columns in the whole row. None if a key is not just a column.
@@ -335,12 +336,10 @@ fn Planner.groups(mut p: Planner, group_by: Vec<Expr>, results: Vec<ResultItem>,
         let word = std.text.ascii_lower_str(name.text)
         let function = aggregate_named(word, arguments.len())?
         if distinct && arguments.len() != 1 { fail Refused { reason: "DISTINCT aggregates must have exactly one argument" } }
-        let used_outer = std.mem.replace(mut p.scopes[top].uses_outer, false)
-        p.scopes[top].needs = 0
+        let (used, used_outer) = (p.scopes[top].used.len(), p.scopes[top].outer.len())
         let inputs = p.bind_all(arguments)?
         // SQLite computes `(SELECT sum(outer_table.x) FROM inner_table)` over the rows of the outer query.
-        if p.scopes[top].uses_outer && p.scopes[top].needs == 0 { fail not_yet("$text over the rows of an outer query") }
-        p.scopes[top].uses_outer = used_outer || p.scopes[top].uses_outer
+        if p.scopes[top].outer.len() > used_outer && p.scopes[top].used.len() == used { fail not_yet("$text over the rows of an outer query") }
         let collation = if inputs.is_empty() { Collation.Binary } else { inputs[0].collation() }
         aggregates.push(Aggregate { function, arguments: formulas_of(inputs), distinct, collation })
         bounds.push((text, plain(.Column(p.end() + bounds.len()), inputs)))

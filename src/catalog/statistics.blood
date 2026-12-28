@@ -168,8 +168,8 @@ pub fn Analysis.run(analysis: Analysis, mut pager: Pager) needs { std.sys.Fs } f
     forget_statistics(mut pager, analysis.replaces)?
     for values in move found {
         let row = Row { rowid: table.next_rowid(mut pager)?, values }
-        let _ = table.insert(mut pager, row.clone())?
-        pager.note_row_change("sqlite_stat1", .None, .Some(row))
+        pager.note_row_change("sqlite_stat1", .None, .Some(row.clone()))
+        let _ = table.insert(mut pager, row)?
     }
 }
 
@@ -225,7 +225,7 @@ fn Table.forget(statistics: Table, mut pager: Pager, of: Replaces) needs { std.s
         if goes { old.push(row) }
     }
     for row in old {
-        let _ = statistics.delete(mut pager, row.rowid)?
         pager.note_row_change(statistics.schema.name, .Some(row.clone()), .None)
+        let _ = statistics.delete(mut pager, row.rowid)?
     }
 }

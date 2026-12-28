@@ -30,6 +30,8 @@ pub linear struct Pager {
     /// How often `read_page` was called, and how often it had to read the file.
     pub pages_used: u64,
     pub pages_read: u64,
+    /// How often a page was changed. What a query keeps in memory is only right as long as this stays.
+    pages_changed: u64,
     /// What `undo` needs: the header before the current operation, and what `changed` had then for
     /// each page that the operation wrote. `None` means that the page was not in `changed`.
     header_before: Header,
@@ -95,6 +97,7 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pag
         cache: Cache.new(.Counter(0)),
         pages_used: 0,
         pages_read: 0,
+        pages_changed: 0,
         header_before: header,
         before: Map.new(),
         free_list_checked: false,
@@ -240,6 +243,7 @@ pub fn Pager.undo(mut p: Pager) {
 pub fn Pager.write_page(mut p: Pager, number: u32, move page: std.bytes.Bytes) requires p.lock == .Reserved {
     if !p.before.contains(number) { p.before.insert(number, p.changed.remove(number)) }
     p.changed.insert(number, move page)
+    p.pages_changed += 1
     p.header.page_count = std.num.max(p.header.page_count, number)
 }
 

@@ -152,10 +152,12 @@ struct Shell {
     parallel: bool,
     kept: std.bytes.Bytes,
     failed: bool,
+    /// Only tests change this.
+    joins: TestJoins,
 }
 
 /// Runs SQL and dot commands until `.exit` or the end of the input. Returns the exit status.
-fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let typing = std.sys.Stdio.is_tty(0)
     if typing {
         // This says what the file is, and stops here if it is not a database.
@@ -163,7 +165,7 @@ fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
         if status != 0 { return status }
         std.sys.Stdio.write_out("For help, type .help\n")?
     }
-    let shell = try { Shell.open(Database.new(path), 1)? } catch {
+    let shell = try { Shell.open(Database.new(path), 1, TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS")))? } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("cannot read $path: $kind")
             return 1
@@ -182,13 +184,14 @@ struct FileAnswer { text: std.bytes.Bytes, failed: bool }
 
 /// Runs each file with SQL at the same time, in a session and a thread of its own. Then it prints what each one answered, in
 /// the order of the files, with the errors where they came. Returns the exit status: 1 if something failed.
-fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let database = Database.new(path)
     defer database.close()
     let answers: Vec<FileAnswer> = []
+    let joins = TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS"))
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<FileAnswer, std.tasks.NoError>>()
-        for i in 0..files.len() { tasks.push_linear(fork { run_file(database.share(), i + 1, files[i]) }) }
+        for i in 0..files.len() { tasks.push_linear(fork { run_file(database.share(), i + 1, files[i], joins) }) }
         Vec.drain_with(move tasks) { move task => answers.push(task.join_ok()) }
     }
     for i in 0..files.len() {
@@ -199,9 +202,9 @@ fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Fs
 }
 
 /// Runs a file with SQL as `shell PATH < FILE` does, in the session with this number.
-fn run_file(move database: Database, session: u64, file: str) -> FileAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn run_file(move database: Database, session: u64, file: str, joins: TestJoins) -> FileAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let path = database.path.clone()
-    let shell = try { Shell.open(move database, session)? } catch {
+    let shell = try { Shell.open(move database, session, joins)? } catch {
         std.sys.IoError { kind, .. } => return FileAnswer { text: std.bytes.Bytes.from_vec(std.bytes.of_str("cannot read $path: $kind\n")), failed: true },
     }
     defer shell.close()
@@ -223,7 +226,7 @@ fn run_file(move database: Database, session: u64, file: str) -> FileAnswer need
     FileAnswer { text: shell.kept.clone(), failed: shell.failed }
 }
 
-fn Shell.open(move database: Database, session: u64) -> Shell needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Shell.open(move database: Database, session: u64, joins: TestJoins) -> Shell needs { std.sys.Fs } fails { std.sys.IoError } {
     errdefer database.close()
     let path = database.path.clone()
     let pager = database.open_session(session)?
@@ -240,6 +243,7 @@ fn Shell.open(move database: Database, session: u64) -> Shell needs { std.sys.Fs
         parallel: false,
         kept: std.bytes.Bytes.new(),
         failed: false,
+        joins,
     }
 }
 
@@ -480,7 +484,7 @@ fn Shell.run_statement(mut shell: Shell, statement: Statement) needs { std.sys.C
         try { shell.start(!(statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_)))? } catch { Refused { reason } => return shell.report(reason), _ => ? }
     }
     errdefer { if alone && shell.session.pager.in_transaction() { shell.session.pager.rollback() } }
-    let work = plan_statement(mut shell.session.pager, statement, whole_second(std.sys.Clock.wall()))?
+    let work = plan_statement(mut shell.session.pager, statement, whole_second(std.sys.Clock.wall()), shell.joins)?
     try {
         match move work {
             .Print(plan) => shell.print_rows(move plan)?,
@@ -525,8 +529,9 @@ enum Work { Print(Plan), Change(ChangePlan), Explain(str) }
 /// CURRENT_TIMESTAMP has no fractions of a second.
 fn whole_second(t: std.time.Timestamp) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: t.ns - t.ns % 1000000000 }) }
 
-fn plan_statement(mut pager: Pager, statement: Statement, now: std.time.DateTime) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn plan_statement(mut pager: Pager, statement: Statement, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let catalog = read_catalog(mut pager)?
+    catalog.joins = joins
     if (statement.reads_tables()) { catalog.read_statistics(mut pager, statement)? }
     match statement {
         .Select(select) => .Print(plan_select(move catalog, select, now)?),

@@ -92,7 +92,7 @@ def main():
         both("ORDER BY a, all rows", "SELECT count(*), sum(n) FROM (SELECT length(name) AS n FROM people @ ORDER BY a LIMIT -1);")
         both(f"join of {JOINED:,} and {JOINED:,} rows", "SELECT count(*), max(word) FROM l JOIN r @ ON y = x;", "r_y")
         print(f"\nIn bqlite, the index is slower than reading the whole table from {slower}% of the rows on." if slower else "\nThe index was never slower.")
-        print("Without the index, sqlite3 makes one of its own for the join, and forgets it after the query. bqlite compares each row with each.")
+        print("Without the index, sqlite3 makes one of its own for the join, and forgets it after the query. bqlite does the same with a hash table.")
 
 
 if __name__ == "__main__":

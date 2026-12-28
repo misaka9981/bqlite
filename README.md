@@ -9,6 +9,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Threads:** each session can run in its own thread. When several of them commit `BEGIN CONCURRENT` transactions at the same time, one sync saves all of them. So 8 writers make about 4 times as many commits per second as one.
 - **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `NOT INDEXED` after a table forbids them, and `INDEXED BY name` forces one.
 - **Plans by cost:** for each table, bqlite estimates how many pages and rows the scan and each index would read, and takes the cheapest way. `ANALYZE` counts the rows and values, into the same table `sqlite_stat1` as `sqlite3`. `EXPLAIN` shows the steps with the estimated rows. `EXPLAIN ANALYZE` also runs the query, and shows the real rows next to them. Wrong or old numbers make a query slower, but never wrong.
+- **Joins:** bqlite chooses the order of the tables, up to 64 of them, and how to join each one: it searches an index for each row, or it reads both inputs once and keeps the smaller one in memory as a hash table. This table must fit in memory. A million rows with two values take about 390 MB. Nothing moves over an outer join, and `CROSS JOIN` keeps the order that you wrote, as in `sqlite3`.
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -65,7 +66,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_sqlite.py` | Both programs read and write the same rows |
 | `tests/compare_sql.py` | Random statements on random tables, most with random indexes and some with random wrong statistics, print the same and leave the same rows. It fails if too few queries use an index |
 | `tests/compare_constraints.py` | Both accept and refuse the same random changes to tables with rules and unique indexes, name the same rule, and keep the same rows |
-| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows, with and without indexes, and with wrong statistics |
+| `tests/compare_queries.py` | Random joins, groups, subqueries, and UNIONs, inside each other, give the same rows, with and without indexes, with wrong statistics, and with every kind of join |
+| `tests/compare_joins.py` | Random joins of up to 5 tables, whose columns have almost equal values such as `1`, `'1'`, and 2^53 + 1, give the same rows with the chosen plan, with hash joins, with loops, and in random orders. On larger tables, the script prints how often the chosen plan needs at most twice the pages and the time of the best one, and the worst case |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. Each one is right, or bqlite says what it does not support yet |
 | `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
 | `tests/compare_indexes.py` | The same for indexes, each checked after every kind of change. It also prints how long a large index takes |
@@ -75,7 +77,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
 | `tests/compare_wal.py` | Each program continues with the log that the other one left after a kill, a power loss, or damage |
 | `tests/compare_shared.py` | Several programs of both kinds use one file with a log at the same time, and some are killed. No reader sees half of a commit, and no commit is lost |
-| `tests/compare_transactions.py` | Random transactions run at the same time in several sessions, and `sqlite3` writes in between. Then `sqlite3` runs those that were committed one after another, and must give the same answers and the same rows. In some histories the sessions take turns, and in the others they are threads of `parallel`. It also counts how many failures were not needed, and how many syncs saved more than one commit |
+| `tests/compare_transactions.py` | Random transactions run at the same time in several sessions, and `sqlite3` writes in between. Then `sqlite3` runs those that were committed one after another, and must give the same answers and the same rows. In some histories the sessions take turns, and in the others they are threads of `parallel`. In three quarters of the histories, the way to join is fixed or random. The script also counts how many failures were not needed, and how many syncs saved more than one commit |
 | `tests/compare_parallel.py` | `parallel` prints the same as `shell`. When it is killed, all answered commits are left, and `sqlite3` finds the file in order. `sqlite3` gets its turn next to 8 busy sessions |
 
 `tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_parallel.py 500` kills 500 times instead of 40.
@@ -87,6 +89,10 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 `python3 -I tests/measure_readers.py` shows how often a reader or a writer is refused while another program works, with a journal and with a log, and how long the log gets while one reader stays open. It takes about 70 seconds.
 
 `python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, next to SQLite, and how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute.
+
+`python3 -I tests/measure_joins.py` shows the pages and the time of large and small joins, next to SQLite. With `BQLITE_BEFORE=PATH`, it also runs another build of bqlite. It takes a few seconds.
+
+With the variable `BQLITE_TEST_JOINS=hashes` or `loops`, bqlite joins only in this way wherever it can. With a number, it takes random orders and ways, and the same number gives the same ones. The rows must never change.
 
 With the variable `BQLITE_TEST_WAL=1`, the scripts give every database a write-ahead log. Alone, `compare_sql.py` and `compare_constraints.py` do that for about half of their files.
 
