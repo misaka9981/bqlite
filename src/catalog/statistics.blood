@@ -138,10 +138,11 @@ pub fn Catalog.analysis(catalog: Catalog, name: Option<Name>) -> Analysis fails 
         if catalog.find_listed("index", wanted.text) is .Some(index) { return Analysis { tables: [catalog.open(index.table)?], replaces: .Index(index.name) } }
         // A view has no rows of its own. SQLite counts nothing then, and says nothing.
         if catalog.find_listed("view", wanted.text) is .Some(view) { return Analysis { tables: [], replaces: .Table(view.name) } }
+        catalog.check_not_inner(wanted.text)?
         let table = catalog.open(wanted.text)?
         return Analysis { replaces: .Table(table.schema.name.clone()), tables: [table] }
     }
-    Analysis { tables: [catalog.open(listed.name)? for listed in catalog.list if listed.kind == "table" && !is_reserved_name(listed.name)], replaces: .Everything }
+    Analysis { tables: [catalog.open(listed.name)? for listed in catalog.shown_list() if listed.kind == "table" && !is_reserved_name(listed.name)], replaces: .Everything }
 }
 
 /// Counts, and stores the numbers.

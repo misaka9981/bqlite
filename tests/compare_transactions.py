@@ -12,6 +12,8 @@ For every history, a fresh SQLite in memory runs the same transactions one after
 
 SQLite does not know what bqlite wrote down about reads. So this finds a read that is missing there.
 
+In two of three histories, a table has a full-text index. SQLite has no such index, so its words are compared with the rows in the end.
+
 With threads, nobody knows before which commit comes first. But `.sessions` says of the last transaction of a session which
 commit it saw, which one it made, and how many commits its sync saved. This is enough to put all of them in their order.
 
@@ -32,6 +34,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import compare_search
 import programs
 from programs import check
 
@@ -39,7 +42,7 @@ HISTORIES = 120
 WITH_THREADS = 80
 TABLES = ("p", "c", "k")
 # Only some builds of SQLite have `sqlite_stat4`, for more numbers of ANALYZE.
-DUMPS = [*(f"SELECT rowid, * FROM {table} ORDER BY rowid" for table in TABLES), "SELECT name FROM sqlite_master WHERE name <> 'sqlite_stat4' ORDER BY name"]
+DUMPS = [*(f"SELECT rowid, * FROM {table} ORDER BY rowid" for table in TABLES), "SELECT name FROM sqlite_master WHERE name <> 'sqlite_stat4' AND name NOT LIKE 'words%' ORDER BY name"]
 
 # What bqlite says when a statement or a commit could not run now. It has no result then, and the transaction stays as it was.
 NOT_NOW = ("somebody else is changing the file", "changed the file after this transaction began to read it")
@@ -79,6 +82,8 @@ class Step:
 
     def for_sqlite(self, free=FREE, db=None):
         """The same statement, but with the rowids that bqlite chose. The rows that are not there in the end get those from `free` on."""
+        if self.sql.startswith("REINDEX"):
+            return "SELECT 1 WHERE 0"
         if not self.tokens:
             return in_rowid_order(self.sql)
         # The rows of `look`, and the rows of RETURNING without those that DO UPDATE changed.
@@ -172,6 +177,7 @@ class Transaction:
         if step.sql == "ANALYZE" and not step.error:
             # SQLite does not count the rows that ANALYZE writes. If all tables are empty, there are none.
             self.counted = self.counted or numbers or self.has_numbers()
+        self.counted = self.counted or step.sql.startswith("REINDEX") and not step.error
         if step.error.startswith("FOREIGN KEY") or step.error and "OR FAIL" not in step.sql:
             # The whole statement was undone, but SQLite still counts the rows that OR REPLACE or a foreign key changed.
             self.undone += self.twin.total_changes - changes
@@ -204,7 +210,7 @@ class Generator:
     often miss each other. With long names, the tables and indexes have several pages, and a commit splits and merges them."""
 
     def __init__(self, rng):
-        self.rng, self.token = rng, 0
+        self.rng, self.token, self.has_words = rng, 0, False
         self.width, self.length = rng.choice([1, 1, 4]), rng.choice([1, 1, 1, 400, 1500])
         self.indexes = [
             f"CREATE INDEX i{i} ON {on}"
@@ -344,6 +350,8 @@ class Generator:
         return Step(f"UPDATE {words}{table} SET {change} WHERE {where}{self.returning()}")
 
     def change_list(self):
+        if self.has_words and self.rng.random() < 0.3:
+            return Step("REINDEX words")
         return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more", "ANALYZE", "ANALYZE",
                                      "ALTER TABLE more ADD y DEFAULT 5", "ALTER TABLE k ADD CONSTRAINT always CHECK (rowid IS NOT 'x')", "ALTER TABLE k DROP CONSTRAINT always", "ALTER TABLE k ADD wide DEFAULT 5", "ALTER TABLE k DROP wide",
                                      f"CREATE VIEW IF NOT EXISTS changing AS SELECT id, a FROM p WHERE a > {self.number()}", "CREATE VIEW IF NOT EXISTS changing(r) AS SELECT rowid FROM k", "DROP VIEW IF EXISTS changing"]))
@@ -360,6 +368,9 @@ class History:
         # In most histories, the log starts again and again, also while transactions are open.
         self.short_log = ["", "1", "4", "12"][seed // 4 % 4]
         self.generator = Generator(self.rng)
+        # The table with a full-text index, and the columns of the index.
+        self.words = [None, ("p", ["name", "a"]), ("c", ["p", "b"])][seed % 3]
+        self.generator.has_words = bool(self.words)
         # The commits so far, one after another.
         self.serial = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self.serial.execute("PRAGMA foreign_keys = ON")
@@ -390,6 +401,7 @@ class History:
         self.seen["a WITH before a change"] += step.sql.startswith("WITH") and "FROM w)" in step.sql and " SELECT * FROM w" not in step.sql and not step.error
         self.seen["a view is created or dropped"] += " VIEW " in step.sql and not step.error
         self.seen["ALTER TABLE changes a table"] += "ALTER" in step.sql and not step.error
+        self.seen["a full-text index is made again"] += step.sql.startswith("REINDEX") and not step.error
         if " RETURNING " not in step.sql:
             return
         shown = [line.split("|")[1] for line in step.rows if line.startswith("new|")]
@@ -428,7 +440,8 @@ class History:
         analyze = ["ANALYZE"] if self.rng.random() < 0.5 else []
         for sql in analyze:
             self.serial.execute(sql)
-        self.say(1, "".join(f"{sql};\n" for sql in ["BEGIN", *(sql for sql in schema if sql.startswith("CREATE")), *rows, *analyze, "COMMIT"]))
+        words = [f"CREATE FULLTEXT INDEX words ON {self.words[0]}({', '.join(self.words[1])})"] if self.words else []
+        self.say(1, "".join(f"{sql};\n" for sql in ["BEGIN", *(sql for sql in schema if sql.startswith("CREATE")), *words, *rows, *analyze, "COMMIT"]))
         self.last = self.newest()
         # This stays open until the end. If a program closes a file, the system drops all locks that it has on it, also those of the
         # sqlite3 inside this program.
@@ -606,9 +619,27 @@ class History:
             if (ours := file.execute(sql).fetchall()) != (wanted := self.serial.execute(sql).fetchall()):
                 self.fail("the file has other rows in the end", sql, ours, wanted)
         file.close()
+        if self.words:
+            self.check_words()
         self.serial.close()
         if self.joins == "hashes":
             self.seen["hash joins in commits"] += sum("JOIN" in step.sql for transaction in self.commits.values() if transaction.kind != "sqlite3" for step in transaction.steps)
+
+    def check_words(self):
+        """The full-text index must have the words of the rows. If sqlite3 changed a row, it may be old, but REINDEX makes it right."""
+        table, columns = self.words
+        with compare_search.connect(self.path) as file:
+            is_old = compare_search.index_in(file, "words")[2] == [(b"pairs1", 1)]
+        if is_old:
+            if not self.seen["sqlite3: committed"]:
+                self.fail("a full-text index is old, but only bqlite changed the file")
+            programs.run_bqlite(self.path, "REINDEX words;")
+            self.seen["a full-text index is old"] += 1
+        with compare_search.connect(self.path) as file:
+            found, wanted = compare_search.index_in(file, "words"), compare_search.index_of(file, table, "id", columns)
+        if found != wanted:
+            self.fail("the full-text index does not fit the rows", *(f"{sorted(set(a) - set(b))[:5]} are too many, {sorted(set(b) - set(a))[:5]} are missing" for a, b in zip(found, wanted)))
+        self.seen["a full-text index is right"] += not is_old
 
 
 # What `.sessions` says after each statement in a file of `parallel`.
@@ -879,11 +910,11 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
-    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits", "the log started again beside an open concurrent transaction", *KINDS)
+    both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits", "the log started again beside an open concurrent transaction", "a full-text index is right", *KINDS)
     for what in ("syncs that statements without BEGIN shared", "syncs that they shared with concurrent transactions"):
         check(seen[f"threads, {what}"] > counts[ParallelHistory] / 20, f"there are hardly any {what}", seen)
     check(seen["threads, refused because it read something before"], "no transaction of a thread was refused", seen)
-    for what in ("read an old state", *both, *(f"threads, {what}" for what in both)):
+    for what in ("read an old state", "a full-text index is made again", *both, *(f"threads, {what}" for what in both)):
         check(seen[what], f"this never happened: {what}", seen)
     print(f"compare_transactions: {counts[History]} random histories in turns and {counts[ParallelHistory]} with threads are serializable, {time.monotonic() - started:.0f} seconds")
     for where, name in (("", "in turns"), ("threads, ", "with threads")):

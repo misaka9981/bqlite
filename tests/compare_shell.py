@@ -24,6 +24,7 @@ import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import compare_search
 import programs
 from programs import check, run_together
 
@@ -345,6 +346,43 @@ def check_types(folder):
     for mode in MODES:
         text = f".mode {mode}\n.headers on\nSELECT id, s FROM shirts;\n"
         check(ours(db, text)[0] == theirs(judge, text)[0], f"the mode {mode} shows other labels", *first_difference(ours(db, text)[0], theirs(judge, text)[0]))
+
+
+def check_fulltext(folder):
+    """The shell shows the statement that made a full-text index, and not its tables and triggers. A dump makes the same index again."""
+    db, copy = folder / "fulltext.db", folder / "fulltext-copy.db"
+    sql = "CREATE TABLE posts(id INTEGER PRIMARY KEY, title, body);\nCREATE INDEX first ON posts(body);\nCREATE FULLTEXT INDEX s ON posts(title, body);\nCREATE TABLE other(x);\nCREATE FULLTEXT INDEX \"odd one\" ON posts(body);\nCREATE INDEX last ON posts(title);\n"
+    check(ours(db, sql + "INSERT INTO posts VALUES (1, 'Rain', 'rain, and 明天'), (5, NULL, 'it''s');")[1:] == ("", 0), "the full-text indexes were refused")
+    for command, wanted in {
+        ".tables": "posts\nother\n", ".tables s%": "", ".indexes": "first\ns\nodd one\nlast\n", ".indexes posts": "first\ns\nodd one\nlast\n", ".indexes other": "", ".schema": sql,
+        ".schema posts": sql.replace("CREATE TABLE other(x);\n", ""), ".schema other": "CREATE TABLE other(x);\n",
+    }.items():  # fmt: skip
+        out, errors, _ = ours(db, command + "\n")
+        check((out.decode(), errors) == (wanted, ""), f"{command} is wrong with a full-text index", out.decode(), errors)
+    text = ours(db, ".dump\n")[0].decode()
+    start, end = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n", "COMMIT;\n"
+    tables, *indexes = sql.splitlines(True)
+    rows = "INSERT INTO posts VALUES(1,'Rain','rain, and 明天');\nINSERT INTO posts VALUES(5,NULL,'it''s');\n"
+    note = "-- Only bqlite can run this, because sqlite3 has no CREATE FULLTEXT INDEX.\n"
+    check(text == note + start + tables + rows + indexes.pop(2) + "".join(indexes) + end, "the dump with a full-text index is wrong", text)
+    check(ours(copy, text)[1] == "" and ours(copy, ".dump\n")[0].decode() == text, "the dump with a full-text index does not load")
+    # An import adds rows as every INSERT does.
+    (folder / "posts.csv").write_text("7,new rain,明天天气\n8,,more\nx,no,number\n")
+    errors = ours(copy, ".import --csv posts.csv posts\n", folder=folder)[1]
+    check("posts.csv:3" in errors, "the wrong row of an import has no error", errors)
+    with compare_search.connect(copy) as file:
+        check(file.execute("SELECT count(*) FROM posts").fetchall() == [(4,)], "the import into a table with a full-text index")
+        compare_search.check_index(file, "s", "posts", "id", ["title", "body"])
+        compare_search.check_index(file, "odd one", "posts", "id", ["body"])
+        compare_search.check_file(file)
+        # Only for what is in it, the dump says that it needs bqlite.
+        check(ours(copy, ".dump other\n")[0].decode() == start + "CREATE TABLE other(x);\n" + end, "the dump of another table talks about full-text indexes")
+        check(ours(copy, ".dump s\n")[0].decode() == note + start + "CREATE FULLTEXT INDEX s ON posts(title, body);\n" + end, "the dump of only the index", ours(copy, ".dump s\n")[0].decode())
+        # Without one of its parts, the others are tables and triggers like all others, and of no use in a dump.
+        file.execute("DROP TABLE s_docs")
+    out = ours(copy, ".dump\n")[0].decode()
+    check(out.startswith("-- The full-text index s is not here, because s_docs is missing or changed.\n" + note) and "s_" not in out.split(start)[1] and 'CREATE FULLTEXT INDEX "odd one"' in out, "the dump of a full-text index that is not whole", out)
+    check("s_words\ns_state\n" in ours(copy, ".tables\n")[0].decode(), "what is left of a full-text index is not shown")
 
 
 def check_dump_while_writing(folder):
@@ -873,7 +911,7 @@ def main():
         programs.build(folder, syncs=False)
         shown, forms, overlapped, damaged, files, costs, examples = run_together([
             (check_rows, folder), (check_dump, folder), (check_dump_while_writing, folder), (check_dump_of_damage, folder), (check_import, folder), (check_costs, folder), (check_readme, folder),
-            (check_types, folder), (check_read, folder), (check_start, folder), (check_commands, folder), (check_terminal, folder),
+            (check_types, folder), (check_fulltext, folder), (check_read, folder), (check_start, folder), (check_commands, folder), (check_terminal, folder),
         ])[:7]  # fmt: skip
         print(f"shell: {shown} answers in {len(MODES)} modes with fixed values, {forms} forms of .dump, {files} fixed imports, {damaged} dumps of a damaged file, {overlapped} dumps while another program wrote")
         run_together([(compare_random_rows, folder, seed) for seed in range(COUNT)])

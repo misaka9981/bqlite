@@ -1,0 +1,137 @@
+"""Measures full-text indexes, next to FTS5 of sqlite3 with `content='posts'` and the three triggers that its documentation gives for this.
+
+  python3 -I tests/measure_search.py [NAME=]PATH ...       these programs, or without one this checkout
+  python3 -I tests/measure_search.py --rows 20000 --runs 1
+
+There are 100,000 rows with about 60 words each. As in real texts, a few words are in most rows, and most words are in few: word number n
+comes 1/n as often as the first one. The same seed always gives the same rows. The programs take turns. Each cell shows the best time in
+milliseconds, how many times that of sqlite3 this is, and the size of the file after it. The words of each index are compared once.
+"""
+
+import argparse
+import itertools
+import os
+import pathlib
+import random
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import programs
+from compare_search import index_in
+from measure_speed import FULL_SYNC, OTHER_SQLITE, SQLITE, one, run
+
+TABLE = "CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT, body TEXT);\n"
+OURS = "CREATE FULLTEXT INDEX s ON posts(title, body);\n"
+FTS5 = "CREATE VIRTUAL TABLE s USING fts5(title, body, content='posts', content_rowid='id', tokenize='unicode61');\n"
+TRIGGERS = """
+CREATE TRIGGER posts_ai AFTER INSERT ON posts BEGIN INSERT INTO s(rowid, title, body) VALUES (new.id, new.title, new.body); END;
+CREATE TRIGGER posts_ad AFTER DELETE ON posts BEGIN INSERT INTO s(s, rowid, title, body) VALUES ('delete', old.id, old.title, old.body); END;
+CREATE TRIGGER posts_au AFTER UPDATE ON posts BEGIN
+  INSERT INTO s(s, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+  INSERT INTO s(rowid, title, body) VALUES (new.id, new.title, new.body);
+END;
+"""
+
+
+class Texts:
+    def __init__(self, seed, words=100_000):
+        self.rng = random.Random(seed)
+        self.words = list(dict.fromkeys("".join(self.rng.choices("etaoinshrdlucmfwypvbgkjqxz", range(26, 0, -1), k=self.rng.randint(2, 11))) for _ in range(words)))
+        self.weights = list(itertools.accumulate(1 / n for n in range(1, len(self.words) + 1)))
+
+    def text(self, count):
+        return " ".join(self.rng.choices(self.words, cum_weights=self.weights, k=count)).capitalize() + "."
+
+    def row(self, id):
+        return f"INSERT INTO posts VALUES ({id}, '{self.text(self.rng.randint(3, 9))}', '{self.text(self.rng.randint(20, 90))}');"
+
+
+def words_in(db, ours):
+    """Every word with its row, column, and place."""
+    with sqlite3.connect(db) as file:
+        file.text_factory = bytes if ours else str
+        if ours:
+            return index_in(file, "s")[0]
+        file.execute("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, s, instance)")
+        return {(word, doc, ("title", "body").index(column), place) for word, doc, column, place in file.execute("SELECT term, doc, col, offset FROM v")}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("programs", nargs="*", metavar="[NAME=]PATH")
+    parser.add_argument("--rows", type=int, default=100_000)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--only", type=lambda text: text.split(","))
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="bqlite-search-") as path:
+        folder = pathlib.Path(path)
+        commands = {"sqlite3": SQLITE}
+        for text in options.programs:
+            name, _, program = text.rpartition("=")
+            commands[name or pathlib.Path(program).name] = [str(pathlib.Path(program).resolve()), "shell"]
+        if not options.programs:
+            programs.build(folder)
+            commands["bqlite"] = [programs.bqlite, "shell"]
+
+        texts, count = Texts(1), options.rows
+        rows, more = [texts.row(i) for i in range(1, count + 1)], [texts.row(i) for i in range(count + 1, count + 301)]
+        some = random.Random(2).sample(range(1, count + 1), 2000)
+        # name: (what it is, whether the rows are there before, whether the index is, the script)
+        workloads = {
+            "plain": ("INSERT without any index, one transaction", False, None, one(rows)),
+            "build": ("the index for rows that are there", True, False, None),
+            "insert": ("INSERT row by row, one transaction", False, True, one(rows)),
+            "commits": ("300 more rows, one commit each", True, True, "\n".join(more) + "\n"),
+            "update": ("UPDATE of 2,000 rows: one word more", True, True, one([f"UPDATE posts SET body = body || ' again' WHERE id = {i};" for i in some])),
+            "delete": ("DELETE of 2,000 rows", True, True, one([f"DELETE FROM posts WHERE id = {i};" for i in some])),
+        }
+        starts = {}
+
+        def start(program, has_rows, has_index):
+            """The file before the workload, made by the program itself."""
+            key = (program if has_index else "sqlite3", has_rows, has_index)
+            if key not in starts:
+                starts[key] = folder / f"start{len(starts)}.db"
+                if has_index:
+                    shutil.copyfile(start("sqlite3", has_rows, False), starts[key])
+                    sql = OURS if program != "sqlite3" else FTS5 + "INSERT INTO s(s) VALUES ('rebuild');" + TRIGGERS
+                else:
+                    sql = TABLE + (one(rows) if has_rows else "")
+                subprocess.run([*commands[key[0]], str(starts[key])], input=sql, text=True, check=True)
+            return starts[key]
+
+        print(f"{'best ms, size of the file in MB':52}" + "".join(f"{name:>26}" for name in commands))
+        for name, (what, has_rows, has_index, script) in workloads.items():
+            if options.only and name not in options.only:
+                continue
+            times, sizes, right = {program: [] for program in commands}, {}, None
+            for turn in range(options.runs):
+                for program in commands:
+                    ours, db = program != "sqlite3", folder / "work.db"
+                    for old in folder.glob("work.db*"):
+                        old.unlink()
+                    shutil.copyfile(start(program, has_rows, has_index), db)
+                    sql = script or (OURS if ours else FTS5 + "INSERT INTO s(s) VALUES ('rebuild');\n" + TRIGGERS)
+                    command = [*commands[program], str(db)]
+                    if name == "commits" and not ours and os.path.exists(OTHER_SQLITE):
+                        # The sqlite3 of macOS has no full sync: see measure_speed.py.
+                        command[0], sql = OTHER_SQLITE, FULL_SYNC + sql
+                    file = folder / "script.sql"
+                    file.write_text(sql)
+                    times[program].append(run(command, file, folder / "output"))
+                    sizes[program] = db.stat().st_size / 1e6
+                    if turn == 0 and name != "plain":
+                        found = words_in(db, ours)
+                        right = right or found
+                        if found != right:
+                            sys.exit(f"{name}: {program} has other words than FTS5")
+            cells = [f"{min(runs):.0f}" + (f" {min(runs) / min(times['sqlite3']):5.2f}x" if program != "sqlite3" else "") + f" {sizes[program]:7.1f}" for program, runs in times.items()]
+            print(f"{name + ': ' + what:52}" + "".join(f"{cell:>26}" for cell in cells), flush=True)
+
+
+if __name__ == "__main__":
+    main()

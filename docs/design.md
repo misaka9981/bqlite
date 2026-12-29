@@ -21,13 +21,14 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/catalog/` | Which tables exist, and the operations on them |
 | `src/sql/`, `src/exec/` | Block 5: SQL text into a syntax tree, and the operators that run a query |
 | `src/txn/` | Block 9: transactions that write at the same time |
+| `src/search/` | Block 15: cutting a text into words |
 | `src/shell/` | Block 14e: the shell, how rows look, `.dump`, and `.import`. `src/main.blood` reads the arguments |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
 | `tools/` | The pinned Blood release, and `test-all`, which runs every check |
 
 ## Blocks
 
-Done: blocks 1 to 14.
+Done: blocks 1 to 14, and 15a.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -856,3 +857,52 @@ a line  ->  statement or dot command  ->  rows  ->  Printer (names, row, row, ..
 - **Better than sqlite3 where that loses data:** an infinite number is `1e999` in a dump, a text with a zero byte is a `CAST`, and a comment without an end cannot swallow what comes after it.
 - **Measured:** 1,000,000 rows in `list` take 1.4 times as long as in sqlite3, and in `csv` 1.3 times.
 - **Not covered:** loading a dump with triggers or `AUTOINCREMENT`; dumping tables `WITHOUT ROWID`, generated columns, and virtual tables, which the dump says; colors, a history, and editing a line (`rlwrap` does this).
+
+## Block 15: full-text search
+
+Question: how does a search box find a word in a million texts without reading them, also in Chinese?
+
+```sql
+CREATE FULLTEXT INDEX posts_search ON posts(title, body);
+SELECT id, highlight(posts, 1, '[', ']') FROM posts WHERE posts MATCH '北京 weather' ORDER BY rank LIMIT 10;
+```
+
+| Part | What it adds |
+|---|---|
+| 15a | Cutting a text into words, and an index of these words that is always right |
+| 15b | `MATCH` with words, phrases, `AND`, `OR`, `NOT`, prefixes, and columns |
+| 15c | `ORDER BY rank`, `highlight`, and `snippet` |
+
+- **The index is upside down:** a book has pages with words on them, and its index has words with pages behind them. Each entry says: this word stands in this row, at these places.
+- **`MATCH` is a condition like any other.** It has a meaning for one row alone, so it gives the same rows with and without the index. The index only makes it fast.
+- **Chinese and Japanese have no spaces.** A run of such characters is cut into all pairs of neighbors: 北京天气 is 北京, 京天, 天气. A search for 天气 finds it, and no dictionary is needed.
+- **No virtual tables.** SQLite's FTS5 is a table of its own that triggers must keep up to date. Here it is an index of an ordinary table, and the one place that changes rows keeps it right. The queries and functions have the names and the meaning of FTS5, so FTS5 is the judge.
+- **sqlite3 can still open and change the file.** It sees ordinary tables, and three triggers that mark the index as old when sqlite3 changes a row. bqlite then asks for `REINDEX` and does not give wrong answers.
+
+### 15a: an index of words
+
+```text
+posts    7 | 'It rains.' | '我们明天去北京。 Rain'
+
+s_words  it | 7 | 0      rain | 7 | in the second column at 7     rains | 7 | 1     们明 | 7 | ...     (word, row, places), in this order
+s_docs   7 | 2, 8        how many words each column has: for the ranking of 15c
+s_state  pairs1 | 0      by which rules the words were cut, and whether the index is old
+```
+
+| File | Owns |
+|---|---|
+| `src/search/cut.blood` | `Words.cut`: a text into words, by the rules `pairs1` |
+| `src/search/characters.blood` | What each character means for a word. `tests/make_word_table.py` made it from Unicode 17 |
+| `src/catalog/fulltext.blood` | The six parts in the file: finding, making, and removing them |
+| `src/exec/fulltext.blood` | Which words a changed row loses and gets, and filling a new index |
+| `src/storage/index_tree.blood` | An entry can now have something behind its rowid: the places |
+
+- **The rules for cutting never change under their name.** A `DELETE` cuts the old text again to find the words that it must remove. With other rules, some words would stay forever.
+- **An `UPDATE` writes only the words that differ.** The words of the old and of the new row are sorted and read side by side.
+- **sqlite3 cannot make the index wrong without a sign.** It knows nothing of the words, but it runs the triggers, and they set `old` to 1. bqlite knows these three triggers by their exact text, does not run them, and keeps the index itself.
+- **The update trigger is also the only record of the table and its columns,** because sqlite3 changes the names in a trigger when somebody renames them, and would not do it anywhere else.
+- **The table needs an `INTEGER PRIMARY KEY`.** Without one, `VACUUM` of sqlite3 gives the rows other numbers, and starts no trigger.
+- **No counter of all rows.** Every transaction would change it, so no two concurrent ones could commit. The ranking will count in `s_docs`.
+- **The last character of a run is a word alone.** So a search for one character needs only the words that start with it.
+- **Measured,** 100,000 rows of about 60 words, next to FTS5: building the index takes 1.3 times as long, inserting rows in one transaction 1.2 times, with one commit each 1.7 times, deleting 1.4 times, and updating one word a quarter. The file has 152 MB, and with FTS5 89 MB: FTS5 packs all rows of a word into one entry, and here each has its own.
+- **Not covered:** if `REPLACE` of sqlite3 deletes another row, it starts no trigger, unless `PRAGMA recursive_triggers` is on, and the index keeps the words of the deleted row. The next change of this row by bqlite can notice it, and `REINDEX` repairs it. `CREATE FULLTEXT INDEX` keeps all words and places in memory. Columns of an enum are refused. A line break inside a Chinese text parts words.

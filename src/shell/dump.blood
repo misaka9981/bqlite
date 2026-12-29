@@ -62,10 +62,17 @@ fn Shell.dump_all(mut shell: Shell, mut dump: Dump) needs { std.sys.Fs, std.sys.
     if !dump.options.only_rows {
         let types = catalog.types_as_sql(dump.options)?
         if !types.is_empty() { dump.out.push_str("-- Only bqlite can run this, because sqlite3 has no CREATE TYPE and no CREATE DOMAIN.\n") }
+        let fulltexts = [index.clone() for index in catalog.fulltexts if dump.options.wants(index.name)]
+        for index in fulltexts {
+            if index.broken is .Some(reason) { dump.out.push_str("-- The full-text index ${sql_name(index.name)} is not here, because ${reason.replace("\n", " ")}.\n") }
+        }
+        if (fulltexts.view_of().any { index => index.broken.is_none() }) { dump.out.push_str("-- Only bqlite can run this, because sqlite3 has no CREATE FULLTEXT INDEX.\n") }
         dump.out.push_str(start)
         for sql in types { dump.out.push_str("$sql;\n") }
     }
-    let wanted = [listed.clone() for listed in catalog.list if dump.options.wants(listed.name) && !listed.sql.is_empty() && !std.text.eq_ignore_ascii_case(listed.name, TYPES)]
+    // What is left of a full-text index that is not whole is of no use in a new file.
+    let left = [listed.clone() for listed in catalog.shown_list() if !(catalog.fulltexts.view_of().any { index => index.has_part(listed) && index.broken.is_some() })]
+    let wanted = [listed.clone() for listed in left if dump.options.wants(listed.name) && !listed.sql.is_empty() && !std.text.eq_ignore_ascii_case(listed.name, TYPES)]
     for listed in wanted { if listed.kind == "table" && listed.name != "sqlite_sequence" { shell.dump_table(mut dump, catalog, listed)? } }
     let has_sequence = false
     for listed in wanted { if listed.kind == "table" && listed.name == "sqlite_sequence" && !dump.options.no_system { has_sequence = shell.dump_sequence(mut dump, catalog, listed)? } }

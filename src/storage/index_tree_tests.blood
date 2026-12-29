@@ -12,7 +12,7 @@ priv fn walk_index(mut db: Pager, tree: IndexTree, number: u32, level: u64, mut 
     for i in 0..page.len() {
         if !page.is_leaf() { walk_index(mut db, tree, page.child(i), level + 1, mut shape)?; shape.in_interior += 1 }
         for overflow in db.read_overflow(page.cell(i)?)?.pages { shape.pages.push(overflow) }
-        shape.entries.push(db.entry(page, i, tree.order.len())?)
+        shape.entries.push(db.entry(page, i, tree)?)
     }
     if !page.is_leaf() { return walk_index(mut db, tree, page.child(page.len()), level + 1, mut shape)? }
     assert shape.levels == 0 || shape.levels == level
@@ -69,7 +69,8 @@ priv fn random_index(page_size: u32, reserved: u8, move order: Vec<KeyPart>, see
     let rng = std.rand.seeded(seed)
     let db = new_tree_file(page_size, reserved)?
     defer db.close()
-    let tree = IndexTree { root: new_tree(mut db, true)?, order }
+    // One of them has a blob behind the rowid, as the words of a full-text index do.
+    let tree = IndexTree { root: new_tree(mut db, true)?, order, has_places: seed == 2 }
     let expected: Vec<Vec<Value>> = []
     let most_levels: u64 = 0
     let next: i64 = 0
@@ -79,6 +80,7 @@ priv fn random_index(page_size: u32, reserved: u8, move order: Vec<KeyPart>, see
                 next += 1
                 let entry = random_key(mut rng, page_size.to_u64())
                 entry.push(.Integer(next))
+                if tree.has_places { entry.push(.Blob(std.rand.stream_bytes(rng.next(), rng.below(20)))) }
                 expected.insert(count_before(expected, entry, .Before, tree.order), entry.clone())?
                 tree.insert(mut db, entry)?
             } else if !expected.is_empty() {
@@ -160,7 +162,7 @@ test "an entry above the leaf pages can be deleted" {
         while !entries.is_empty() {
             // The first entry of the root always leaves.
             let root = checked_page(db.read_page(tree.root)?, 0, 0)?
-            let gone = db.entry(root, root.len() / 2, 1)?
+            let gone = db.entry(root, root.len() / 2, tree)?
             if !root.is_leaf() { moved += 1 }
             let at = count_before(entries, gone, .Before, tree.order)
             assert entries.remove(at)? == gone

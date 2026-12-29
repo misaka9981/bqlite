@@ -12,10 +12,13 @@ pub enum Statement {
     With { tables: Vec<CommonTable>, change: Statement },
     CreateTable(CreateTable),
     CreateIndex(CreateIndex),
+    CreateFullText(CreateFullText),
     CreateView(CreateView),
     DropTable { name: Name, if_exists: bool },
     DropIndex { name: Name, if_exists: bool },
     DropView { name: Name, if_exists: bool },
+    /// `REINDEX name`, only for a full-text index.
+    Reindex(Name),
     AlterTable { name: Name, change: TableChange },
     /// `CREATE TYPE name AS ENUM (...)`. The labels are in their order.
     CreateEnum { name: Name, labels: Vec<str> },
@@ -367,6 +370,9 @@ pub struct CreateIndex {
     pub sql: str,
 }
 
+/// `CREATE FULLTEXT INDEX name ON table(columns)`. sqlite3 does not have it.
+pub struct CreateFullText { pub name: Name, pub table: Name, pub if_not_exists: bool, pub columns: Vec<Name> }
+
 /// What comes after `ALTER TABLE name`. `sql` is the new part of the CREATE TABLE, as the statement has it.
 pub enum TableChange {
     RenameTo(Name),
@@ -563,10 +569,12 @@ impl Show for Statement {
             .With { tables, change } => "${with(tables)}$change",
             .CreateTable(t) => "$t",
             .CreateIndex(i) => "CREATE ${flag("UNIQUE ", i.unique)}INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})${after(" WHERE ", i.where)}",
+            .CreateFullText(i) => "CREATE FULLTEXT INDEX ${flag("IF NOT EXISTS ", i.if_not_exists)}${i.name} ON ${i.table}(${commas(i.columns)})",
             .CreateView(v) => "CREATE VIEW ${flag("IF NOT EXISTS ", v.if_not_exists)}${v.name}${in_parentheses(v.columns)} AS ${v.select}",
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
             .DropIndex { name, if_exists } => "DROP INDEX ${flag("IF EXISTS ", if_exists)}$name",
             .DropView { name, if_exists } => "DROP VIEW ${flag("IF EXISTS ", if_exists)}$name",
+            .Reindex(name) => "REINDEX $name",
             .AlterTable { name, change } => "ALTER TABLE $name $change",
             .CreateEnum { name, labels } => "CREATE TYPE $name AS ENUM (${std.text.join([quoted(label, "'") for label in labels], ", ")})",
             .CreateDomain(d) => "CREATE DOMAIN ${d.name} AS ${d.base}${after(" DEFAULT ", d.default)}${flag(" NOT NULL", d.not_null)}${std.text.join([" $check" for check in d.checks], "")}",

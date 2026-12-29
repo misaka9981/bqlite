@@ -26,6 +26,7 @@ fn Writer.new() -> Writer { Writer { tables: [], keys: [], unmet: Map.new(), ups
 /// A table to drop needs only the keys that other tables have to it.
 fn Planner.writer(mut p: Planner, name: str, to_drop: bool) -> Writer fails { Refused } {
     if p.catalog.find_view(name)?.is_some() { fail Refused { reason: "cannot modify $name because it is a view" } }
+    p.catalog.check_not_inner(name)?
     let table = p.catalog.open(name)?
     table.check_writable()?
     let w = Writer.new()
@@ -141,6 +142,7 @@ fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<
     }
 
     pager.note_row_change(w.tables[at].table.schema.name, old, added)
+    for index in w.tables[at].table.fulltexts { index.change_row(mut pager, old, added)? }
     if w.keys.is_empty() && old is .Some(row) && added is .Some(next) && row.rowid == next.rowid {
         // Without foreign keys, nobody looks at the table between the two steps. So the row changes where it is.
         let _ = w.tables[at].table.replace(mut pager, next.clone())?

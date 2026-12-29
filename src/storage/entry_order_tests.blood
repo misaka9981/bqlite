@@ -43,7 +43,7 @@ test "a key and the bytes of an entry have the same order as their values" {
                     key.truncate(1 + rng.below(3))
                     let entry: Vec<Value> = [b.clone(), .Integer(rng.below(3).to_i64()), .Integer(rng.below(3).to_i64())]
                     let wanted = compare_keys(key, entry, order)
-                    let found = compare_with_record(key, encode_record(entry), order)?
+                    let found = compare_with_record(key, encode_record(entry), IndexTree { root: 0, order: order.to_vec() })?
                     if found != wanted { dbg("$key and $entry") }
                     assert found == wanted
                     sum = sum * 31 % 1000000007 + match wanted { .Less => 1, .Equal => 2, .Greater => 3 }
@@ -84,19 +84,29 @@ test "ranks have the order of the values, and equal values have the same hash" {
 }
 
 test "damage in an entry is refused, also behind the value that decides" {
-    let order = [KeyPart { collation: .Binary, descending: false }, KeyPart { collation: .Binary, descending: false }]
+    let tree = IndexTree { root: 0, order: Vec.filled(2, PLAIN) }
     let good = encode_record([.Integer(5), .Text("abc"), .Integer(7)])
     // | 4 | type codes 1, 19, 1 | 5 | abc | 7 |
     let cases: Vec<(u64, u8, str)> = [
         (0, 10, "wrong header size"), (2, 10, "unknown type code 10"), (2, 27, "longer than its row"), (5, 200, "not UTF-8"), (3, 7, "longer than its row"), (3, 0, "no rowid"),
     ]
-    for (at, value, reason) in cases {
-        for first in [4i64, 5, 6] {
-            let bytes = good.clone()
-            bytes.set(at, value)
-            let one = try { let _ = compare_with_record([.Integer(first)], bytes, order)?; "" } catch { Refused { reason } => reason }
-            let other = try { let _ = decode_entry(bytes, 2)?; "" } catch { Refused { reason } => reason }
-            assert one == other && one.contains(reason)
-        }
+    for (at, value, reason) in cases { assert_refused_entry(good, at, value, tree, reason) }
+    // A word of a full-text index: | 4 | type codes 19, 1, 14 | abc | 7 | one byte |
+    let words = IndexTree { root: 0, order: [PLAIN], has_places: true }
+    let word = encode_record([.Text("abc"), .Integer(7), .Blob([1])])
+    assert decode_entry(word, words)?.len() == 3
+    for (at, value, reason) in [(2u64, 0u8, "no rowid"), (3, 15, "no places"), (3, 1, "no places")] { assert_refused_entry(word, at, value, words, reason) }
+    for short in [encode_record([.Text("abc"), .Integer(7)]), encode_record([.Text("abc"), .Integer(7), .Blob([1]), .Integer(7)])] { assert_refused_entry(short, 0, short.byte(0), words, "no rowid") }
+}
+
+/// With `value` as byte number `at`, both ways to read an entry must refuse it, whatever decides.
+fn assert_refused_entry(good: std.bytes.Bytes, at: u64, value: u8, tree: IndexTree, wanted: str) {
+    let bytes = good.clone()
+    bytes.set(at, value)
+    let keys: Vec<Value> = [.Integer(4), .Integer(5), .Integer(6), .Text("abc")]
+    for key in keys {
+        let one = try { let _ = compare_with_record([key.clone()], bytes, tree)?; "" } catch { Refused { reason } => reason }
+        let other = try { let _ = decode_entry(bytes, tree)?; "" } catch { Refused { reason } => reason }
+        assert one == other && one.contains(wanted)
     }
 }

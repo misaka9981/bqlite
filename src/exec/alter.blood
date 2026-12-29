@@ -64,6 +64,7 @@ fn table_has_rows(mut pager: Pager, listed: Listed) -> bool needs { std.sys.Fs }
 fn Planner.alteration(mut p: Planner, name: Name, change: TableChange) -> Alteration fails { Refused } {
     if p.catalog.find_listed("view", name.text).is_some() { fail Refused { reason: "${name.text} is a view, and ALTER TABLE changes only tables. Drop the view and create it again" } }
     if is_reserved_name(name.text) { fail Refused { reason: "table ${name.text} may not be altered, because it belongs to SQLite" } }
+    p.catalog.check_not_inner(name.text)?
     let table = p.catalog.open(name.text)?
     // The answer to every change of this table is the same.
     if std.text.eq_ignore_ascii_case(name.text, TYPES) { table.check_writable()? }
@@ -136,6 +137,10 @@ fn Planner.drop_column(mut p: Planner, table: Table, column: Name) -> Alteration
     let is_key = table.schema.rowid_column == .Some(at) || table.schema.uniques.view_of().any { rule => rule.columns.view_of().any { part => part.at == at } }
     if is_key { fail Refused { reason: "cannot drop the column $name, because a PRIMARY KEY or a UNIQUE has it" } }
     if table.schema.columns.len() == 1 { fail Refused { reason: "cannot drop the column $name: no other columns exist" } }
+    for index in p.catalog.fulltexts {
+        let has_it = std.text.eq_ignore_ascii_case(index.table, table.schema.name) && index.columns.view_of().any { other => std.text.eq_ignore_ascii_case(other, name) }
+        if has_it { fail Refused { reason: "cannot drop the column $name, because the full-text index ${index.name} has it. Drop the index first" } }
+    }
     let text = p.text_of(table)?
     let cut = text.without_column(at)
     let list: Vec<Listed> = []
@@ -274,6 +279,9 @@ fn Planner.with_list(p: Planner, move list: Vec<Listed>, name: str, when: str, i
     let table = changed.open(name)?
     for rule in again.create_of(name)?.foreign_keys() { let _ = rule.columns_in(table.schema)? }
     let rules = again.rules(table.schema, table.indexes)?
+    for index in p.catalog.fulltexts {
+        if index.broken.is_none() && changed.find_fulltext(index.name) is .Some(after) && after.broken is .Some(reason) { fail Refused { reason: "the full-text index ${index.name} would not work any more: $reason. Drop it first" } }
+    }
     let listed: Vec<Listed> = []
     for i in 0..changed.list.len() {
         let old = p.catalog.list[i]

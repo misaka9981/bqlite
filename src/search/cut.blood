@@ -1,0 +1,176 @@
+namespace bqlite
+
+// Cuts a text into words.
+//
+//   It rains. Café ＡＢＣ       it, rains, cafe, abc
+//   我们明天去北京               我们, 们明, 明天, 天去, 去北, 北京, 京
+//
+// Chinese, Japanese, Korean, Thai, and some other scripts have no spaces, or people search for less than what stands between two of them. So
+// in a run of such characters, each pair of neighbors is a word. A search for 明天 then finds it, and no dictionary is needed. The last
+// character is also a word alone, so that a search for one character finds it at the start of a word everywhere.
+//
+// An index has the words of texts that are not there any more: a DELETE cuts the old text again, and takes these words out. If the rules
+// gave other words by then, some would stay forever. So the rules have a name, each index says by which rules its words were cut, and
+// `pairs1` always means the same. Better rules get a new name.
+
+pub const CUT_RULES: str = "pairs1"
+
+/// Where a word stands. `position` counts the words of a text from 0.
+@derive(Copy)
+pub struct Word {
+    pub column: u64,
+    pub position: u64,
+    /// The word itself, in `Words.letters`.
+    from: u64,
+    to: u64,
+    /// The bytes of the text that it came from.
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Words {
+    /// All words, one after another, in small letters and without accents.
+    letters: std.bytes.Bytes,
+    pub list: Vec<Word>,
+}
+
+pub fn Words.new() -> Words { Words { letters: std.bytes.Bytes.new(), list: [] } }
+
+pub fn Words.text(words: Words, word: Word) -> [u8] { words.letters.view_range(word.from, word.to) }
+
+/// A character of a script without spaces that waits for its neighbor. `c` is already the character that stands for it.
+@derive(Copy)
+struct Waits { c: u32, start: u64, end: u64 }
+
+/// Adds the words of a text to the others. The bytes of a blob can be no characters. Then they part words, as signs do.
+pub fn Words.cut(mut words: Words, text: [u8], column: u64) {
+    let first = words.list.len()
+    // At most one of these two is open: a word of letters, or a run of pairs.
+    let word: Option<Word> = .None
+    let before: Option<Waits> = .None
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        // Most bytes of most texts are plain letters. They need no table.
+        while at < text.len() && std.text.is_ascii_alnum(text[at]) { at += 1 }
+        if at > start {
+            if before is .Some(last) { words.push_alone(last, column, first); before = .None }
+            let open = word ?? words.start_word(start, column, first)
+            for b in text[start..at] { words.letters.push_byte(std.text.ascii_lower(b)) }
+            word = .Some(Word { end: at, ..open })
+        }
+        if at == text.len() { break }
+        let (written, size) = character_at(text, at)
+        let c = folded(written)
+        let end = at + size
+        match kind_of(written) {
+            .Letter => {
+                if before is .Some(last) { words.push_alone(last, column, first); before = .None }
+                let open = word ?? words.start_word(at, column, first)
+                push_character(mut words.letters, c)
+                word = .Some(Word { end, ..open })
+            }
+            // An accent of nothing is nothing.
+            .Accent => if word is .Some(open) { word = .Some(Word { end, ..open }) },
+            .Pair => {
+                if word is .Some(open) { words.end_word(open); word = .None }
+                let next = whole_character(text, Waits { c, start: at, end })
+                if before is .Some(last) { words.push_pair(last, next, column, first) }
+                before = .Some(next)
+                end = next.end
+            }
+            .Sign => {
+                if word is .Some(open) { words.end_word(open); word = .None }
+                if before is .Some(last) { words.push_alone(last, column, first); before = .None }
+            }
+        }
+        at = end
+    }
+    if word is .Some(open) { words.end_word(open) }
+    if before is .Some(last) { words.push_alone(last, column, first) }
+}
+
+/// Opens a word. `first` is the number of the first word of this text.
+fn Words.start_word(words: Words, start: u64, column: u64, first: u64) -> Word { Word { column, position: words.list.len() - first, from: words.letters.len(), to: 0, start, end: start } }
+
+fn Words.end_word(mut words: Words, word: Word) { words.list.push(Word { to: words.letters.len(), ..word }) }
+
+fn Words.push_pair(mut words: Words, a: Waits, b: Waits, column: u64, first: u64) {
+    let word = words.start_word(a.start, column, first)
+    push_character(mut words.letters, a.c)
+    push_character(mut words.letters, b.c)
+    words.end_word(Word { end: b.end, ..word })
+}
+
+fn Words.push_alone(mut words: Words, last: Waits, column: u64, first: u64) {
+    let word = words.start_word(last.start, column, first)
+    push_character(mut words.letters, last.c)
+    words.end_word(Word { end: last.end, ..word })
+}
+
+// --- Characters ---
+
+fn kind_of(c: u32) -> CharacterKind {
+    // Most Chinese characters.
+    if c >= 0x4E00 && c <= 0x9FFF { return .Pair }
+    kind_in(KINDS, c)
+}
+
+/// The kind of the last run that starts at `c` or before it. The table is a parameter, because each use of a constant can copy it.
+fn kind_in(kinds: [(u32, CharacterKind)], c: u32) -> CharacterKind {
+    let (low, high): (u64, u64) = (0, kinds.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if kinds[middle].0 <= c { low = middle } else { high = middle }
+    }
+    kinds[low].1
+}
+
+/// The character that stands for this one in a word.
+fn folded(c: u32) -> u32 {
+    if c >= 0x3000 && c <= 0x9FFF { return c }
+    folded_in(FOLDS, c)
+}
+
+fn folded_in(folds: [(u32, u32, u32, i32)], c: u32) -> u32 {
+    let (low, high): (u64, u64) = (0, folds.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if folds[middle].0 <= c { low = middle } else { high = middle }
+    }
+    let (from, to, step, distance) = folds[low]
+    if c < from || c > to || (c - from) % step != 0 { c } else { (c.to_i64() + distance.to_i64()).to_u32() }
+}
+
+/// Adds to a character what belongs to it but stands behind it.
+fn whole_character(text: [u8], move c: Waits) -> Waits {
+    while c.end < text.len() {
+        let (next, size) = character_at(text, c.end)
+        let both = joined(c.c, folded(next))
+        if both.is_none() && kind_of(next) != .Accent { break }
+        c = Waits { c: both ?? c.c, end: c.end + size, ..c }
+    }
+    c
+}
+
+/// Some characters can be written as one or as two: が is also か and a voice mark, and 한 is also ᄒ, ᅡ, and ᆫ. Both must give the same
+/// words. `None` if these two are no such character.
+fn joined(a: u32, b: u32) -> Option<u32> {
+    if b == 0x3099 || b == 0x309A {
+        for (kana, mark, both) in VOICED { if kana == a && mark == b { return .Some(both) } }
+        return .None
+    }
+    // Unicode has the syllables of Hangul in the order of their parts: 19 at the start, 21 in the middle, 27 or none at the end.
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return .Some(0xAC00 + ((a - 0x1100) * 21 + b - 0x1161) * 28) }
+    if a >= 0xAC00 && a < 0xD7A4 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 { return .Some(a + b - 0x11A7) }
+    .None
+}
+
+/// Adds the bytes of a character in UTF-8.
+fn push_character(mut bytes: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { return bytes.push_byte(c.to_u8()) }
+    let size: u32 = if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    // The first byte begins with as many 1 bits as there are bytes. The others begin with 10, and each has 6 bits of the number.
+    bytes.push_byte((0xF00 >> size | c >> (6 * (size - 1))).to_u8())
+    for i in 1..size { bytes.push_byte((0x80 | c >> (6 * (size - 1 - i)) & 0x3F).to_u8()) }
+}

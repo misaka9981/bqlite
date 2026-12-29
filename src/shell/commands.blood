@@ -228,7 +228,7 @@ fn Shell.print_listed(mut shell: Shell, what: Dot, arguments: [str]) needs { std
     if alone { shell.session.pager.begin()? }
     defer { if alone { shell.session.pager.rollback() } }
     let answer = ""
-    for listed in read_catalog(mut shell.session.pager)?.list {
+    for listed in read_catalog(mut shell.session.pager)?.shown_list() {
         // The indexes of a table belong to its schema.
         if !arguments.is_empty() && !is_like(if what == .Tables { listed.name } else { listed.table }, arguments[0], "") { continue }
         match what {

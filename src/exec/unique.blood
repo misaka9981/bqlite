@@ -89,6 +89,7 @@ fn Planner.new_index(mut p: Planner, create: CreateIndex) -> (OpenTable, str) fa
 /// Opens a table whose rows will stay as they are.
 fn Planner.open_table(mut p: Planner, name: str) -> OpenTable fails { Refused } {
     if p.catalog.find_view(name)?.is_some() { fail Refused { reason: "views may not be indexed" } }
+    p.catalog.check_not_inner(name)?
     let table = p.catalog.open(name)?
     table.check_writable()?
     OpenTable { rules: Rules.none(), table }

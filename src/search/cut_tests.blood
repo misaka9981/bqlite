@@ -1,0 +1,108 @@
+namespace bqlite
+
+/// The words of a text, each with the bytes that it came from.
+fn cut_text(text: [u8]) -> str {
+    let words = Words.new()
+    words.cut(text, 0)
+    for i in 0..words.list.len() { assert words.list[i].position == i }
+    std.text.join(["${std.bytes.to_str(words.text(word)) ?? "?"}:${word.start}-${word.end}" for word in words.list], " ")
+}
+
+test "letters and digits are words, and every sign parts them" {
+    assert cut_text("") == ""
+    assert cut_text(" .,;!? \n") == ""
+    assert cut_text("a") == "a:0-1"
+    assert cut_text("It's 3.5 per-cent of snake_case_v2!") == "it:0-2 s:3-4 3:5-6 5:7-8 per:9-12 cent:13-17 of:18-20 snake:21-26 case:27-31 v2:32-34"
+    assert cut_text("a\0b 👍 c🙂d") == "a:0-1 b:2-3 c:9-10 d:14-15"
+}
+
+test "a word has small letters and no accents, however they are written" {
+    assert cut_text("Résumé ÉCOLE") == "resume:0-8 ecole:9-15"
+    assert cut_text("Re\u{301}sume\u{301} x") == "resume:0-10 x:11-12"
+    // An accent at the start belongs to nothing.
+    assert cut_text("\u{301}a \u{301} b") == "a:2-3 b:7-8"
+    assert cut_text("ＡＢＣ１２") == "abc12:0-15"
+    assert cut_text("ΌΣΟΣ όσος Ёлка Straße ÆØ ﬁn") == "οσοσ:0-8 οσοσ:9-17 елка:18-26 straße:27-34 æø:35-39 ﬁn:40-44"
+}
+
+test "a script without spaces gives all pairs of neighbors and the last character" {
+    assert cut_text("京") == "京:0-3"
+    assert cut_text("北京天") == "北京:0-6 京天:3-9 天:6-9"
+    assert cut_text("食べる。寿司") == "食べ:0-6 べる:3-9 る:6-9 寿司:12-18 司:15-18"
+    // The dot between two names is a sign, and the line that makes a sound long is not.
+    assert cut_text("ジョン・レー") == "ジョ:0-6 ョン:3-9 ン:6-9 レー:12-18 ー:15-18"
+    assert cut_text("한국") == "한국:0-6 국:3-6"
+    assert cut_text("ไป") == "ไป:0-6 ป:3-6"
+    // Outside of the first 65,536 characters.
+    assert cut_text("𠮷野") == "𠮷野:0-7 野:4-7"
+}
+
+test "a change between the two kinds of runs parts words without a gap" {
+    assert cut_text("iPhone手机2台") == "iphone:0-6 手机:6-12 机:9-12 2:12-13 台:13-16"
+    assert cut_text("東京Tower") == "東京:0-6 京:3-6 tower:6-11"
+}
+
+test "a character that is written as two gives the same words" {
+    assert cut_text("ｶﾞｷﾞ") == "ガギ:0-12 ギ:6-12"
+    assert cut_text("か\u{3099}き\u{3099}は\u{309A}") == "がぎ:0-12 ぎぱ:6-18 ぱ:12-18"
+    assert cut_text("あか\u{3099}") == "あが:0-9 が:3-9"
+    // There is no such character, so the mark is left out.
+    assert cut_text("あ\u{3099}い") == "あい:0-9 い:6-9"
+    assert cut_text("\u{1112}\u{1161}\u{11AB}\u{1100}\u{116E}\u{11A8}") == "한국:0-18 국:9-18"
+    // It chooses one of the ways to draw the character.
+    assert cut_text("葛\u{E0100}城") == "葛城:0-10 城:7-10"
+}
+
+test "bytes that are no characters part words" {
+    assert cut_text([0xFF, 'a', 'b', 0xC3, '(', 'z', 0xE4, 0xBA]) == "ab:1-3 z:5-6"
+}
+
+test "the words of a text do not depend on the length of the text" {
+    let long = std.text.repeat("Ab", 500000)
+    assert cut_text(long) == "${std.text.repeat("ab", 500000)}:0-1000000"
+    let words = Words.new()
+    words.cut(std.text.repeat("天气 rain ", 100000), 0)
+    assert words.list.len() == 300000 && words.list[299999].position == 299999
+    assert std.bytes.eq(words.text(words.list[299999]), std.bytes.of_str("rain"))
+}
+
+/// The SHA-256 of the words that some characters give. A block is 0x1000 characters.
+fn hash_of_words(blocks: [u64]) -> str {
+    let hash = std.crypto.Sha256.new()
+    for block in blocks {
+        // Each character alone, in a word, and between two Kana.
+        let text = std.bytes.Bytes.new()
+        for i in 0..0x1000u64 {
+            let c = (block * 0x1000 + i).to_u32()
+            if c >= 0xD800 && c < 0xE000 { continue }
+            push_character(mut text, c)
+            text.push_str(" a")
+            push_character(mut text, c)
+            text.push_str("b か")
+            push_character(mut text, c)
+            text.push_str("き ")
+        }
+        let words = Words.new()
+        words.cut(text, 0)
+        for word in words.list { text.push_u32_be(word.start.to_u32()); text.push_u32_be(word.end.to_u32()); text.push_u32_be(word.to.to_u32()) }
+        text.push_bytes(words.letters.view_of())
+        hash.update(text)
+    }
+    let digits = ""
+    for b in hash.finish() { digits.push_hex_u64_upper(b.to_u64(), 2) }
+    digits
+}
+
+// If one of the next two fails, indexes in old files have words that a DELETE does not find any more. Then the new rules need a new name.
+
+test "the rules pairs1 never change" {
+    assert CUT_RULES == "pairs1"
+    // Unicode uses only the first 0x40 blocks, and a few characters of block 0xE0.
+    let blocks = [block for block in 0..0x40u64]
+    blocks.push(0xE0)
+    assert hash_of_words(blocks) == "77C99161DDE37BC2E8908A08F5779C7A59068097C0C627928925735475C18172"
+}
+
+test "the rules pairs1 never change for numbers that are no characters yet" {
+    assert hash_of_words([block for block in 0x40..0x110u64 if block != 0xE0]) == "D15C3FA5FF44A725F22DF38DE3D7E1410415AEDC470622551D2F704C883F21FC"
+}

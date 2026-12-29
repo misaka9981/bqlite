@@ -1,0 +1,253 @@
+namespace bqlite
+
+// A full-text index in the file.
+//
+// sqlite3 does not know full-text indexes of bqlite, but it must be able to open the file and to change the table. So the index `s` on
+// posts(title, body) is made of six things that sqlite3 does know:
+//
+//   s_words    a table: which word stands in which row, and where         rain | 7 | places: see `push_places`
+//   s_docs     a table: how many words each column of a row has           7 | 1, 12
+//   s_state    a table with one row: the rules for cutting, and whether the index is old
+//   s_insert, s_delete, s_update    triggers on posts that make the index old
+//
+// Only sqlite3 runs the triggers. So as soon as it changes a row, the index says that it is old, and nobody believes it until REINDEX.
+// bqlite does not run them, and keeps the index right itself: see src/exec/fulltext.blood.
+//
+// The triggers also say which table and which columns the index has. No other text says it, because sqlite3 changes the names in a trigger
+// when somebody renames the table or a column, and would not change them anywhere else.
+
+pub struct FullText {
+    pub name: str,
+    /// Empty if no trigger is left that could say it.
+    pub table: str,
+    /// The names of the INTEGER PRIMARY KEY and of the indexed columns.
+    key: str,
+    pub columns: Vec<str>,
+    /// Where the indexed columns stand in the table.
+    at: Vec<u64>,
+    /// The parts that are in the file and have their exact form. If the index is whole, these are all six, in the order of `parts_of`.
+    parts: Vec<Listed>,
+    /// Why the index is not whole. Then bqlite does not use it, and only DROP INDEX works.
+    pub broken: Option<str>,
+    /// The name of the rules by which its words were cut: see `CUT_RULES`.
+    rules: str,
+    /// Whether sqlite3 changed the table. Then nobody keeps the index right until REINDEX.
+    pub old: bool,
+}
+
+/// The names that SQLite has for the key of every table. `UPDATE posts SET rowid = 9` changes the key too, but it starts only a trigger that
+/// names the rowid in this way.
+const ROWID_NAMES: [str; 3] = ["rowid", "oid", "_rowid_"]
+
+/// A new index. Its parts do not exist yet.
+fn FullText.new(name: str, table: str, key: str, columns: Vec<str>, at: Vec<u64>) -> FullText {
+    FullText { name: name.clone(), table: table.clone(), key: key.clone(), columns: columns.clone(), at: at.clone(), parts: [], broken: .None, rules: CUT_RULES.clone(), old: false }
+}
+
+/// The statement that makes this index in bqlite.
+pub fn FullText.sql(index: FullText) -> str { "CREATE FULLTEXT INDEX ${sql_name(index.name)} ON ${sql_name(index.table)}(${std.text.join([sql_name(name) for name in index.columns], ", ")})" }
+
+/// The six parts as the list of tables should have them. They have no pages yet.
+fn FullText.parts_of(index: FullText) -> Vec<Listed> {
+    let table = sql_name(index.table)
+    let state = sql_name("${index.name}_state")
+    let parts: Vec<Listed> = []
+    for (ending, columns) in [("_words", "word TEXT, doc INTEGER, places BLOB, PRIMARY KEY(word, doc)"), ("_docs", "doc INTEGER PRIMARY KEY, sizes BLOB"), ("_state", "cut TEXT, old INTEGER")] {
+        let name = "${index.name}$ending"
+        parts.push(Listed { rowid: 0, kind: "table", name: name.clone(), table: name.clone(), page: 0, sql: "CREATE TABLE ${sql_name(name)}($columns)${if ending == "_words" { " WITHOUT ROWID" } else { "" }}" })
+    }
+    let names: Vec<str> = [sql_name(index.key)]
+    for name in index.columns { names.push(sql_name(name)) }
+    for name in ROWID_NAMES { names.push(name.clone()) }
+    for (ending, event) in [("_insert", "INSERT"), ("_delete", "DELETE"), ("_update", "UPDATE OF ${std.text.join(names, ", ")}")] {
+        let name = "${index.name}$ending"
+        parts.push(Listed { rowid: 0, kind: "trigger", name: name.clone(), table: index.table.clone(), page: 0, sql: "CREATE TRIGGER ${sql_name(name)} AFTER $event ON $table BEGIN UPDATE $state SET old = 1; END" })
+    }
+    parts
+}
+
+fn FullText.words(index: FullText) -> IndexTree { IndexTree { root: index.parts[0].page.to_u32(), order: [KeyPart { collation: .Binary, descending: false }], has_places: true } }
+
+fn FullText.docs(index: FullText) -> Tree { Tree { root: index.parts[1].page.to_u32() } }
+
+fn FullText.has_part(index: FullText, listed: Listed) -> bool { index.parts.view_of().any { part => part.rowid == listed.rowid } }
+
+/// Whether the changes of the table must change the index too.
+fn FullText.is_kept(index: FullText) -> bool { index.broken.is_none() && !index.old }
+
+// --- Finding them ---
+
+/// Reads which full-text indexes the file has.
+fn Catalog.read_fulltexts(mut catalog: Catalog, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError } {
+    catalog.fulltexts = catalog.find_fulltexts()
+    for index in mut catalog.fulltexts {
+        if index.broken.is_some() { continue }
+        // A concurrent transaction needs no look at this again for each statement. Only what changes the list too, or sqlite3, writes here.
+        try { index.read_state(mut pager)? } catch { Refused { reason } => index.broken = .Some("${index.name}_state cannot be read: $reason"), _ => ? }
+    }
+}
+
+/// Without exactly one row that says 0, nobody knows whether the index fits the table.
+fn FullText.read_state(mut index: FullText, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let rows = Tree { root: index.parts[2].page.to_u32() }.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    index.old = true
+    let count: u64 = 0
+    while rows.next(mut pager)? is .Some(row) {
+        count += 1
+        let values = decode_record(row.record)?
+        index.old = count != 1 || values.len() != 2 || values[1] != .Integer(0)
+        index.rules = if values.is_empty() { "" } else { text_or_empty(values[0]) }
+    }
+}
+
+/// Finds the full-text indexes by their parts. What `s_state` says is not known yet.
+fn Catalog.find_fulltexts(catalog: Catalog) -> Vec<FullText> {
+    let found: Vec<FullText> = []
+    for listed in catalog.list {
+        for (kind, ending) in [("table", "_words"), ("trigger", "_insert"), ("trigger", "_delete"), ("trigger", "_update")] {
+            if listed.kind != kind || !listed.name.ends_with(ending) || listed.name.len() == ending.len() { continue }
+            let name = listed.name[..listed.name.len() - ending.len()].clone()
+            if (found.view_of().any { index => std.text.eq_ignore_ascii_case(index.name, name) }) { continue }
+            if catalog.find_parts(name) is .Some(index) { found.push(index) }
+        }
+    }
+    found
+}
+
+/// The full-text index with this name, as far as it is there. `None` if there is neither a table of words nor a trigger.
+fn Catalog.find_parts(catalog: Catalog, name: str) -> Option<FullText> {
+    let index = FullText.new(name, "", "", [], [])
+    for ending in ["_insert", "_delete", "_update"] { if catalog.find_listed("trigger", "$name$ending") is .Some(listed) { index.table = listed.table } }
+    if catalog.find_listed("trigger", "${name}_update") is .Some(listed) { index.read_columns(listed) }
+    let missing: Vec<str> = []
+    for part in index.parts_of() {
+        if catalog.find_listed(part.kind, part.name) is .Some(listed) && have_same_tokens(listed.sql, part.sql) { index.parts.push(listed) } else { missing.push(part.name.clone()) }
+    }
+    if !(index.parts.view_of().any { part => part.kind == "trigger" || part.name.ends_with("_words") }) { return .None }
+    index.broken = if missing.is_empty() { catalog.why_unusable(mut index) } else { .Some("${std.text.join(missing, " and ")} ${if missing.len() == 1 { "is" } else { "are" }} missing or changed") }
+    .Some(index)
+}
+
+/// Reads the names after UPDATE OF.
+fn FullText.read_columns(mut index: FullText, listed: Listed) {
+    let trigger = try { parse_trigger(listed.sql)? } catch { Refused { .. } => return }
+    let names = [name.text.clone() for name in trigger.columns]
+    if names.len() < 2 + ROWID_NAMES.len() { return }
+    names.truncate(names.len() - ROWID_NAMES.len())
+    index.key = names[0].clone()
+    index.columns = names.slice(1, names.len())
+}
+
+/// Finds the columns in the table. Returns why this index of six parts cannot be used, if that is so.
+fn Catalog.why_unusable(catalog: Catalog, mut index: FullText) -> Option<str> {
+    for part in index.parts { if part.kind == "table" && (part.page < 2 || part.page > catalog.page_count) { return .Some("${part.name} has no page in the file") } }
+    let .Some(table) = catalog.find_listed("table", index.table) else { return .Some("there is no table ${index.table}") }
+    let schema = try { catalog.stored_schema(table.sql)? } catch { Refused { reason } => return .Some(reason) }
+    if !(schema.rowid_column is .Some(i) && std.text.eq_ignore_ascii_case(schema.columns[i].name, index.key)) { return .Some("${index.key} is not the INTEGER PRIMARY KEY of ${index.table}") }
+    for name in index.columns { index.at.push(schema.find_column(name) ?? return .Some("there is no column $name in ${index.table}")) }
+    .None
+}
+
+/// Whether two statements say the same, apart from spaces, comments, and quotes around names.
+fn have_same_tokens(a: str, b: str) -> bool {
+    let (tokens, others) = (all_tokens(a), all_tokens(b))
+    if tokens.len() != others.len() { return false }
+    for i in 0..tokens.len() {
+        let are_names = (tokens[i].kind == .Word || tokens[i].kind == .QuotedName) && (others[i].kind == .Word || others[i].kind == .QuotedName)
+        if are_names { if !std.text.eq_ignore_ascii_case(tokens[i].name(a), others[i].name(b)) { return false } } else if tokens[i].kind != others[i].kind || a[tokens[i].from..tokens[i].to] != b[others[i].from..others[i].to] { return false }
+    }
+    true
+}
+
+pub fn Catalog.find_fulltext(catalog: Catalog, name: str) -> Option<FullText> {
+    for index in catalog.fulltexts { if std.text.eq_ignore_ascii_case(index.name, name) { return .Some(index.clone()) } }
+    .None
+}
+
+/// Finds the indexes that a change of this table must keep right, and why the table is only for reading, if bqlite cannot do that.
+fn Catalog.add_fulltexts(catalog: Catalog, mut schema: Schema) -> Vec<FullText> {
+    let found: Vec<FullText> = []
+    for index in catalog.fulltexts {
+        if !std.text.eq_ignore_ascii_case(index.table, schema.name) || schema.read_only.is_some() { continue }
+        if index.broken is .Some(reason) {
+            // Without triggers, it is no matter of this table.
+            schema.read_only = .Some("the full-text index ${index.name} is not whole, because $reason. DROP INDEX ${sql_name(index.name)} removes the rest of it")
+        } else if index.is_kept() {
+            if index.rules != CUT_RULES { schema.read_only = .Some("the full-text index ${index.name} is from another version of bqlite, which cuts texts by the rules ${index.rules}. REINDEX ${sql_name(index.name)} makes it new") }
+            found.push(index.clone())
+        }
+    }
+    found
+}
+
+/// Refuses to touch a table that belongs to a full-text index.
+fn Catalog.check_not_inner(catalog: Catalog, name: str) fails { Refused } {
+    for index in catalog.fulltexts {
+        if (index.parts.view_of().any { part => part.kind == "table" && std.text.eq_ignore_ascii_case(part.name, name) }) { fail Refused { reason: "the table $name belongs to the full-text index ${index.name}, and nobody may change it. DROP INDEX ${sql_name(index.name)} removes it" } }
+    }
+}
+
+/// Checks that nothing in the file has a name that this new index needs.
+fn Catalog.check_names_of(catalog: Catalog, index: FullText) fails { Refused } {
+    for part in index.parts_of() {
+        for listed in catalog.list {
+            // A trigger may share its name with a table.
+            if std.text.eq_ignore_ascii_case(listed.name, part.name) && (listed.kind == "trigger") == (part.kind == "trigger") { fail Refused { reason: "the full-text index ${index.name} needs the name ${part.name}, but there is a ${listed.kind} with this name. Choose another name for the index" } }
+        }
+        if part.kind == "table" && catalog.find_fulltext(part.name).is_some() { fail Refused { reason: "the full-text index ${index.name} needs the name ${part.name}, but there is an index with this name. Choose another name for the index" } }
+    }
+}
+
+/// The list as people should see it: a full-text index is one thing, at the place of its words.
+pub fn Catalog.shown_list(catalog: Catalog) -> Vec<Listed> {
+    let shown: Vec<Listed> = []
+    for listed in catalog.list {
+        let of = catalog.fulltexts.find_index { index => index.broken.is_none() && index.has_part(listed) }
+        if of is .Some(i) {
+            let index = catalog.fulltexts[i]
+            if listed.name == index.parts[0].name { shown.push(Listed { kind: "index", name: index.name.clone(), table: index.table.clone(), sql: index.sql(), ..listed.clone() }) }
+        } else { shown.push(listed.clone()) }
+    }
+    shown
+}
+
+// --- Making and removing them ---
+
+/// Adds the six parts to the file. The index is still empty.
+fn FullText.create(mut index: FullText, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for part in index.parts_of() {
+        let root: u32 = if part.kind == "table" { new_tree(mut pager, part.name.ends_with("_words"))? } else { 0 }
+        add_to_list(mut pager, part.kind, part.name, part.table, root, .Text(part.sql.clone()))?
+        index.parts.push(Listed { page: root.to_i64(), ..part.clone() })
+    }
+    index.write_state(mut pager)?
+}
+
+/// Gives the tables of the index new and empty trees. The list changes too, so every other transaction sees that this happened.
+fn FullText.make_empty(mut index: FullText, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for i in 0..3u64 {
+        let of_index = i == 0
+        free_tree(mut pager, index.parts[i].page.to_u32(), of_index)?
+        index.parts[i].page = new_tree(mut pager, of_index)?.to_i64()
+        index.parts[i].write(mut pager)?
+    }
+    index.write_state(mut pager)?
+}
+
+fn FullText.write_state(index: FullText, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    let _ = Tree { root: index.parts[2].page.to_u32() }.insert(mut pager, 1, encode_record([.Text(CUT_RULES.clone()), .Integer(0)]))?
+    count_schema_change(mut pager)?
+}
+
+/// Removes every part that is there, and gives back the pages.
+fn FullText.drop(index: FullText, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+    for part in index.parts {
+        if part.kind == "table" {
+            // sqlite3 can have counted it in an ANALYZE.
+            forget_statistics(mut pager, .Table(part.name.clone()))?
+            free_tree(mut pager, part.page.to_u32(), part.name.ends_with("_words"))?
+        }
+        remove_from_list(mut pager, part.rowid)?
+    }
+    count_schema_change(mut pager)?
+}

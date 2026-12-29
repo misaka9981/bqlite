@@ -64,6 +64,8 @@ def main():
             old, new = pool.map(lambda copy: answers_of(copy, texts), copies)
     errors = 0
     for text, *before, tokens, read in zip(texts, *old, *new):
+        # The old version did not know this statement yet, so its message does not name it.
+        read = read.replace("TABLE, INDEX, FULLTEXT INDEX, VIEW", "TABLE, INDEX, VIEW")
         # What the old version did not support can have a meaning now, but its tokens are the same.
         if "bqlite does not support" in before[1]:
             before[1] = read

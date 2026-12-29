@@ -759,7 +759,11 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
     }
     if p.take("PRAGMA") { return p.pragma()? }
     if p.take("ANALYZE") { return .Analyze(if p.is_name(p.next()) { .Some(p.table_name()?) } else { .None }) }
-    for word in ["ATTACH", "DETACH", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
+    if p.take("REINDEX") {
+        if !p.is_name(p.next()) { fail p.unsupported("REINDEX without the name of a full-text index") }
+        return .Reindex(p.table_name()?)
+    }
+    for word in ["ATTACH", "DETACH", "RELEASE", "SAVEPOINT", "VACUUM"] {
         if p.sees(word) { fail p.unsupported(word) }
     }
     fail p.expected("a statement such as SELECT")
@@ -960,9 +964,10 @@ fn Parser.create(mut p: Parser) -> Statement fails { Refused } {
     if p.take("VIEW") { return .CreateView(p.create_view()?) }
     if p.take("TYPE") { return p.create_enum()? }
     if p.take("DOMAIN") { return .CreateDomain(p.create_domain()?) }
+    if p.take("FULLTEXT") { return .CreateFullText(p.create_fulltext()?) }
     let unique = p.take("UNIQUE")
     if p.take("INDEX") { return .CreateIndex(p.create_index(unique)?) }
-    fail p.expected(if unique { "INDEX" } else { "TABLE, INDEX, VIEW, TYPE, or DOMAIN" })
+    fail p.expected(if unique { "INDEX" } else { "TABLE, INDEX, FULLTEXT INDEX, VIEW, TYPE, or DOMAIN" })
 }
 
 fn Parser.create_enum(mut p: Parser) -> Statement fails { Refused } {
@@ -1334,6 +1339,16 @@ fn Parser.create_index(mut p: Parser, unique: bool) -> CreateIndex fails { Refus
     let where = p.where()?
     let sql = "CREATE ${if unique { "UNIQUE " } else { "" }}INDEX ${p.text_up_to_next(first)}"
     CreateIndex { name, table, unique, if_not_exists, columns, where, sql }
+}
+
+fn Parser.create_fulltext(mut p: Parser) -> CreateFullText fails { Refused } {
+    p.expect("INDEX")?
+    let if_not_exists = p.if_not_exists()?
+    let name = p.table_name()?
+    p.expect("ON")?
+    let table = p.name()?
+    if !p.sees("(") { fail p.expected("(") }
+    CreateFullText { name, table, if_not_exists, columns: p.names()? }
 }
 
 // --- Triggers of sqlite3 ---

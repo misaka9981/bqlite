@@ -25,6 +25,7 @@ priv fn check_indexes(mut db: Pager, name: str) needs { std.sys.Fs } fails { std
         if found != wanted { dbg("${index.name} has $found, but the rows need $wanted") }
         assert found == wanted
     }
+    check_fulltexts(mut db, name)?
 }
 
 /// Checks the trees of all tables and indexes, and that each page is used once or is free. This writes what waits first.
@@ -34,6 +35,12 @@ priv fn check_pages(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError,
     let pages = tree_shape(mut db, LIST)?.pages
     for listed in catalog.list {
         if listed.kind != "table" { continue }
+        if catalog.fulltexts.find_index({ index => index.parts[0].name == listed.name }) is .Some(i) {
+            let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
+            walk_index(mut db, catalog.fulltexts[i].words(), listed.page.to_u32(), 1, mut shape)?
+            pages.append_move(shape.pages.clone())
+            continue
+        }
         pages.append_move(tree_shape(mut db, Tree { root: listed.page.to_u32() })?.pages.clone())
         for index in catalog.open(listed.name)?.indexes {
             let shape = IndexShape { levels: 0, pages: [], entries: [], in_interior: 0 }
@@ -48,13 +55,14 @@ priv fn check_pages(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError,
 
 // --- Random statements ---
 
-priv const RANDOM_TABLES: [str; 6] = [
+priv const RANDOM_TABLES: [str; 7] = [
     "CREATE TABLE p(id INTEGER PRIMARY KEY, u UNIQUE)",
     "INSERT INTO p VALUES (1, 1), (2, 'x'), (3, NULL), (4, 'yy')",
     "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b COLLATE NOCASE, c INT CHECK (c < 90), d REFERENCES p(u) ON DELETE CASCADE ON UPDATE CASCADE, UNIQUE (b, c))",
     "CREATE INDEX falling ON t(b DESC, a)",
     "CREATE UNIQUE INDEX few ON t(c, b) WHERE c > 10",
     "CREATE INDEX of_parent ON t(d)",
+    "CREATE FULLTEXT INDEX words ON t(b, a, d)",
 ]
 
 /// Values that are often equal, or only almost: 1 and 1.0, 'x' and 'X'. Some are longer than a page.
@@ -264,7 +272,7 @@ test "a batch turns one page into a tree of three levels, and another one goes b
                 let rng = std.rand.seeded(seed)
                 let db = new_tree_file(page_size, 0)?
                 defer db.close()
-                let tree = IndexTree { root: new_tree(mut db, true)?, order: orders[seed % 3].clone() }
+                let tree = IndexTree { root: new_tree(mut db, true)?, order: orders[seed % 3].clone(), has_places: seed >= 4 }
                 let expected: Vec<Vec<Value>> = []
                 // One entry, very many, a few, and many again.
                 for (round, count) in [(1i64, 1u64), (2, 1500), (3, 5), (4, 700)] {
@@ -272,6 +280,7 @@ test "a batch turns one page into a tree of three levels, and another one goes b
                         let entry = random_key(mut rng, page_size.to_u64())
                         // Equal keys get rowids on both sides of the older ones.
                         entry.push(.Integer((i.to_i64() * 10 + round) * if i % 2 == 0 { 1 } else { -1 }))
+                        if tree.has_places { entry.push(.Blob([1, 2])) }
                         expected.push(entry.clone())
                         tree.insert(mut db, entry)?
                     }

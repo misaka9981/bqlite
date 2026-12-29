@@ -74,7 +74,7 @@ fn Waiting.add(mut w: Waiting, tree: IndexTree, entry: Vec<Value>) {
 }
 
 fn Batch.add(mut batch: Batch, entry: Vec<Value>) {
-    let rowid = last_integer(entry)
+    let rowid = batch.tree.rowid_of(entry)
     batch.lowest = std.num.min(batch.lowest, rowid)
     batch.highest = std.num.max(batch.highest, rowid)
     let from = batch.records.len()
@@ -108,8 +108,8 @@ fn Batch.find(mut batch: Batch, key: [Value], own: Option<i64>) -> Option<i64> f
     let i = batch.newest.get_cloned(hash_of(key, batch.tree.order)) ?? NO_ITEM
     while i != NO_ITEM {
         // Other values can have the same hash.
-        if compare_with_record(key, batch.record(batch.items[i]), batch.tree.order)? == .Equal {
-            let rowid = last_integer(batch.entry(batch.items[i])?)
+        if compare_with_record(key, batch.record(batch.items[i]), batch.tree)? == .Equal {
+            let rowid = batch.tree.rowid_of(batch.entry(batch.items[i])?)
             if own != .Some(rowid) { return .Some(rowid) }
         }
         i = batch.links[i].older
@@ -138,7 +138,7 @@ fn Waiting.clear(mut w: Waiting) {
 
 fn Batch.record(batch: Batch, item: Item) -> [u8] { batch.records.view_range(item.from, item.to) }
 
-fn Batch.entry(batch: Batch, item: Item) -> Vec<Value> fails { Refused } { decode_entry(batch.record(item), batch.tree.order.len())? }
+fn Batch.entry(batch: Batch, item: Item) -> Vec<Value> fails { Refused } { decode_entry(batch.record(item), batch.tree)? }
 
 /// Forgets the entries that came in the current operation.
 fn Batch.keep_old(mut batch: Batch) {
@@ -198,10 +198,7 @@ fn Batch.write(batch: Batch, mut p: Pager) needs { std.sys.Fs } fails { std.sys.
     items.sort_by { a, b => if a.rank != b.rank { a.rank.cmp(b.rank) } else { compare_records(batch.record(a), batch.record(b), batch.tree.order)? } }?
     // The paths come after all overflow pages: see `Tree.insert`.
     let cells = Cells.new()
-    for item in items {
-        let overflow = p.write_overflow(batch.record(item), true)?
-        cells.push_entry(batch.record(item), overflow, p.header.usable())
-    }
+    for item in items { p.push_record(mut cells, batch.record(item))? }
     let next: u64 = 0
     while next < items.len() { next = batch.write_page(mut p, items, cells, next)? }
 }
@@ -214,11 +211,11 @@ fn Batch.write_page(batch: Batch, mut p: Pager, items: [Item], cells: Cells, fro
     // The entries up to the one that stands behind the leaf page, in a page above it.
     let to = items.len()
     if holder_of(mut p, path.view_of()[..path.len() - 1])? is .Some(i) {
-        let border = p.entry_of(path[i].number, path[i].at, tree.order.len())?
+        let border = p.entry_of(path[i].number, path[i].at, tree)?
         let low = from + 1
         while low < to {
             let middle = (low + to) / 2
-            if compare_with_record(border, batch.record(items[middle]), tree.order)? == .Less { to = middle } else { low = middle + 1 }
+            if compare_with_record(border, batch.record(items[middle]), tree)? == .Less { to = middle } else { low = middle + 1 }
         }
     }
     // For each of these entries, how many of the cells in the page come before it.

@@ -5,6 +5,8 @@ pub struct Table {
     pub schema: Schema,
     /// In the order in which they are checked. If bqlite does not understand one, it is not here, and the table is read-only.
     pub indexes: Vec<Index>,
+    /// Only those that bqlite keeps right now: see `FullText.is_kept`.
+    pub fulltexts: Vec<FullText> = [],
     /// `None` if ANALYZE did not count the table, or if this statement does not need to know.
     pub size: Option<Size>,
     tree: Tree,
@@ -48,7 +50,9 @@ pub fn create_table(mut pager: Pager, create: CreateTable) needs { std.sys.Fs } 
     check_names(create)?
     let schema = schema_of(create)?
     if schema.read_only is .Some(reason) { fail Refused { reason: reason.clone() } }
-    for other in read_catalog(mut pager)?.list {
+    let catalog = read_catalog(mut pager)?
+    if catalog.find_fulltext(schema.name) is .Some(index) { fail Refused { reason: "the index ${index.name} exists already. Choose another name." } }
+    for other in catalog.list {
         // A trigger may share its name with a table. An index or a view may not.
         if other.kind != "trigger" && std.text.eq_ignore_ascii_case(other.name, schema.name) {
             if create.if_not_exists && other.kind != "index" { return }
@@ -89,6 +93,7 @@ fn Listed.write(listed: Listed, mut pager: Pager) needs { std.sys.Fs } fails { s
 /// Removes a table with its indexes, and gives back all their pages.
 pub fn Table.drop(table: Table, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     for index in table.indexes { index.drop(mut pager)? }
+    for index in read_catalog(mut pager)?.fulltexts { if std.text.eq_ignore_ascii_case(index.table, table.schema.name) { index.drop(mut pager)? } }
     free_tree(mut pager, table.tree.root, false)?
     remove_from_list(mut pager, table.listed_at)?
     count_schema_change(mut pager)?
@@ -131,6 +136,8 @@ pub struct Catalog {
     statistics: Statistics,
     /// The rows of the table with the types of the user. See types.blood.
     types: Vec<Vec<Value>>,
+    /// All of them, also those that are old or not whole.
+    fulltexts: Vec<FullText> = [],
     /// False after PRAGMA foreign_keys = OFF.
     foreign_keys_count: bool,
     /// Only tests change this.
@@ -154,7 +161,12 @@ fn Catalog.use_again(mut catalog: Catalog, mut pager: Pager) {
 }
 
 /// The catalog as it will be with this list.
-fn Catalog.with_list(catalog: Catalog, move list: Vec<Listed>) -> Catalog { Catalog { list, page_count: catalog.page_count, format: catalog.format, statistics: Statistics.new(), types: catalog.types.clone(), foreign_keys_count: catalog.foreign_keys_count, joins: catalog.joins } }
+fn Catalog.with_list(catalog: Catalog, move list: Vec<Listed>) -> Catalog {
+    let changed = Catalog { list, page_count: catalog.page_count, format: catalog.format, statistics: Statistics.new(), types: catalog.types.clone(), foreign_keys_count: catalog.foreign_keys_count, joins: catalog.joins }
+    changed.fulltexts = changed.find_fulltexts()
+    for index in mut changed.fulltexts { if catalog.find_fulltext(index.name) is .Some(before) { index.old = before.old; index.rules = before.rules } }
+    changed
+}
 
 /// Reads the list of tables and checks that bqlite understands the file.
 pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -175,6 +187,7 @@ pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { st
         })
     }
     if catalog.find_listed("table", TYPES).is_some() { catalog.read_types(mut pager)? }
+    catalog.read_fulltexts(mut pager)?
     catalog
 }
 
@@ -188,13 +201,15 @@ pub fn Catalog.find(catalog: Catalog, name: str) -> Option<Table> fails { Refuse
         if listed.kind != "table" { continue }
         if listed.page < 1 || listed.page > catalog.page_count { fail Refused { reason: "the table ${listed.name} has no page in the file, so bqlite cannot read it" } }
         let schema = catalog.stored_schema(listed.sql)?
+        let fulltexts = catalog.add_fulltexts(mut schema)
         for other in catalog.list {
+            if (catalog.fulltexts.view_of().any { index => index.broken.is_none() && index.has_part(other) }) { continue }
             if other.kind == "trigger" && std.text.eq_ignore_ascii_case(other.table, listed.name) && schema.read_only.is_none() {
                 schema.read_only = .Some("bqlite cannot keep the trigger ${other.name} up to date")
             }
         }
         let indexes = catalog.indexes(mut schema)
-        return .Some(Table { schema, size: catalog.statistics.size_of(listed.name, indexes), indexes, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid })
+        return .Some(Table { schema, fulltexts, size: catalog.statistics.size_of(listed.name, indexes), indexes, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid })
     }
     .None
 }
@@ -217,6 +232,7 @@ pub fn Catalog.open(catalog: Catalog, name: str) -> Table fails { Refused } {
 pub fn Catalog.taken_by(catalog: Catalog, name: str) -> Option<str> fails { Refused } {
     if is_reserved_name(name) { fail Refused { reason: "names that start with sqlite_ belong to SQLite. Choose another name." } }
     for listed in catalog.list { if listed.kind != "trigger" && std.text.eq_ignore_ascii_case(listed.name, name) { return .Some(listed.kind.clone()) } }
+    if catalog.find_fulltext(name).is_some() { return .Some("index") }
     .None
 }
 

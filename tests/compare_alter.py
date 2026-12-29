@@ -20,6 +20,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import compare_search
 import programs
 from programs import SQLITE, check
 
@@ -519,6 +520,42 @@ def compare_cases(folder):
     return collections.Counter({"a case of its own": len(CASES)})
 
 
+def compare_fulltext(folder):
+    """The names in the triggers and tables of a full-text index follow as in sqlite3. bqlite refuses what would break the index."""
+    ours, theirs = (folder / f"fulltext-{who}.db" for who in ("bqlite", "sqlite3"))
+    programs.create(ours)
+    programs.run_bqlite(ours, """CREATE TABLE posts(id INTEGER PRIMARY KEY, title, body TEXT, n INT); INSERT INTO posts VALUES (1, 'Rain', 'and snow', 5), (2, NULL, 'sun', 6);
+        CREATE FULLTEXT INDEX s ON posts(title, body); CREATE FULLTEXT INDEX "the other" ON posts(body);""")
+    programs.use_wal(ours)
+    shutil.copy(ours, theirs)
+    changes = [
+        "ALTER TABLE posts RENAME title TO headline", 'ALTER TABLE posts RENAME id TO "the key"', 'ALTER TABLE posts RENAME TO "all posts"', 'ALTER TABLE "all posts" RENAME body TO "select"', 'ALTER TABLE "all posts" ADD COLUMN more DEFAULT 5',
+        'ALTER TABLE "all posts" DROP COLUMN n', 'ALTER TABLE "all posts" RENAME nobody TO n', 'ALTER TABLE "all posts" ALTER "select" SET NOT NULL', 'ALTER TABLE "all posts" RENAME TO posts', "ALTER TABLE posts DROP COLUMN more",
+    ]  # fmt: skip
+    for change in changes:
+        reason, wanted = alter_bqlite(ours, change), alter_sqlite(theirs, change)
+        story = [change, f"bqlite:  {reason or 'ok'}", f"sqlite3: {wanted or 'ok'}", state(ours), state(theirs)]
+        check(bool(reason) == bool(wanted) == ("nobody" in change), "only one program refuses it, although a full-text index does not care", *story)
+        check(state(ours) == state(theirs), "the full-text index follows in another way", *story)
+        (table, columns), = ((name, columns) for name, columns in table_columns(ours).items() if name.endswith("posts"))
+        key, title, body, *_ = map(quoted, columns)
+        with compare_search.connect(ours) as file:
+            compare_search.check_index(file, "s", quoted(table), key, [title, body], change)
+            compare_search.check_index(file, "the other", quoted(table), key, [body], change)
+    # The triggers have the new names: bqlite still knows the index, and keeps it right.
+    programs.run_bqlite(ours, "INSERT INTO posts VALUES (3, 'more rain', 'more snow'); UPDATE posts SET headline = 'sun' WHERE \"the key\" = 1;")
+    with compare_search.connect(ours) as file:
+        compare_search.check_index(file, "s", "posts", '"the key"', ["headline", '"select"'])
+    before = state(ours)
+    for change, words in {
+        "ALTER TABLE posts DROP COLUMN headline": "cannot drop the column headline, because the full-text index s has it", 'ALTER TABLE posts DROP COLUMN "select"': "because the full-text index s has it", "ALTER TABLE s_words RENAME TO b": "belongs to the full-text index s",
+        "ALTER TABLE S_DOCS ADD x": "belongs to the full-text index s", 'ALTER TABLE "the other_state" DROP old': "belongs to the full-text index the other", "ALTER TABLE posts RENAME TO s": "the index s exists already", "ALTER TABLE posts RENAME TO s_docs": "the table s_docs exists already",
+    }.items():  # fmt: skip
+        reason = alter_bqlite(ours, change)
+        check(words in reason and state(ours) == before, "bqlite must refuse this", change, reason)
+    return collections.Counter({"a full-text index follows": len(changes)})
+
+
 def known_difference(sql, reason, wanted, listed, is_same):
     """What bqlite does in another way than sqlite3 3.54, and tells so. `None` if there is nothing special."""
     texts = [row[5].decode() for row in listed if row[5]]
@@ -587,7 +624,7 @@ def main():
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder, syncs=False)
-        kinds = sum(programs.run_together([(compare_short_rows, folder), (compare_cases, folder), *((compare, folder, seed) for seed in range(rounds))]), collections.Counter())
+        kinds = sum(programs.run_together([(compare_short_rows, folder), (compare_cases, folder), (compare_fulltext, folder), *((compare, folder, seed) for seed in range(rounds))]), collections.Counter())
     missing = [kind for kind in WANTED if not kinds[kind]]
     check(not missing, "some kinds never happened", *missing, kinds)
     print("  " + ", ".join(f"{what}: {count:,}" for what, count in sorted(kinds.items())))
