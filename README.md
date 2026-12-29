@@ -267,3 +267,7 @@ With a log, bqlite starts it again when it has 1,000 pages. With `BQLITE_TEST_LO
 With the variable `BQLITE_TEST_WAL=1`, the scripts give every database a write-ahead log. Alone, `compare_sql.py` and `compare_constraints.py` do that for about half of their files.
 
 With `BQLITE_TEST_CONCURRENT=1`, they also use `BEGIN CONCURRENT` for each `BEGIN`. With one session, nothing may change. Alone, the same two scripts do that for a quarter of their files.
+
+## License
+
+[MIT](LICENSE)
