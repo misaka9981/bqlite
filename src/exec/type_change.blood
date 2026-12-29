@@ -68,16 +68,22 @@ fn Planner.stored_table(mut p: Planner, create: CreateTable) -> CreateTable fail
     let _ = p.rules(schema, [])?
     for rule in create.foreign_keys() { let _ = rule.columns_in(schema)? }
     if p.catalog.types.is_empty() { return create.clone() }
-
     // The positions in a stored text begin with its own first letter.
-    let first = parsed_table(create.sql)?
+    let stored = p.with_numbers(parsed_table(create.sql)?, 0)?
+    stored.if_not_exists = create.if_not_exists
+    stored
+}
+
+/// Writes the bases of types and the numbers of labels into a CREATE TABLE. The columns before number `from` are from a file, which has
+/// that already.
+fn Planner.with_numbers(mut p: Planner, first: CreateTable, from: u64) -> CreateTable fails { Refused } {
     let bases: Vec<Edit> = []
-    for def in first.columns {
+    for def in first.columns.view_of()[from..] {
         let known = p.catalog.type_in(def.type_name)?
         if known is .Some((found, false)) { bases.push(Edit { from: def.type_end - def.type_name.len(), to: def.type_end, text: "${split_type(def.type_name).0} ${found.base()}" }) }
         if known.is_none() && p.catalog.find_type(split_type(def.type_name).0)?.is_some() { fail Refused { reason: "the column ${def.name.text} has the type ${def.type_name}, but ${split_type(def.type_name).0} is a type of the user and stands alone" } }
     }
-    let named = parsed_table(edited(create.sql, bases))?
+    let named = parsed_table(edited(first.sql, bases))?
     let typed = p.catalog.schema_of(named)?
     for i in 0..typed.columns.len() {
         if typed.enum_of(i).is_some() && (named.columns[i].constraints.view_of().any { rule => rule is .Collate(_) }) { fail Refused { reason: "the column ${typed.columns[i].name} is an enum and has the order of its labels, so it cannot have a COLLATE" } }
@@ -95,7 +101,6 @@ fn Planner.stored_table(mut p: Planner, create: CreateTable) -> CreateTable fail
     let stored = parsed_table(edited(named.sql, edits))?
     let (found, _) = p.conditions_of(p.catalog.schema_of(stored)?, true)?
     for i in 0..meant.len() { if meant[i].1 != found[i].1 { fail reads_another(meant[i].0) } }
-    stored.if_not_exists = create.if_not_exists
     stored
 }
 

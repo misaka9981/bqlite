@@ -294,6 +294,19 @@ DROP INDEX i1
 DROP INDEX IF EXISTS i1
 DROP TABLE a1
 DROP TABLE IF EXISTS a1
+CREATE TABLE changing(a, "b b" INT CONSTRAINT k CHECK (a > 1) NOT NULL, c)
+ALTER TABLE changing ADD COLUMN d TEXT COLLATE nocase DEFAULT 'x''y' CHECK (d <> "e")
+ALTER TABLE "changing" ADD [select] b c (5) NOT NULL DEFAULT -5
+ALTER TABLE changing RENAME COLUMN d TO "e e"
+ALTER TABLE changing RENAME [e e] TO column
+ALTER TABLE changing ALTER COLUMN a SET NOT NULL ON CONFLICT IGNORE
+ALTER TABLE changing ALTER a DROP NOT NULL
+ALTER TABLE changing ALTER c SET NOT NULL
+ALTER TABLE changing ADD CONSTRAINT "x y" CHECK (c <> 'it''s')
+ALTER TABLE changing ADD CHECK (c > 0) ON CONFLICT ABORT
+ALTER TABLE changing DROP CONSTRAINT k
+ALTER TABLE changing DROP COLUMN 'b b'
+ALTER TABLE changing RENAME TO [an other]
 """
 
 # Both must refuse these for their syntax.
@@ -424,6 +437,28 @@ CREATE VIEW z AS (SELECT 1)
 CREATE UNIQUE VIEW z AS SELECT 1
 DROP VIEW
 DROP VIEW IF NOT EXISTS z
+ALTER TABLE t
+ALTER t RENAME TO z
+ALTER TABLE t RENAME
+ALTER TABLE t RENAME a
+ALTER TABLE t RENAME a b
+ALTER TABLE t RENAME COLUMN TO b
+ALTER TABLE t ADD
+ALTER TABLE t ADD COLUMN
+ALTER TABLE t ADD UNIQUE (a)
+ALTER TABLE t ADD CONSTRAINT x UNIQUE (a)
+ALTER TABLE t ADD CONSTRAINT CHECK (a)
+ALTER TABLE t ADD CHECK a
+ALTER TABLE t ADD z, y
+ALTER TABLE t DROP
+ALTER TABLE t DROP COLUMN
+ALTER TABLE t DROP a, b
+ALTER TABLE t ALTER a
+ALTER TABLE t ALTER a SET DEFAULT 5
+ALTER TABLE t ALTER a TYPE TEXT
+ALTER TABLE t ALTER a DROP DEFAULT
+ALTER TABLE t ALTER a SET NULL
+ALTER VIEW t RENAME TO z
 """
 
 # bqlite refuses each of these and names the part. SQLite can read all of them.
@@ -451,7 +486,6 @@ CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END
 CREATE VIRTUAL TABLE v USING fts5(a)
 CREATE INDEX i ON t(a + 1)
 CREATE TABLE z(x DEFERRABLE)
-ALTER TABLE t RENAME TO z
 PRAGMA page_size
 PRAGMA journal_mode = PERSIST
 PRAGMA journal_mode = 1
@@ -576,8 +610,8 @@ def compare_acceptance(bqlite, db, texts):
         if refused and UNSUPPORTED in answer:
             unsupported += 1
             continue
-        # SQLite checks the constraints of a table while it reads them. It may stop before it gets to the wrong syntax.
-        checked_early = sql.upper().lstrip().startswith("CREATE") or any(words in str(result) for words in OTHER_REFUSALS)
+        # SQLite checks the constraints of a table, and whether a table of ALTER TABLE is there, while it reads them. It may stop before it gets to the wrong syntax.
+        checked_early = sql.upper().lstrip().startswith(("CREATE", "ALTER")) or any(words in str(result) for words in OTHER_REFUSALS)
         # bqlite checks these two things while it reads. SQLite does it later, and may find another problem first.
         checked_early = checked_early or "as many values as" in answer or "does not fit in 64 bits" in answer
         if refused and isinstance(result, sqlite3.Error) and checked_early:

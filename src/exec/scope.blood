@@ -38,6 +38,8 @@ pub struct ScopeTable {
     pub sure: Option<u64>,
     /// The columns that USING or NATURAL joins with the tables before.
     pub shared: Vec<Shared>,
+    /// Whether `Planner.search` wants the names that mean this table or its column.
+    pub is_wanted: bool,
 }
 
 pub struct ScopeColumn {
@@ -89,7 +91,7 @@ pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
         let at = if schema.rowid_column == .Some(i) { rowid } else { first + i }
         columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), labels: schema.enum_of(i), value: .At(at) })
     }
-    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), sure: .Some(rowid), shared: [] })
+    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), sure: .Some(rowid), shared: [], is_wanted: false })
     scope.end = rowid + 1
 }
 
@@ -166,6 +168,7 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
         let found = find_columns(p.scopes[level].tables, prefix, name.text)?
         if !found.is_empty() {
             for column in found { p.use_column(level, column) }
+            if p.search.is_on { p.note_name(level, prefix, name) }
             let bound = bound_columns(found)
             if p.as_sqlite3 { bound.labels = .None }
             return bound
@@ -175,8 +178,9 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
             if std.text.eq_ignore_ascii_case(p.scopes[level].aliases[i].name, name.text) { return p.bind_alias(level, i)? }
         }
     }
+    if p.search.is_on && p.note_other_name(prefix, name) { return plain(.Constant(.Null), []) }
     if prefix is .Some(table) { fail Refused { reason: "there is no column ${table.text}.${name.text}" } }
-    if name.quotes == .Double { return plain(.Constant(.Text(name.text.clone())), []) }
+    if name.quotes == .Double && !p.search.is_strict { return plain(.Constant(.Text(name.text.clone())), []) }
     if truth_word(name) is .Some(truth) { return plain(.Constant(.Integer(if truth { 1 } else { 0 })), []) }
     fail Refused { reason: "there is no column ${name.text}" }
 }

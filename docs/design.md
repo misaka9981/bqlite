@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 13, 14a, and 14b.
+Done: blocks 1 to 13, and 14a to 14c.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -260,7 +260,7 @@ Question: how does a database keep wrong data out?
 - **Without an index on the child column,** each change of a parent scans the child table. Symptom: deletes get slow. Block 7 uses an index if there is one.
 - **Broken references are counted, not refused at once.** `UPDATE people SET id = id + 10` breaks references for a moment. The count must be 0 at the end of the statement, or at the commit for a deferred key.
 - **bqlite is stricter than sqlite3 3.54 in one place:** a statement that fails with a type error changes nothing. In a transaction, sqlite3 can keep the rows that the statement added before the error.
-- **Not covered:** `AUTOINCREMENT`, generated columns, `ALTER TABLE`. They are refused by name.
+- **Not covered:** `AUTOINCREMENT` and generated columns. They are refused by name. `ALTER TABLE` came with block 14c.
 
 ## Block 7: secondary indexes
 
@@ -767,3 +767,34 @@ first part --> queue --> take one row out --> the row is part of the answer
 - **The stack has a budget.** Planning calls itself for each part that is inside another one. A chain such as `a OR b OR c` may have 1000 parts, as in sqlite3. Queries and other expressions inside each other share 5.5 of the 8 MB, and what needs more is refused (`MOST_KB` in `src/exec/bind.blood`).
 - **Known differences from sqlite3:** at most 64 queries and views can be inside each other. sqlite3 3.54 gives wrong rows when the recursive table is on the right side of a `LEFT JOIN`.
 - **Not covered:** `CREATE TEMP VIEW`, triggers on views.
+
+### 14c: ALTER TABLE
+
+```text
+ALTER TABLE people RENAME name TO full_name
+
+list of tables                                                 what happens
+CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT)         name --> full_name
+CREATE TABLE pets(name TEXT, owner REFERENCES people)          stays: this is another column
+CREATE INDEX i ON people(name) WHERE name <> 'name'            the first two change, the text in quotes stays
+CREATE VIEW v AS SELECT p.name FROM people AS p                p.name --> p.full_name
+
+read all texts --> find the positions --> change the texts --> read them all again --> write them, and count the schema change
+                                                                  |
+                                                                  +-- one makes no sense any more: refuse, nothing is written
+```
+
+| File | Owns |
+|---|---|
+| `src/exec/alter.blood` | What each form changes, and the parts of a `CREATE TABLE` text |
+| `src/exec/search.blood` | Where the texts of a file use a table or a column |
+| `src/catalog/table.blood` | Writing the list of tables, and `drop_values`: one pass over the rows for `DROP COLUMN` |
+| `src/record/record.blood` | `without_value`: a row without one of its values, while the others keep their bytes |
+
+- **The planner finds the names.** Only it knows what a word means: a column of two tables, an alias, a table of `WITH`, or a text in quotes. So each stored statement is planned as if it would run, and the planner notes the positions of the names that it finds (`Planner.search`). There is no second set of rules for names.
+- **Texts are changed at positions, not printed again.** So every space, comment, and quote stays, and the file is the one that `sqlite3` would write.
+- **What bqlite cannot read, it does not guess.** If a view or a trigger has something unknown and also the name, `ALTER TABLE` is refused. bqlite cannot run triggers, but it reads those of `sqlite3` for this.
+- **Only `DROP COLUMN` writes rows.** After `ADD COLUMN` the old rows are too short, and a reader fills in the default. This is why the default of a new column must be constant. A new rule reads the rows once.
+- **A row has at least one value.** SQLite takes a cell of less than 4 bytes for damage. If `DROP COLUMN` takes the only value of a short row, the row gets the default of the next column.
+- **Known differences from sqlite3 3.54:** three mistakes that SQLite 3.55 does not make either (`excluded` after `RENAME TO`, `SELECT * ... ORDER BY` after `RENAME COLUMN`, and a new column that ends in a comment). An error in a table of `WITH` that nobody reads is an error here.
+- **Not covered:** tables that bqlite cannot open, such as those with generated columns or `WITHOUT ROWID`.

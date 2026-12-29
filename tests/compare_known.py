@@ -64,10 +64,15 @@ CHANGES = {
     "many rows": ["CREATE TABLE digits(d)", "INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
                   "INSERT INTO t SELECT x.d, y.d || 'filler to make this row longer', x.d * 100 + y.d * 10 + z.d FROM digits x, digits y, digits z"],
     "many rows that went away": ["INSERT INTO t SELECT t.a, t.b || u.c, t.c || u.rowid || s.rowid FROM t, t u, t s", "DELETE FROM t WHERE rowid > 3"],
-}
-# bqlite has no ALTER TABLE.
-OF_SQLITE = {
     "one more column": ["ALTER TABLE t ADD COLUMN d DEFAULT 7"],
+    "one more column with a rule": ["ALTER TABLE u ADD COLUMN d DEFAULT 7 CHECK (y <> 5)"],
+    "one column less": ["DROP VIEW look", "DROP INDEX i2", "ALTER TABLE t DROP COLUMN b"],
+    "the last column less": ["ALTER TABLE u DROP COLUMN y"],
+    "another column with this name": ["DROP VIEW look", "ALTER TABLE t RENAME COLUMN b TO d", "ALTER TABLE t RENAME COLUMN c TO b", "ALTER TABLE t RENAME COLUMN d TO c"],
+    "a column that cannot be NULL": ["DELETE FROM t WHERE c IS NULL", "ALTER TABLE t ALTER COLUMN c SET NOT NULL"],
+    "a column that can be NULL again": ["DELETE FROM t WHERE b IS NULL", "ALTER TABLE t ALTER b SET NOT NULL", "ALTER TABLE t ALTER b DROP NOT NULL"],
+    "a new CHECK": ["DELETE FROM t WHERE b = 'same'", "ALTER TABLE t ADD CONSTRAINT new CHECK (b IS NOT 'same')"],
+    "a CHECK less": ["DELETE FROM t WHERE b = 'same'", "ALTER TABLE t ADD CONSTRAINT new CHECK (b IS NOT 'same')", "ALTER TABLE t DROP CONSTRAINT new"],
     "a new name for a column": ["ALTER TABLE t RENAME COLUMN b TO d"],
     "another table with this name": ["DROP VIEW look", "ALTER TABLE t RENAME TO w", "ALTER TABLE u RENAME TO t"],
 }
@@ -202,8 +207,7 @@ def main():
         jobs = [(compare_types, folder, who, mode) for who in WHO for mode in ("with a journal", "with a log")]
         for mode in ("with a journal", "with a log", "a new log"):
             for who in WHO if mode != "a new log" else ["itself"]:
-                changes = CHANGES | OF_SQLITE if who == "sqlite3" else CHANGES
-                jobs += [(compare_case, folder, who, name, change, mode) for name, change in changes.items()]
+                jobs += [(compare_case, folder, who, name, change, mode) for name, change in CHANGES.items()]
         run_together(jobs)
         print(f"{len(jobs)} changes between two statements: the session used the new state at once ({programs.checks} checks)")
 

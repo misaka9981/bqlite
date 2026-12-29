@@ -127,6 +127,9 @@ test "an error says what was found, what was expected, and where" {
         ("SELECT 1; SELECT 2", "line 1, column 11: expected only one statement, but found SELECT"),
         ("SELECT a, sum(b) OVER () FROM t", "line 1, column 18: bqlite does not support window functions"),
         ("CREATE TRIGGER r DELETE ON t BEGIN SELECT 1", "line 1, column 8: bqlite does not support triggers"),
+        ("ALTER TABLE t ADD UNIQUE (a)", "line 1, column 19: expected a name, but found UNIQUE"),
+        ("ALTER TABLE t ALTER a SET DEFAULT 5", "line 1, column 27: expected NOT, but found DEFAULT"),
+        ("ALTER VIEW v RENAME TO w", "line 1, column 7: expected TABLE or TYPE, but found VIEW"),
         ("CREATE TEMP VIEW v AS SELECT 1", "line 1, column 8: bqlite does not support temporary tables and views"),
     ])
 }

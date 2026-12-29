@@ -101,6 +101,21 @@ test "decode_wanted reads what decode_record reads, and refuses the same records
     assert refused > 500
 }
 
+test "a record without one value is the record of the other values" {
+    // With 127 values the size of the header needs one byte more than with 126.
+    let many = Vec.filled<Value>(127, .Null)
+    many[5] = .Text("long ".repeat(200))
+    let few: Vec<Value> = [.Integer(7), .Null, .Text("it's 北京"), .Blob([0, 255]), .Real(1.5), .Integer(1), .Text("")]
+    for values in [few, many] {
+        for at in 0..values.len() {
+            let others = values.clone()
+            let _ = others.remove(at)?
+            assert without_value(encode_record(values), at)?.map { move record => record.into_vec() } == .Some(encode_record(others).into_vec())
+        }
+        assert without_value(encode_record(values), values.len())?.is_none()
+    }
+}
+
 test "a damaged record is refused" {
     let good = encode_record([.Integer(300), .Text("北京")])
     for len in 0..good.len() { assert refuses(good.view_of()[..len]) }

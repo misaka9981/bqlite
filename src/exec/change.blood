@@ -63,6 +63,7 @@ fn ChangePlan.run(mut change: ChangePlan, mut pager: Pager, rows: Vec<Vec<Value>
         .Create(create) => create_table(mut pager, create)?,
         .CreateView(view) => create_view(mut pager, view)?,
         .DropView(name) => drop_view(mut pager, name)?,
+        .Alter(alteration) => alteration.run(mut pager)?,
         .CreateIndex(sql) => change.writer.tables[0].create_last_index(mut pager, sql)?,
         .DropIndex(i) => {
             forget_statistics(mut pager, .Index(change.writer.tables[0].table.indexes[i].name.clone()))?
@@ -97,7 +98,7 @@ pub struct ChangePlan {
 /// What EXPLAIN shows: the rules for each row, and where the rows come from.
 pub fn ChangePlan.tree(mut change: ChangePlan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let event: RowEvent = match change.kind {
-        .Nothing | .Create(_) | .CreateView(_) | .DropView(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) | .AddType(_) | .DropType(_) => return "${change.label}\n",
+        .Nothing | .Create(_) | .CreateView(_) | .DropView(_) | .Alter(_) | .CreateIndex(_) | .DropIndex(_) | .Analyze(_) | .AddType(_) | .DropType(_) => return "${change.label}\n",
         .Insert(_) => .Insert,
         .Update(set) => .Update([assignment.0 for assignment in set]),
         .Delete | .Drop => .Delete,
@@ -121,6 +122,7 @@ enum ChangeKind {
     Create(CreateTable),
     CreateView(CreateView),
     DropView(str),
+    Alter(Alteration),
     /// The last index of the table of the writer, and its SQL.
     CreateIndex(str),
     /// The number of an index of the table of the writer.
@@ -184,6 +186,7 @@ fn Planner.change(move p: Planner, statement: Statement) -> ChangePlan fails { R
             if !if_exists { fail Refused { reason: "there is no view ${name.text}" } }
             without_rows("nothing to drop", .Nothing)
         }
+        .AlterTable { name, change } => without_rows("alter the table ${name.text}: $change", .Alter(p.alteration(name, change)?)),
         .CreateIndex(create) => {
             let (table, sql) = p.new_index(create)?
             if p.catalog.taken_by(create.name.text)? is .Some(kind) {

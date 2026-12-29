@@ -356,6 +356,7 @@ fn Planner.source(mut p: Planner, source: Source, can_miss: bool) -> JoinStep fa
 
 fn Planner.table(mut p: Planner, name: Name, alias: Option<Name>, indexing: Indexing) -> JoinStep fails { Refused } {
     let top = p.scopes.len() - 1
+    if p.search.is_on { return p.table_to_search(name, alias, indexing)? }
     let first = p.end()
     let table = p.catalog.open(name.text)?
     p.scopes[top].add_table(if alias is .Some(other) { other.text.clone() } else { name.text.clone() }, table.schema)
@@ -378,6 +379,7 @@ fn Planner.query_as(mut p: Planner, select: Select, move name: str, given: Vec<N
     let step = if select.is_simple() is .Some(query) {
         let before = p.open_names(select.with)
         let step = p.simple_query_as(query, select.order_by, move name, given, words, can_miss)?
+        if p.search.is_on { p.search_unread(before)? }
         p.names.truncate(before)
         step
     } else {
@@ -396,7 +398,7 @@ fn Planner.rows_as(mut p: Planner, move query: QueryPlan, move name: str, given:
     let (first, end) = (p.end(), p.end() + names.len())
     let columns = columns_of(names, parts, first)
     rename(mut columns, given, words)?
-    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [] })
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [], is_wanted: false })
     p.scopes[top].end = end
     JoinStep { kind: .Inner, source: .Rows(plan), first, end, outer, inside: [], above: [] }
 }
@@ -448,7 +450,7 @@ fn Planner.simple_query_as(mut p: Planner, query: Query, order_by: Vec<OrderTerm
     p.scopes[top].used.append_copy(used)
     p.scopes[top].taken = taken
     p.scopes[top].end = end
-    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure, shared: [] })
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure, shared: [], is_wanted: false })
     JoinStep { kind: .Inner, source: .Joined(move bound.steps), first, end, outer: [], inside: [], above: [] }
 }
 

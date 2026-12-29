@@ -180,6 +180,11 @@ fn Planner.bind_other(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
                 return plain(.Constant(.Text(clock_text(name, now))), [])
             }
             let word = std.text.ascii_lower_str(name.text)
+            if p.search.is_on && !is_aggregate(word, arguments.len()) {
+                // Only the names in it matter, so it can also be a function that bqlite does not have.
+                let _ = p.bind_all(arguments)?
+                return plain(.Constant(.Null), [])
+            }
             if is_aggregate(word, arguments.len()) {
                 // The query computed it already for a whole group of rows.
                 let text = "$expr"

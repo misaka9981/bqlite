@@ -1,0 +1,403 @@
+namespace bqlite
+
+// ALTER TABLE.
+//
+// For the file, a table is a row in the list of tables with the text of its CREATE TABLE. So most forms only change texts:
+//
+//   ALTER TABLE t RENAME a TO b      CREATE TABLE t(a INT, c)              CREATE TABLE t(b INT, c)
+//                                    CREATE INDEX i ON t(c) WHERE a > 5    CREATE INDEX i ON t(c) WHERE b > 5
+//
+// This happens before anything is written: find the places (search.blood), change the texts, and read all of them again. If one text does
+// not make sense any more, the statement is refused. Only then the rows of the list change, and only DROP COLUMN writes the rows of the
+// table too. After ADD COLUMN the old rows are too short, and the column gets its default when somebody reads them.
+
+/// A change of a table that is ready to run.
+struct Alteration {
+    /// The rows of the list of tables that get another name or text.
+    listed: Vec<Listed>,
+    rows: OldRows,
+    /// The old and the new name of the table.
+    renamed: Option<(str, str)>,
+}
+
+/// What happens to the rows that are there already.
+enum OldRows {
+    Stay,
+    /// If there is one, the statement is refused for this reason.
+    Refuse(str),
+    /// They must fulfil the rules for the columns in `set`: see `Rules.admit`. All old rows can be the same for the rules. Then one is enough.
+    Check { table: Table, rules: Rules, set: Option<Vec<u64>>, one_is_enough: bool },
+    /// The last CHECK of the table must be true for them. As in sqlite3 3.54, NULL is not enough here.
+    CheckLast(Table, Rules),
+    /// They lose the value with this number.
+    DropValue(Table, u64),
+}
+
+fn Alteration.run(change: Alteration, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    match change.rows {
+        .Refuse(reason) => if table_has_rows(mut pager, change.listed[0])? { fail Refused { reason: reason.clone() } },
+        .Check { table, rules, set, one_is_enough } => {
+            let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+            while rows.next(mut pager, table.schema)? is .Some(row) {
+                let _ = rules.admit(table.schema, mut row, set, .None, mut pager)?
+                if one_is_enough { break }
+            }
+        }
+        .CheckLast(table, rules) => {
+            let check = rules.checks[rules.checks.len() - 1]
+            let rows = table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+            while rows.next(mut pager, table.schema)? is .Some(row) { if check.truth(row, mut pager)? != .Some(true) { fail Refused { reason: "CHECK constraint failed: ${check.name}. Row ${row.rowid} is there already" } } }
+        }
+        .Stay | .DropValue(_, _) => {}
+    }
+    for listed in change.listed { listed.write(mut pager)? }
+    if change.rows is .DropValue(table, at) { table.drop_values(mut pager, at)? }
+    if change.renamed is .Some((old, new)) { rename_sequence(mut pager, old, new)? }
+    count_schema_change(mut pager)?
+}
+
+fn table_has_rows(mut pager: Pager, listed: Listed) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } { Tree { root: listed.page.to_u32() }.largest_rowid(mut pager)?.is_some() }
+
+// --- The plan ---
+
+/// Finds out what an ALTER TABLE changes, or why it is not possible.
+fn Planner.alteration(mut p: Planner, name: Name, change: TableChange) -> Alteration fails { Refused } {
+    if p.catalog.find_listed("view", name.text).is_some() { fail Refused { reason: "${name.text} is a view, and ALTER TABLE changes only tables. Drop the view and create it again" } }
+    if is_reserved_name(name.text) { fail Refused { reason: "table ${name.text} may not be altered, because it belongs to SQLite" } }
+    let table = p.catalog.open(name.text)?
+    // The answer to every change of this table is the same.
+    if std.text.eq_ignore_ascii_case(name.text, TYPES) { table.check_writable()? }
+    match change {
+        .RenameTo(new) => p.rename_table(table, new)?,
+        .RenameColumn { from, to } => p.rename_column(table, from, to)?,
+        .AddColumn { column, sql } => p.add_column(table, column, sql)?,
+        .DropColumn(column) => p.drop_column(table, column)?,
+        .SetNotNull { column, sql } => p.set_not_null(table, column, sql)?,
+        .DropNotNull(column) => {
+            let at = table.column_named(column)?
+            let text = p.text_of(table)?
+            let edits: Vec<Edit> = if text.not_null(at) is .Some((first, next)) { [text.without(first, next)] } else { [] }
+            p.with_text(table, edited(text.sql, edits), .Stay)?
+        }
+        .AddCheck { check, sql } => p.add_check(table, check, sql)?,
+        .DropConstraint(rule) => {
+            let text = p.text_of(table)?
+            let (first, next) = text.named_rule(rule)?
+            p.with_text(table, edited(text.sql, [text.without(first, next)]), .Stay)?
+        }
+    }
+}
+
+fn Planner.rename_table(mut p: Planner, table: Table, new: Name) -> Alteration fails { Refused } {
+    check_new_name(new)?
+    if p.catalog.taken_by(new.text)? is .Some(kind) { fail Refused { reason: "the $kind ${new.text} exists already. Choose another name." } }
+    if std.text.eq_ignore_ascii_case(new.text, TYPES) { fail Refused { reason: "bqlite keeps its types in a table with the name $TYPES. Choose another name." } }
+    let old = table.schema.name
+    // As in SQLite, the new name always gets quotes.
+    let shown = Name { quotes: .Double, ..new.clone() }
+    let found = p.search_all(Search.new(old, .None), "")?
+    let list: Vec<Listed> = []
+    for i in 0..found.len() {
+        let listed = p.catalog.list[i].clone()
+        listed.sql = edited(listed.sql, [name_edit(listed.sql, at, shown) for at in found[i].found])
+        if std.text.eq_ignore_ascii_case(listed.table, old) {
+            if listed.kind == "table" { listed.name = new.text.clone() }
+            // The index of a UNIQUE has the name of its table inside: sqlite_autoindex_people_1.
+            if listed.kind == "index" && listed.sql.is_empty() { listed.name = "sqlite_autoindex_${new.text}${listed.name[17 + old.len()..]}" }
+            listed.table = new.text.clone()
+        }
+        list.push(listed)
+    }
+    let change = p.with_list(move list, new.text, " after rename", false)?.0
+    change.renamed = .Some((old.clone(), new.text.clone()))
+    change
+}
+
+fn Planner.rename_column(mut p: Planner, table: Table, from: Name, to: Name) -> Alteration fails { Refused } {
+    let at = table.column_named(from)?
+    check_new_name(to)?
+    if table.schema.find_column(to.text) is .Some(other) && other != at { fail Refused { reason: "duplicate column name: ${to.text}" } }
+    let list: Vec<Listed> = []
+    let search = Search { is_rowid: table.schema.rowid_column == .Some(at), ..Search.new(table.schema.name, .Some(table.schema.columns[at].name.clone())) }
+    let found = p.search_all(search, "")?
+    for i in 0..found.len() {
+        let listed = p.catalog.list[i].clone()
+        let edits = text_edits(listed.sql, found[i].texts)
+        for place in found[i].found { edits.push(name_edit(listed.sql, place, to)) }
+        listed.sql = edited(listed.sql, edits)
+        list.push(listed)
+    }
+    p.with_list(move list, table.schema.name, " after rename", false)?.0
+}
+
+fn Planner.drop_column(mut p: Planner, table: Table, column: Name) -> Alteration fails { Refused } {
+    let at = table.column_named(column)?
+    let name = table.schema.columns[at].name
+    let is_key = table.schema.rowid_column == .Some(at) || table.schema.uniques.view_of().any { rule => rule.columns.view_of().any { part => part.at == at } }
+    if is_key { fail Refused { reason: "cannot drop the column $name, because a PRIMARY KEY or a UNIQUE has it" } }
+    if table.schema.columns.len() == 1 { fail Refused { reason: "cannot drop the column $name: no other columns exist" } }
+    let text = p.text_of(table)?
+    let cut = text.without_column(at)
+    let list: Vec<Listed> = []
+    let found = p.search_all(Search.new(table.schema.name, .Some(name.clone())), "")?
+    for i in 0..found.len() {
+        let listed = p.catalog.list[i].clone()
+        if listed.rowid == table.listed_at {
+            let edits = text_edits(listed.sql, [at for at in found[i].texts if at < cut.from || at >= cut.to])
+            edits.push(cut.clone())
+            listed.sql = edited(listed.sql, edits)
+        } else {
+            listed.sql = edited(listed.sql, text_edits(listed.sql, found[i].texts))
+        }
+        list.push(listed)
+    }
+    let change = p.with_list(move list, table.schema.name, " after drop column", true)?.0
+    change.rows = .DropValue(table.clone(), at)
+    change
+}
+
+fn Planner.add_column(mut p: Planner, table: Table, column: ColumnDef, sql: str) -> Alteration fails { Refused } {
+    let name = column.name.text
+    check_new_name(column.name)?
+    if table.schema.find_column(name).is_some() { fail Refused { reason: "duplicate column name: $name" } }
+    if table.schema.columns.len() >= 2000 { fail Refused { reason: "a table can have at most 2000 columns" } }
+    let refers = false
+    let has_check = false
+    for rule in column.constraints {
+        match rule {
+            .PrimaryKey { .. } => fail Refused { reason: "cannot add a PRIMARY KEY column" },
+            .Unique(_) => fail Refused { reason: "cannot add a UNIQUE column. Add it without UNIQUE, and then create a UNIQUE INDEX" },
+            .References(_) => refers = true,
+            .Check(_) => has_check = true,
+            _ => {}
+        }
+    }
+    let text = p.text_of(table)?
+    let last = table.schema.columns.len() - 1
+    let part = p.stored_part(table, p.with_default(column, sql)?, text.columns.len())?
+    let (change, new, rules) = p.with_text_and_rules(table, edited(text.sql, [Edit { from: text.end_of(last), to: text.end_of(last), text: ", $part" }]))?
+    let at = last + 1
+    let added = new.schema.columns[at]
+    let of_domain = new.schema.types.view_of().any { found => found.column == at && found.user_type is .Domain(domain) && domain.default.is_some() }
+    change.rows = if refers && added.plain_default() != .Some(.Null) {
+        .Refuse("cannot add a REFERENCES column with another default than NULL, because the table has rows")
+    } else if added.default.is_none() && of_domain || added.plain_default().is_none() {
+        .Refuse("cannot add the column $name, because its default is not constant, and old rows need one value for all")
+    } else if added.not_null.is_some() && added.plain_default() == .Some(.Null) {
+        .Refuse("cannot add a NOT NULL column with default value NULL, because the table has rows")
+    } else if new.schema.wrong_default(at) is .Some(reason) {
+        .Refuse(reason)
+    } else if has_check || (new.schema.types.view_of().any { found => found.column == at }) {
+        .Check { table: new, rules, set: .None, one_is_enough: !has_check }
+    } else {
+        .Stay
+    }
+    change
+}
+
+/// Why the default of this column does not have the type that the STRICT table wants.
+fn Schema.wrong_default(schema: Schema, at: u64) -> Option<str> {
+    let values: Vec<Value> = [if i == at { schema.columns[i].plain_default() ?? .Null } else { .Null } for i in 0..schema.columns.len()]
+    try { schema.check_types(values)? } catch { Refused { reason } => return .Some(reason) }
+    .None
+}
+
+/// A new column of a domain gets the default of the domain as its own. So the old rows have it too, also for sqlite3.
+fn Planner.with_default(p: Planner, column: ColumnDef, sql: str) -> str fails { Refused } {
+    let .Some((.Domain(domain), _)) = p.catalog.type_in(column.type_name)? else { return sql.clone() }
+    if (column.constraints.view_of().any { rule => rule is .Default(_) }) { return sql.clone() }
+    let .Some(value) = constant_value(domain.default ?? return sql.clone()) else { return sql.clone() }
+    // The text begins with the name of the column.
+    let at = column.type_end - column.name.at
+    edited(sql, [Edit { from: at, to: at, text: " DEFAULT $value" }])
+}
+
+/// The new part of a CREATE TABLE as the file gets it: see `Planner.stored_table`. `count` is the number of old columns.
+fn Planner.stored_part(mut p: Planner, table: Table, part: str, count: u64) -> str fails { Refused } {
+    if p.catalog.types.is_empty() { return part.clone() }
+    // A table with only the names and types of the old columns, because their rules have numbers already.
+    let create = p.create_of(table.schema.name)?
+    let start = "CREATE TABLE ${quoted(create.name.text, "\"")}(${std.text.join(["${quoted(def.name.text, "\"")} ${def.type_name}, " for def in create.columns], "")}"
+    let stored = p.with_numbers(parsed_table("$start$part)")?, count)?.sql
+    stored[start.len()..stored.len() - 1].clone()
+}
+
+fn Planner.set_not_null(mut p: Planner, table: Table, column: Name, sql: str) -> Alteration fails { Refused } {
+    let at = table.column_named(column)?
+    let text = p.text_of(table)?
+    let edits: Vec<Edit> = [Edit { from: text.end_of(at), to: text.end_of(at), text: " $sql" }]
+    if text.not_null(at) is .Some((first, next)) { edits.push(text.without(first, next)) }
+    let (change, new, rules) = p.with_text_and_rules(table, edited(text.sql, edits))?
+    change.rows = .Check { table: new, rules, set: .Some([at]), one_is_enough: false }
+    change
+}
+
+fn Planner.add_check(mut p: Planner, table: Table, check: Check, sql: str) -> Alteration fails { Refused } {
+    let text = p.text_of(table)?
+    if check.has_name && text.find_rule(check.name).is_some() { fail Refused { reason: "the constraint ${check.name} exists already" } }
+    let part = p.stored_part(table, sql, text.columns.len())?
+    let end = text.tokens[text.end].from
+    let (change, new, rules) = p.with_text_and_rules(table, edited(text.sql, [Edit { from: end, to: end, text: ", $part" }]))?
+    change.rows = .CheckLast(new, rules)
+    change
+}
+
+fn check_new_name(name: Name) fails { Refused } {
+    if name.text.is_empty() || name.text.contains("\0") { fail Refused { reason: "a name cannot be empty, and it cannot have a zero byte" } }
+}
+
+fn Table.column_named(table: Table, name: Name) -> u64 fails { Refused } { table.schema.find_column(name.text) ?? fail Refused { reason: "there is no column ${name.text} in ${table.schema.name}" } }
+
+// --- The new texts ---
+
+/// The change that gives only the table another text.
+fn Planner.with_text(mut p: Planner, table: Table, move sql: str, rows: OldRows) -> Alteration fails { Refused } {
+    let change = p.with_text_and_rules(table, move sql)?.0
+    change.rows = rows.clone()
+    change
+}
+
+/// The same with the table as it will be, and its rules.
+fn Planner.with_text_and_rules(mut p: Planner, table: Table, move sql: str) -> (Alteration, Table, Rules) fails { Refused } {
+    if sql.contains("\0") { fail Refused { reason: "CREATE TABLE cannot have a zero byte, because sqlite3 would stop reading there" } }
+    let list = p.catalog.list.clone()
+    for listed in mut list { if listed.rowid == table.listed_at { listed.sql = sql.clone() } }
+    p.with_list(move list, table.schema.name, "", false)?
+}
+
+/// The change to this list of tables. The table with the name `name` must still make sense, and after `when` every statement of the file.
+/// Without `when`, the change can only break the table itself. For `is_strict` see `Search`.
+fn Planner.with_list(p: Planner, move list: Vec<Listed>, name: str, when: str, is_strict: bool) -> (Alteration, Table, Rules) fails { Refused } {
+    let changed = p.catalog.with_list(list)
+    // Only the condition of an index has no clock.
+    let .Some(now) = p.now else { fail not_yet("ALTER TABLE here") }
+    let again = Planner.new(changed, now)
+    if !when.is_empty() { let _ = again.search_all(Search { is_strict, ..Search.new("", .None) }, when)? }
+    let table = changed.open(name)?
+    for rule in again.create_of(name)?.foreign_keys() { let _ = rule.columns_in(table.schema)? }
+    let rules = again.rules(table.schema, table.indexes)?
+    let listed: Vec<Listed> = []
+    for i in 0..changed.list.len() {
+        let old = p.catalog.list[i]
+        let new = changed.list[i]
+        if old.sql != new.sql || old.name != new.name || old.table != new.table { listed.push(new.clone()) }
+    }
+    (Alteration { listed, rows: .Stay, renamed: .None }, table, rules)
+}
+
+/// Puts the new name in the place of the token at `at`. As in SQLite, it has quotes if one of the two names has them.
+fn name_edit(sql: str, at: u64, new: Name) -> Edit {
+    let token = next_token(sql, at)
+    if token.kind == .Word && new.quotes == .None { return Edit { from: at, to: token.to, text: new.text.clone() } }
+    Edit { from: at, to: token.to, text: "${quoted(new.text, "\"")}${space_before(sql, token.to, "\"")}" }
+}
+
+/// Puts texts in double quotes into single ones. If a column gets this name one day, they are still texts.
+fn text_edits(sql: str, places: Vec<u64>) -> Vec<Edit> {
+    let edits: Vec<Edit> = []
+    for at in places {
+        let token = next_token(sql, at)
+        edits.push(Edit { from: at, to: token.to, text: "${quoted(token.name(sql), "'")}${space_before(sql, token.to, "'")}" })
+    }
+    edits
+}
+
+/// A space if the text goes on with this mark. Two of them together would be one mark inside of the quotes.
+fn space_before(sql: str, at: u64, mark: str) -> str { if sql[at..].starts_with(mark) { " " } else { "" } }
+
+// --- The parts of a CREATE TABLE ---
+
+/// A CREATE TABLE as a list of tokens. The numbers of columns and rules here are numbers of tokens.
+struct TableText {
+    sql: str,
+    tokens: Vec<Token>,
+    /// How many parentheses are open around each token.
+    depth: Vec<u64>,
+    /// The first token of each column, and the comma or the parenthesis after it.
+    columns: Vec<(u64, u64)>,
+    /// The parenthesis after the last rule.
+    end: u64,
+}
+
+fn Planner.text_of(p: Planner, table: Table) -> TableText fails { Refused } { TableText.new(p.create_of(table.schema.name)?.sql) }
+
+fn TableText.new(sql: str) -> TableText {
+    let text = TableText { sql: sql.clone(), tokens: all_tokens(sql), depth: [], columns: [], end: 0 }
+    let open: u64 = 0
+    // The first token of the present part. After the columns come rules for the whole table.
+    let first: Option<u64> = .None
+    for i in 0..text.tokens.len() {
+        let token = text.tokens[i]
+        if token.reads(sql, ")") { open -= 1 }
+        text.depth.push(open)
+        if token.reads(sql, "(") { open += 1 }
+        if text.end > 0 { continue }
+        if open == 1 && text.depth[i] == 0 { first = .Some(i + 1) }
+        let ends = open == 0 && token.reads(sql, ")")
+        if !ends && !(open == 1 && token.reads(sql, ",")) { continue }
+        if first is .Some(from) { if text.tokens[from].starts_table_constraint(sql) { first = .None } else { text.columns.push((from, i)); first = .Some(i + 1) } }
+        if ends { text.end = i }
+    }
+    text
+}
+
+fn TableText.reads(text: TableText, i: u64, word: str) -> bool { text.tokens[i].reads(text.sql, word) }
+
+/// The position in the SQL text after a column.
+fn TableText.end_of(text: TableText, column: u64) -> u64 { text.tokens[text.columns[column].1].from }
+
+/// Takes out the tokens from `first` up to `next`, without `next`, and the spaces and comments around them. If nothing is left between two
+/// commas, one of these goes too.
+fn TableText.without(text: TableText, first: u64, next: u64) -> Edit {
+    let before = text.tokens[first - 1]
+    let to = text.tokens[next].from
+    if !text.reads(next, ",") && !text.reads(next, ")") { return Edit { from: before.to, to, text: " " } }
+    Edit { from: if text.reads(first - 1, ",") { before.from } else { before.to }, to, text: "" }
+}
+
+/// Takes out a whole column with one of the commas next to it. Here SQLite leaves the spaces and comments of the other columns.
+fn TableText.without_column(text: TableText, column: u64) -> Edit {
+    let first = text.columns[column].0
+    if column + 1 < text.columns.len() { return Edit { from: text.tokens[first].from, to: text.tokens[text.columns[column + 1].0].from, text: "" } }
+    Edit { from: text.tokens[first - 1].from, to: text.end_of(column), text: "" }
+}
+
+/// The first NOT NULL of a column, with its name and its ON CONFLICT: the first token, and the one after the last.
+fn TableText.not_null(text: TableText, column: u64) -> Option<(u64, u64)> {
+    let (first, end) = text.columns[column]
+    for i in first + 1..end {
+        if text.depth[i] != 1 || !text.reads(i, "NOT") || !text.reads(i + 1, "NULL") { continue }
+        return .Some((if text.reads(i - 2, "CONSTRAINT") { i - 2 } else { i }, text.next_rule(i + 1)))
+    }
+    .None
+}
+
+/// Where the next rule begins, or the end of this column. As in SQLite, a rule `NULL` before it, which means nothing, belongs to the rule before.
+fn TableText.next_rule(text: TableText, from: u64) -> u64 {
+    let i = from
+    while !(RULE_STARTS.any { word => text.reads(i, word) }) { i += 1 }
+    i
+}
+
+const RULE_STARTS: [str; 13] = [",", ")", "CONSTRAINT", "PRIMARY", "NOT", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "FOREIGN", "GENERATED", "AS"]
+
+/// The word CONSTRAINT before this name.
+fn TableText.find_rule(text: TableText, name: str) -> Option<u64> {
+    for i in 0..text.end { if text.depth[i] == 1 && text.reads(i, "CONSTRAINT") && std.text.eq_ignore_ascii_case(text.tokens[i + 1].name(text.sql), name) { return .Some(i) } }
+    .None
+}
+
+/// The tokens of the rule with this name, from the word CONSTRAINT on. Only a CHECK or a NOT NULL can go. Before something that is no rule,
+/// such as DEFAULT, only the name goes.
+fn TableText.named_rule(text: TableText, name: Name) -> (u64, u64) fails { Refused } {
+    let first = text.find_rule(name.text) ?? fail Refused { reason: "there is no constraint ${name.text}" }
+    let next = first + 2
+    if text.reads(next, "CHECK") {
+        next += 2
+        while text.depth[next] > 1 { next += 1 }
+        return (first, text.next_rule(next + 1))
+    }
+    if text.reads(next, "NOT") { return (first, text.next_rule(next + 1)) }
+    if ([",", ")", "CONSTRAINT", "DEFAULT", "COLLATE", "GENERATED", "AS"].any { word => text.reads(next, word) }) { return (first, next) }
+    fail Refused { reason: "the constraint ${name.text} cannot be dropped. Only a CHECK or a NOT NULL can" }
+}

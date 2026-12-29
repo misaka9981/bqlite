@@ -29,6 +29,7 @@ test "WITH gives names to queries, and each one can use the names before it" {
             ("WITH a AS (SELECT 1 AS x) SELECT x, (WITH a AS (SELECT 2 AS x) SELECT x FROM a) FROM a", "1|2"),
             ("SELECT name, (WITH own AS (SELECT * FROM pets WHERE owner = id) SELECT count(*) FROM own) FROM people", "Ann|2 Bob|0 Cy|0"),
             ("SELECT * FROM (WITH a AS (SELECT 1) SELECT * FROM a UNION ALL SELECT * FROM a)", "1 1"),
+            ("WITH a AS (SELECT people.name COLLATE nocase FROM people) SELECT name FROM a", "Ann Bob Cy"),
             // Nobody reads the wrong name, so nobody finds out.
             ("WITH a AS (SELECT * FROM nowhere) SELECT 1", "1"),
             ("WITH a AS (SELECT * FROM a) SELECT * FROM a", "circular reference: a"),

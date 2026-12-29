@@ -48,7 +48,7 @@ FREE = 1000000
 CONFLICT = "Please try again"
 # What the changes must do sometimes. See `History.count`.
 KINDS = ("RETURNING shows a row", "RETURNING has a query", "a statement without BEGIN has RETURNING", "RETURNING shows nothing, because the statement fails", "DO NOTHING skips a row", "DO UPDATE changes a row",
-         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped")
+         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped", "ALTER TABLE changes a table")
 
 
 class Step:
@@ -114,7 +114,9 @@ class Step:
         """What is different in SQLite, or an empty text."""
         sql = self.for_sqlite(self.free_rowid(db), db)
         lines, error = self.answer_of(db, sql)
-        same = lines == self.rows and bool(error) == bool(self.error) and self.error.replace("there is no table ", "no such table: ").startswith(error)
+        said = re.sub("there is no (table|column|constraint) ", r"no such \1: ", self.error)
+        said = re.sub(r"^the (constraint \w+) exists already", r"\1 already exists", said)
+        same = lines == self.rows and bool(error) == bool(self.error) and said.startswith(error.replace('"', ""))
         return "" if same else f"{sql}\n    bqlite:  {self.rows} {self.error}\n    sqlite3: {lines} {error}"
 
     def free_rowid(self, db):
@@ -343,6 +345,7 @@ class Generator:
 
     def change_list(self):
         return Step(self.rng.choice(["CREATE INDEX IF NOT EXISTS extra ON c(b, p)", "CREATE INDEX IF NOT EXISTS extra ON k(x)", "DROP INDEX IF EXISTS extra", "CREATE TABLE IF NOT EXISTS more(x)", "DROP TABLE IF EXISTS more", "ANALYZE", "ANALYZE",
+                                     "ALTER TABLE more ADD y DEFAULT 5", "ALTER TABLE k ADD CONSTRAINT always CHECK (rowid IS NOT 'x')", "ALTER TABLE k DROP CONSTRAINT always", "ALTER TABLE k ADD wide DEFAULT 5", "ALTER TABLE k DROP wide",
                                      f"CREATE VIEW IF NOT EXISTS changing AS SELECT id, a FROM p WHERE a > {self.number()}", "CREATE VIEW IF NOT EXISTS changing(r) AS SELECT rowid FROM k", "DROP VIEW IF EXISTS changing"]))
 
 
@@ -386,6 +389,7 @@ class History:
         self.seen["a WITH reads its own name"] += "UNION SELECT" in step.sql and not step.error
         self.seen["a WITH before a change"] += step.sql.startswith("WITH") and "FROM w)" in step.sql and " SELECT * FROM w" not in step.sql and not step.error
         self.seen["a view is created or dropped"] += " VIEW " in step.sql and not step.error
+        self.seen["ALTER TABLE changes a table"] += "ALTER" in step.sql and not step.error
         if " RETURNING " not in step.sql:
             return
         shown = [line.split("|")[1] for line in step.rows if line.startswith("new|")]

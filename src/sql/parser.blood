@@ -13,6 +13,8 @@ struct Parser {
     height: u64,
     /// The names after FROM, and those after IN without parentheses. WITH counts them. See `CommonTable.uses`.
     read: Vec<str>,
+    /// Whether this is a trigger of sqlite3. Only there RAISE has a meaning.
+    in_trigger: bool,
 }
 
 // Functions that call themselves for each level fill the stack if a tree is too deep, so both of these are limited.
@@ -68,21 +70,25 @@ const INFIX: [Infix; 20] = [
     Infix { symbol: "||", op: .Concat, strength: 9 },
 ]
 
+fn Parser.new(sql: str, move tokens: Vec<Token>) -> Parser { Parser { sql, tokens, at: 0, open: 0, height: 0, read: [], in_trigger: false } }
+
 /// Reads one statement. `None` if the text holds only spaces and comments.
 /// To read a text with several statements, use `split_statements` and `parse_tokens`.
-pub fn parse(sql: str) -> Option<Statement> fails { Refused } {
+pub fn parse(sql: str) -> Option<Statement> fails { Refused } { parse_tokens(sql, all_tokens(sql))? }
+
+fn all_tokens(sql: str) -> Vec<Token> {
     let tokens: Vec<Token> = []
     loop {
         let token = next_token(sql, if tokens.is_empty() { 0 } else { tokens[tokens.len() - 1].to })
         tokens.push(token)
-        if token.kind == .End { return parse_tokens(sql, tokens)? }
+        if token.kind == .End { return tokens }
     }
 }
 
 /// `parse` for a statement whose tokens are known. `sql` is only the text of this statement.
 pub fn parse_tokens(sql: str, move tokens: Vec<Token>) -> Option<Statement> fails { Refused } {
     for token in tokens { if token.kind == .Wrong || token.kind == .Unclosed { fail token.wrong(sql) } }
-    let p = Parser { sql, tokens: move tokens, at: 0, open: 0, height: 0, read: [] }
+    let p = Parser.new(sql, move tokens)
     while p.take(";") {}
     if p.next().kind == .End { return .None }
     let statement = p.statement()?
@@ -135,12 +141,17 @@ fn Parser.name(mut p: Parser) -> Name fails { Refused } {
     let token = p.next()
     if !p.is_name(token) { fail p.expected("a name") }
     p.at += 1
-    let written = p.sql[token.from..token.to]
-    if token.kind == .Word { return Name { text: written.clone(), quotes: .None, at: token.from } }
+    let quotes: Quotes = if token.kind == .Word { .None } else if p.sql[token.from..].starts_with("\"") { .Double } else { .Other }
+    Name { text: token.name(p.sql), quotes, at: token.from }
+}
+
+/// The name that the token is, without quotes.
+fn Token.name(token: Token, sql: view str) -> str {
+    let written = sql[token.from..token.to]
+    if token.kind == .Word { return written.clone() }
     let mark = written[..1]
     let inside = written[1..written.len() - 1].clone()
-    let text = if mark == "[" { inside } else { inside.replace("$mark$mark", mark) }
-    Name { text, quotes: if mark == "\"" { .Double } else { .Other }, at: token.from }
+    if mark == "[" { inside } else { inside.replace("$mark$mark", mark) }
 }
 
 /// Whether the next token can be a name in a place where the words of a join cannot: an alias without AS, or a type.
@@ -288,7 +299,8 @@ fn Parser.comparison(mut p: Parser, move value: Expr) -> Expr fails { Refused } 
 /// Reads what comes after `value IN`.
 fn Parser.members(mut p: Parser, move value: Expr) -> Expr fails { Refused } {
     if !p.sees("(") {
-        let name = p.table_name()?
+        // sqlite3 3.54 does not find the name here when the table gets another one. Without a position, bqlite does not find it either.
+        let name = Name { at: 0, ..p.table_name()? }
         if p.sees("(") { fail p.unsupported("functions that give a table") }
         p.read.push(name.text.clone())
         let all = Query { distinct: false, columns: [.All], from: .Some(From { first: .Table { name, alias: .None, indexing: .Any }, joins: [] }), where: .None, group_by: [], having: .None }
@@ -354,7 +366,10 @@ fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
         p.expect(")")?
         return .Exists(select)
     }
-    if p.sees("RAISE") { fail p.unsupported("RAISE") }
+    if p.sees("RAISE") {
+        if !p.in_trigger { fail p.unsupported("RAISE") }
+        return p.raise()?
+    }
     for clock in ["CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"] {
         if p.sees(clock) { return .Function { name: p.name()?, distinct: false, arguments: [] } }
     }
@@ -366,6 +381,15 @@ fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
     let column = p.name()?
     if p.sees(".") { fail p.unsupported("a database name before a table name") }
     .Column { table: .Some(name), name: column }
+}
+
+/// `RAISE(IGNORE)` or `RAISE(ABORT, message)`, as a function of the message.
+fn Parser.raise(mut p: Parser) -> Expr fails { Refused } {
+    let name = p.name()?
+    p.expect("(")?
+    let arguments: Vec<Expr> = if p.action()? == .Ignore { [] } else { p.expect(",")?; [p.expression()?] }
+    p.expect(")")?
+    .Function { name, distinct: false, arguments }
 }
 
 /// Reads what comes after a minus sign.
@@ -696,7 +720,7 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
     if p.take("DELETE") { return .Delete(p.delete()?) }
     if p.take("CREATE") { return p.create()? }
     if p.take("DROP") { return p.drop()? }
-    if p.sees("ALTER") && (p.sees_second("TYPE") || p.sees_second("DOMAIN")) { return p.alter_type()? }
+    if p.take("ALTER") { return if p.take("TABLE") { p.alter_table()? } else { p.alter_type()? } }
     if p.take("BEGIN") {
         let mode: BeginMode = if p.take("IMMEDIATE") {
             .Immediate
@@ -735,7 +759,7 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
     }
     if p.take("PRAGMA") { return p.pragma()? }
     if p.take("ANALYZE") { return .Analyze(if p.is_name(p.next()) { .Some(p.table_name()?) } else { .None }) }
-    for word in ["ALTER", "ATTACH", "DETACH", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
+    for word in ["ATTACH", "DETACH", "REINDEX", "RELEASE", "SAVEPOINT", "VACUUM"] {
         if p.sees(word) { fail p.unsupported(word) }
     }
     fail p.expected("a statement such as SELECT")
@@ -969,10 +993,77 @@ fn Parser.create_domain(mut p: Parser) -> CreateDomain fails { Refused } {
     domain
 }
 
-/// Reads `ALTER TYPE name ADD VALUE label`.
+/// Reads ALTER TABLE from the name of the table.
+fn Parser.alter_table(mut p: Parser) -> Statement fails { Refused } {
+    let name = p.table_name()?
+    let change: TableChange = if p.take("RENAME") {
+        if p.take("TO") {
+            .RenameTo(p.name()?)
+        } else {
+            let from = p.after_column()?
+            p.expect("TO")?
+            .RenameColumn { from, to: p.name()? }
+        }
+    } else if p.take("ADD") {
+        let first = p.at
+        if p.sees("CONSTRAINT") || p.sees("CHECK") {
+            let label: Option<str> = if p.take("CONSTRAINT") { .Some(p.name()?.text.clone()) } else { .None }
+            p.expect("CHECK")?
+            let check = p.check(label)?
+            let _ = p.on_conflict()?
+            .AddCheck { check, sql: p.rest_since(first) }
+        } else {
+            let _ = p.take("COLUMN")
+            first = p.at
+            .AddColumn { column: p.column_def()?, sql: p.rest_since(first) }
+        }
+    } else if p.take("DROP") {
+        if p.take("CONSTRAINT") { .DropConstraint(p.name()?) } else { .DropColumn(p.after_column()?) }
+    } else {
+        p.expect("ALTER")?
+        let column = p.after_column()?
+        let sets = p.take("SET")
+        if !sets { p.expect("DROP")? }
+        let first = p.at
+        p.expect("NOT")?
+        p.expect("NULL")?
+        if sets {
+            let _ = p.on_conflict()?
+            .SetNotNull { column, sql: p.rest_since(first) }
+        } else { .DropNotNull(column) }
+    }
+    .AlterTable { name, change }
+}
+
+/// The name of a column. The word COLUMN before it changes nothing.
+fn Parser.after_column(mut p: Parser) -> Name fails { Refused } {
+    let _ = p.take("COLUMN")
+    p.name()?
+}
+
+/// The SQL text from this token to the end of the statement, with comments, as SQLite stores it. Only a last comment with `--` goes,
+/// because the text gets a new end.
+fn Parser.rest_since(p: Parser, first: u64) -> str {
+    let end = p.next().from
+    let at = p.tokens[p.at - 1].to
+    while at < end {
+        let rest = p.sql[at..end]
+        if rest.starts_with("--") {
+            let length = rest.find("\n") ?? rest.len()
+            if std.text.trim(rest[length..]).is_empty() { end = at } else { at += length }
+        } else if rest.starts_with("/*") {
+            at += (rest.find("*/") ?? rest.len() - 2) + 2
+        } else {
+            at += 1
+        }
+    }
+    std.text.trim_end(p.sql[p.tokens[first].from..end]).clone()
+}
+
+/// Reads `ALTER TYPE name ADD VALUE label` from the word TYPE.
 fn Parser.alter_type(mut p: Parser) -> Statement fails { Refused } {
-    if p.sees_second("DOMAIN") { fail p.unsupported("ALTER DOMAIN") }
-    p.at += 2
+    if p.sees("DOMAIN") { fail p.unsupported("ALTER DOMAIN") }
+    if !p.take("TYPE") { fail p.expected("TABLE or TYPE") }
     let name = p.table_name()?
     if !p.take("ADD") { fail p.unsupported("ALTER TYPE without ADD VALUE") }
     p.expect("VALUE")?
@@ -1164,10 +1255,10 @@ fn Parser.foreign_action(mut p: Parser) -> ForeignAction fails { Refused } {
     .SetDefault
 }
 
-fn Parser.sees_table_constraint(p: Parser) -> bool {
-    for word in ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"] { if p.sees(word) { return true } }
-    false
-}
+fn Parser.sees_table_constraint(p: Parser) -> bool { p.next().starts_table_constraint(p.sql) }
+
+/// Whether a rule for the whole table starts here, and not one more column.
+fn Token.starts_table_constraint(token: Token, sql: [u8]) -> bool { ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"].any { word => token.reads(sql, word) } }
 
 /// Reads the constraints at the end of a table. The commas between them may be missing, as in SQLite.
 fn Parser.table_constraints(mut p: Parser, mut constraints: Vec<TableConstraint>) fails { Refused } {
@@ -1230,4 +1321,37 @@ fn Parser.create_index(mut p: Parser, unique: bool) -> CreateIndex fails { Refus
     let where = p.where()?
     let sql = "CREATE ${if unique { "UNIQUE " } else { "" }}INDEX ${p.text_up_to_next(first)}"
     CreateIndex { name, table, unique, if_not_exists, columns, where, sql }
+}
+
+// --- Triggers of sqlite3 ---
+
+/// Reads the CREATE TRIGGER of a file.
+fn parse_trigger(sql: str) -> CreateTrigger fails { Refused } {
+    let p = Parser.new(sql, all_tokens(sql))
+    p.in_trigger = true
+    p.expect("CREATE")?
+    p.expect("TRIGGER")?
+    let _ = p.if_not_exists()?
+    let _ = p.table_name()?
+    if p.take("INSTEAD") { p.expect("OF")? } else { let _ = p.take("BEFORE") || p.take("AFTER") }
+    let (inserts, deletes) = (p.take("INSERT"), p.take("DELETE"))
+    let columns: Vec<Name> = []
+    if !inserts && !deletes {
+        p.expect("UPDATE")?
+        if p.take("OF") {
+            columns.push(p.name()?)
+            while p.take(",") { columns.push(p.name()?) }
+        }
+    }
+    p.expect("ON")?
+    let table = p.table_name()?
+    if p.take("FOR") { p.expect("EACH")?; p.expect("ROW")? }
+    let when: Option<Expr> = if p.take("WHEN") { .Some(p.expression()?) } else { .None }
+    p.expect("BEGIN")?
+    let steps: Vec<Statement> = []
+    while !p.take("END") {
+        steps.push(p.statement()?)
+        p.expect(";")?
+    }
+    CreateTrigger { table, has_old: !inserts, has_new: !deletes, columns, when, steps }
 }

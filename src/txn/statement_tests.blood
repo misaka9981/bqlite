@@ -462,3 +462,34 @@ test "a row of RETURNING that somebody saw survives a power loss" {
         assert silent > 30
     }
 }
+
+test "after a power loss, an ALTER TABLE happened completely or not at all" {
+    // 200 rows on several pages, with an index.
+    let make = "CREATE TABLE t(a, long, c); CREATE INDEX i ON t(c); CREATE VIEW v AS SELECT c FROM t; WITH n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT i, i || '${std.text.repeat("long ", 40)}', i % 10 FROM n;"
+    for (change, look, before, after) in [
+        ("DROP COLUMN long", "SELECT sql FROM sqlite_master WHERE name = 't'; SELECT sum(rowid * a), sum(c) FROM t NOT INDEXED; SELECT count(*) FROM v WHERE c = 7;", "CREATE TABLE t(a, long, c)\n2686700|900\n20\n", "CREATE TABLE t(a, c)\n2686700|900\n20\n"),
+        ("RENAME TO \"new name\"", "SELECT sql FROM sqlite_master WHERE type <> 'table'; SELECT count(*) FROM v WHERE c = 7;", "CREATE INDEX i ON t(c)\nCREATE VIEW v AS SELECT c FROM t\n20\n", "CREATE INDEX i ON \"new name\"(c)\nCREATE VIEW v AS SELECT c FROM \"new name\"\n20\n"),
+    ] {
+        for has_log in [false, true] {
+            let (finished, step, lost): (bool, u64, u64) = (false, 1, 0)
+            // With each step, the power goes off one write or sync later.
+            while !finished {
+                for seed in 0..4u64 {
+                    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+                        make_visits(has_log)?.close()
+                        assert typed_lines(SCHOOL, ["DROP TABLE visits;", make.clone()]) == ""
+                        let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
+                        let answer = typed_lines(SCHOOL, ["ALTER TABLE t $change;"])
+                        let _ = std.sim.Disk.run(.CutCrash { seed })?
+                        let left = typed_lines(SCHOOL, [look.clone()])
+                        if left == before { lost += 1 } else { assert left == after }
+                        if answer.is_empty() { assert left == after; finished = true }
+                    }
+                }
+                step += 1
+            }
+            dbg("$change, with a log: $has_log, steps: $step, old state after the power loss: $lost")
+            assert lost > 10
+        }
+    }
+}

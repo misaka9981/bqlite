@@ -79,9 +79,11 @@ pub struct Planner {
     keeps_rows: bool,
     /// How many calls of `bind_other` are open, one inside the other.
     binds: u64,
+    /// ALTER TABLE plans the statements of the file only to find names in them. See search.blood.
+    search: Search,
 }
 
-pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true, binds: 0 } }
+pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true, binds: 0, search: Search.off() } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
 pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
@@ -114,6 +116,7 @@ pub fn Planner.query_for(mut p: Planner, select: Select, wanted: Vec<Option<Enum
         p.names.truncate(before)
         return p.query_for(select, types)?
     }
+    if p.search.is_on { p.search_unread(before)? }
     if !select.rest.is_empty() && !select.order_by.is_empty() { plan = plan.sort(keys_after(select.rest[0].op, select.order_by, matches, parts)?, names.len(), commas(select.order_by)) }
     if select.limit is .Some(limit) { plan = p.limited(move plan, limit)? }
     p.names.truncate(before)
@@ -128,7 +131,7 @@ fn Planner.combined(mut p: Planner, first: SelectPart, rest: Vec<Compound>, orde
     let QueryPart { plan, columns, names, matches, outer } = p.part(first, order_by, alone, limit, wanted)?
     let parts: Vec<Vec<Bound>> = [columns]
     for next in rest {
-        let QueryPart { plan: right, columns, matches: more, outer: also, .. } = p.part(next.part, order_by, false, .None, wanted)?
+        let QueryPart { plan: right, columns, matches: more, outer: also, .. } = if p.search.is_on { p.part(next.part, without_matches(order_by, matches), false, .None, wanted)? } else { p.part(next.part, order_by, false, .None, wanted)? }
         if columns.len() != names.len() { fail other_width(next.op, names.len(), columns.len()) }
         parts.push(columns)
         for i in 0..matches.len() { if matches[i].is_none() { matches[i] = more[i] } }
@@ -309,6 +312,9 @@ fn Planner.bind_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, al
     let steps = p.steps_of(query.from, query.where, false)?
     let used_by_rows = p.scopes[top].used.len()
     let results = expand(query.columns, p.scopes[top].tables)?
+    // As in SQLite, a query around this one knows the column `a COLLATE nocase` as `a`.
+    if top > 0 { for result in mut results { if result.alias.is_none() && inner_name(result.value) is .Some(name) { result.name = name } } }
+    if p.search.is_on { p.note_stars(query.columns) }
 
     let calls: Vec<Expr> = []
     for result in results { result.value.push_aggregates(mut calls) }
@@ -397,6 +403,7 @@ fn From.has_one_source(from: From) -> bool { from.joins.is_empty() && (if from.f
 
 /// The operators for a query, while its scope is still open. `limit` is only for estimates.
 fn Planner.operators(mut p: Planner, move bound: BoundQuery, limit: Option<f64>) -> Operator fails { Refused } {
+    if p.search.is_on { return Operator.values(p.end(), []) }
     let BoundQuery { steps, groups, having, used_by_calls, distinct, columns, formulas, collations, keys, text, group_by, order_text, .. } = move bound
     let top = p.scopes.len() - 1
     let width = columns.len()
@@ -475,7 +482,7 @@ fn Planner.groups(mut p: Planner, group_by: Vec<Expr>, results: Vec<ResultItem>,
         if i == in_results { p.scopes[top].aliases = aliases.clone() }
         let call = calls[i]
         let text = "$call"
-        if (bounds.view_of().any { known => known.0 == text }) { continue }
+        if !p.search.is_on && (bounds.view_of().any { known => known.0 == text }) { continue }
         let .Function { name, distinct, arguments } = call else { continue }
         let word = std.text.ascii_lower_str(name.text)
         let function = aggregate_named(word, arguments.len())?
@@ -612,6 +619,14 @@ fn expand(columns: Vec<ResultColumn>, tables: Vec<ScopeTable>) -> Vec<ResultItem
     results
 }
 
+fn inner_name(expr: Expr) -> Option<str> {
+    match expr {
+        .Column { name, .. } => .Some(name.text.clone()),
+        .Collate { value, .. } => inner_name(value),
+        _ => .None,
+    }
+}
+
 /// With these quotes, a name has no other meaning.
 fn exact_name(text: str) -> Name { Name { text: text.clone(), quotes: .Other, at: 0 } }
 
@@ -635,9 +650,10 @@ fn number_of_column(term: Expr, clause: str, width: u64) -> Option<u64> fails { 
 fn Planner.same_column(mut p: Planner, term: Expr, columns: Vec<Bound>) -> Option<u64> {
     if term is .Collate { value, .. } { return p.same_column(value, columns) }
     let open = p.scopes.len()
-    let (names, views) = (p.names.clone(), p.views.len())
-    let bound = try { p.bind(term)? } catch { Refused { .. } => { p.scopes.truncate(open); p.names = names; p.views.truncate(views); return .None } }
+    let (names, views, noted) = (p.names.clone(), p.views.len(), p.search.count())
+    let bound = try { p.bind(term)? } catch { Refused { .. } => { p.scopes.truncate(open); p.names = names; p.views.truncate(views); p.search.forget(noted); return .None } }
     for i in 0..columns.len() { if columns[i].formula == bound.formula { return .Some(i) } }
+    p.search.forget(noted)
     .None
 }
 

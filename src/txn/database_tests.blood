@@ -115,10 +115,14 @@ test "a commit in between is a conflict only if it touches something that was re
         ("WITH a(i) AS (SELECT 1 UNION ALL SELECT i + 4 FROM a JOIN people ON id = i) SELECT * FROM a", "INSERT INTO people VALUES (13, 'Dan', 1)", "had read row 13"),
         ("WITH a(i) AS (SELECT 1 UNION ALL SELECT i + 4 FROM a JOIN people ON id = i) SELECT * FROM a", "INSERT INTO people VALUES (12, 'Dan', 1)", ""),
         ("SELECT * FROM people WHERE id = 1", "DROP VIEW adults", "read the list of tables"),
-        ("CREATE VIEW more AS SELECT 1", "INSERT INTO people(name) VALUES ('Eve')", "creates or drops a table"),
+        ("CREATE VIEW more AS SELECT 1", "INSERT INTO people(name) VALUES ('Eve')", "creates, changes, or drops a table"),
         // Every statement reads the list of tables.
         ("SELECT 1", "CREATE TABLE more(x)", "read the list of tables"),
-        ("CREATE TABLE more(x)", "INSERT INTO people(name) VALUES ('Eve')", "creates or drops a table"),
+        ("CREATE TABLE more(x)", "INSERT INTO people(name) VALUES ('Eve')", "creates, changes, or drops a table"),
+        ("SELECT 1", "ALTER TABLE people RENAME name TO full_name", "changed, or dropped a table or an index, and every statement of this transaction had read the list of tables"),
+        ("ALTER TABLE people ADD more DEFAULT 5", "INSERT INTO people(name) VALUES ('Eve')", "creates, changes, or drops a table"),
+        ("ALTER TABLE people DROP COLUMN name", "UPDATE people SET age = 1 WHERE id = 1", "creates, changes, or drops a table"),
+        ("ALTER TABLE people RENAME TO staff", "ALTER TABLE people RENAME name TO full_name", "creates, changes, or drops a table"),
     ]
     for (from_a, from_b, wanted) in cases {
         let reason = provide { std.sys.MemFs } { meet(from_a, from_b)? }

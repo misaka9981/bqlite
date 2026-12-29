@@ -178,10 +178,23 @@ fn plain_value(e: Expr) -> Option<Value> {
     }
 }
 
-/// The default, if it is a plain value. Only such a default can stand in for a value that is missing in the file.
+/// The value of a DEFAULT that is the same for every row, as SQLite sees it. `1 + 1` is not such a value.
+fn constant_value(e: Expr) -> Option<Value> {
+    match e {
+        .Literal { value, .. } => .Some(value.clone()),
+        // The words `true` and `false` in parentheses.
+        .Column { table: .None, name } => if truth_word(name) is .Some(truth) { .Some(.Integer(if truth { 1 } else { 0 })) } else { .None },
+        .Unary { op: .Plus, operand } => constant_value(operand),
+        .Unary { op: .Negate, operand } => .Some(if constant_value(operand)? is .Real(r) { .Real(-r) } else { arithmetic(.Subtract, .Integer(0), constant_value(operand)?) }),
+        .Cast { value, type_name } => try { .Some(cast(constant_value(value)?, affinity_of(type_name))?) } catch { Refused { .. } => .None },
+        _ => .None,
+    }
+}
+
+/// The default, if it is constant. Only such a default can stand in for a value that is missing in the file.
 pub fn Column.plain_default(column: Column) -> Option<Value> {
     let .Some(e) = column.default else { return .Some(.Null) }
-    let .Some(v) = plain_value(e) else { return .None }
+    let .Some(v) = constant_value(e) else { return .None }
     .Some(column.affinity.convert(v))
 }
 

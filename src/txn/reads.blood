@@ -13,7 +13,7 @@ namespace bqlite
 /// What a transaction read, in all trees.
 pub struct Reads {
     trees: Vec<TreeReads>,
-    /// A transaction that creates or drops a table or an index counts as one that read everything. Its new trees got pages
+    /// A transaction that creates, changes, or drops a table or an index counts as one that read everything. Its new trees got pages
     /// that a commit in between could have taken too, so its changes cannot be made again on newer pages.
     all: bool,
 }

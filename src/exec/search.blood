@@ -1,0 +1,325 @@
+namespace bqlite
+
+// Where the CREATE statements of a file use a name.
+//
+// ALTER TABLE changes a name only where it means the table or the column, and every other byte of the text stays. But the same word
+// can mean a column of two tables, an alias, a table of WITH, or a text in quotes. Only the planner knows. So each statement of the
+// file is planned as if it would run, and `Planner.search` notes the positions of the names that the planner finds. Nothing runs, so a
+// function that bqlite does not have, or a table that it cannot read, does not matter here.
+
+/// What to look for, and where it was.
+pub struct Search {
+    is_on: bool,
+    table: str,
+    /// A column of the table. `None` looks for the name of the table itself.
+    column: Option<str>,
+    /// Whether the column is the INTEGER PRIMARY KEY. Then the name rowid means it too.
+    is_rowid: bool,
+    /// The positions of the names in the text. Some come more than once, because the planner can read a part again.
+    found: Vec<u64>,
+    /// The positions of names in double quotes that are texts, because no column has this name.
+    texts: Vec<u64>,
+    /// Whether there are no such texts.
+    is_strict: bool,
+    /// Rows that can only be used with their name before the column: NEW and OLD in a trigger, and `excluded` after ON CONFLICT.
+    rows: Vec<ScopeTable>,
+    /// The positions of the tables of WITH that a query read.
+    read: Vec<u64>,
+}
+
+/// The positions in one statement.
+struct Found { found: Vec<u64>, texts: Vec<u64> }
+
+/// A statement of the file.
+enum Stored { Table(CreateTable), Index(CreateIndex), View(CreateView), Trigger(CreateTrigger) }
+
+pub fn Search.off() -> Search { Search { is_on: false, table: "", column: .None, is_rowid: false, found: [], texts: [], is_strict: false, rows: [], read: [] } }
+
+fn Search.new(table: str, column: Option<str>) -> Search { Search { is_on: true, table: table.clone(), column: column.clone(), ..Search.off() } }
+
+fn Search.is_table(search: Search, name: str) -> bool { std.text.eq_ignore_ascii_case(search.table, name) }
+
+fn Search.is_column(search: Search, name: str) -> bool { search.column is .Some(wanted) && std.text.eq_ignore_ascii_case(wanted, name) }
+
+/// How much was noted so far. `forget` goes back to this.
+fn Search.count(search: Search) -> (u64, u64) { (search.found.len(), search.texts.len()) }
+
+fn Search.forget(mut search: Search, count: (u64, u64)) {
+    search.found.truncate(count.0)
+    search.texts.truncate(count.1)
+}
+
+// --- All statements ---
+
+/// Reads every statement of the file, and returns the positions in each one. If one does not make sense, ALTER TABLE is refused, as in
+/// SQLite. `when` is for this error.
+fn Planner.search_all(mut p: Planner, search: Search, when: str) -> Vec<Found> fails { Refused } {
+    let all: Vec<Found> = []
+    for i in 0..p.catalog.list.len() {
+        let listed = p.catalog.list[i].clone()
+        p.search = search.clone()
+        // As in sqlite3 3.54. Its reason is a different one for the two groups.
+        if listed.kind == "view" || listed.kind == "trigger" { p.search.is_strict = false }
+        // An index of a UNIQUE has no text.
+        if !listed.sql.is_empty() && listed.statement(search)? is .Some(statement) {
+            try { p.search_in(statement)? } catch { Refused { reason } => fail Refused { reason: "error in ${listed.kind} ${listed.name}$when: $reason" } }
+        }
+        all.push(Found { found: each_once(p.search.found), texts: each_once(p.search.texts) })
+    }
+    p.search = Search.off()
+    all
+}
+
+fn each_once(places: Vec<u64>) -> Vec<u64> {
+    let once: Vec<u64> = []
+    for at in places { if !once.contains(at) { once.push(at) } }
+    once
+}
+
+/// `None` if bqlite cannot read it and it does not use the name.
+fn Listed.statement(listed: Listed, search: Search) -> Option<Stored> fails { Refused } {
+    try {
+        if listed.kind == "trigger" { return .Some(.Trigger(parse_trigger(listed.sql)?)) }
+        match parse(listed.sql)? {
+            .Some(.CreateTable(create)) => return .Some(.Table(create)),
+            .Some(.CreateIndex(create)) => return .Some(.Index(create)),
+            .Some(.CreateView(create)) => return .Some(.View(create)),
+            _ => fail Refused { reason: "this is no CREATE statement" },
+        }
+    } catch {
+        Refused { reason } => {
+            if search.may_be_in(listed.sql) { fail Refused { reason: "bqlite cannot read the ${listed.kind} ${listed.name}, so it does not know what a name there means: $reason. Use sqlite3 for this ALTER TABLE" } }
+            return .None
+        }
+    }
+}
+
+/// Whether a text that nobody can read has a word that ALTER TABLE could have to change.
+fn Search.may_be_in(search: Search, sql: str) -> bool {
+    all_tokens(sql).any { token =>
+        let is_name = token.kind == .Word || token.kind == .QuotedName || token.kind == .Text
+        let in_double_quotes = token.kind == .QuotedName && sql.byte(token.from) == '"'
+        is_name && (if search.column.is_some() { search.is_column(token.name(sql)) || in_double_quotes } else { search.is_table(token.name(sql)) })
+    }
+}
+
+fn Planner.search_in(mut p: Planner, statement: Stored) fails { Refused } {
+    p.scopes = []
+    match statement {
+        .Table(create) => p.search_table(create)?,
+        .Index(create) => p.search_index(create)?,
+        .View(create) => { let _ = p.query(create.select)? }
+        .Trigger(trigger) => p.search_trigger(trigger)?,
+    }
+}
+
+fn Planner.search_table(mut p: Planner, create: CreateTable) fails { Refused } {
+    let table = create.scope_table(create.name.text, 0)
+    if p.search.is_table(create.name.text) {
+        table.is_wanted = true
+        p.note_table(create.name)
+        for def in create.columns { p.note_column(def.name) }
+        for constraint in create.constraints {
+            match constraint {
+                .PrimaryKey { columns, .. } | .Unique { columns, .. } => for key in columns { p.note_column(key.column) },
+                .ForeignKey { columns, .. } => for name in columns { p.note_column(name) },
+                .Check(_) => {}
+            }
+        }
+    }
+    for rule in create.foreign_keys() {
+        if !p.search.is_table(rule.references.table.text) { continue }
+        p.note_table(rule.references.table)
+        for name in rule.references.columns { p.note_column(name) }
+    }
+    p.scopes = [scope_with(table)]
+    for def in create.columns {
+        for constraint in def.constraints {
+            match constraint {
+                .Check(check) => { let _ = p.bind_truth(check.condition)? }
+                .Generated { value, .. } => { let _ = p.bind(value)? }
+                _ => {}
+            }
+        }
+    }
+    for constraint in create.constraints { if constraint is .Check(check) { let _ = p.bind_truth(check.condition)? } }
+}
+
+fn Planner.search_index(mut p: Planner, create: CreateIndex) fails { Refused } {
+    let table = p.create_of(create.table.text)?.scope_table(create.table.text, 0)
+    for part in create.columns { if table.find(part.column.text).is_none() { fail Refused { reason: "there is no column ${part.column.text}" } } }
+    if p.search.is_table(create.table.text) {
+        table.is_wanted = true
+        p.note_table(create.table)
+        for part in create.columns { p.note_column(part.column) }
+    }
+    p.scopes = [scope_with(table)]
+    if create.where is .Some(condition) { let _ = p.bind_truth(condition)? }
+}
+
+// --- Triggers ---
+
+fn Planner.search_trigger(mut p: Planner, trigger: CreateTrigger) fails { Refused } {
+    let table = p.open_changed(trigger.table, .Any)?
+    if table.is_wanted { for name in trigger.columns { p.note_column(name) } }
+    p.search.rows = []
+    if trigger.has_old { p.add_row("old", table) }
+    if trigger.has_new { p.add_row("new", table) }
+    // WHEN sees only these rows.
+    p.scopes = [Scope.new(0)]
+    if trigger.when is .Some(condition) { let _ = p.bind_truth(condition)? }
+    for step in trigger.steps { p.search_step(step)? }
+}
+
+/// One statement of a trigger.
+fn Planner.search_step(mut p: Planner, step: Statement) fails { Refused } {
+    let outside = p.scopes.len()
+    match step {
+        .Select(select) => { let _ = p.query(select)? }
+        .Insert(insert) => {
+            if insert.rows is .Some(select) { let _ = p.query(select)? }
+            let table = p.open_changed(insert.table, .Any)?
+            if table.is_wanted { for name in insert.columns { p.note_column(name) } }
+            p.add_row("excluded", table)
+            for clause in insert.conflicts {
+                let _ = p.bind_all(clause.target)?
+                if clause.where is .Some(condition) { let _ = p.bind_truth(condition)? }
+                if clause.update is .Some(update) { p.search_change(table, update.set, update.where)? }
+            }
+            p.search.rows.truncate(p.search.rows.len() - 1)
+        }
+        .Update(update) => {
+            // sqlite3 3.54 does not know a name after AS here.
+            let table = p.open_changed(update.table, update.indexing)?
+            p.search_change(table, update.set, update.where)?
+        }
+        .Delete(delete) => {
+            let table = p.open_changed(delete.table, delete.indexing)?
+            p.search_change(table, [], delete.where)?
+        }
+        _ => fail Refused { reason: "a trigger cannot have the statement $step" },
+    }
+    p.scopes.truncate(outside)
+}
+
+/// SET and WHERE, while the scope of the table is open.
+fn Planner.search_change(mut p: Planner, table: ScopeTable, set: Vec<Assignment>, where: Option<Expr>) fails { Refused } {
+    for assignment in set {
+        if table.is_wanted { p.note_column(assignment.column) }
+        let _ = p.bind(assignment.value)?
+    }
+    if where is .Some(condition) { let _ = p.bind_truth(condition)? }
+}
+
+/// Opens a scope with the table or view that a statement changes, and returns it.
+fn Planner.open_changed(mut p: Planner, name: Name, indexing: Indexing) -> ScopeTable fails { Refused } {
+    p.open_scope()?
+    let _ = p.source(.Table { name: name.clone(), alias: .None, indexing: indexing.clone() }, false)?
+    p.scopes[p.scopes.len() - 1].tables[0].clone()
+}
+
+fn Planner.add_row(mut p: Planner, name: str, table: ScopeTable) {
+    // When the table gets another name, NEW and the others keep theirs.
+    p.search.rows.push(ScopeTable { name: name.clone(), is_wanted: table.is_wanted && p.search.column.is_some(), ..table.clone() })
+}
+
+// --- What the planner asks ---
+
+/// `Planner.table` for a search. It needs only the names of the columns.
+fn Planner.table_to_search(mut p: Planner, name: Name, alias: Option<Name>, indexing: Indexing) -> JoinStep fails { Refused } {
+    let top = p.scopes.len() - 1
+    let first = p.end()
+    let table = p.create_of(name.text)?.scope_table(if alias is .Some(other) { other.text } else { name.text }, first)
+    if indexing is .By(wanted) && !(p.catalog.find_listed("index", wanted.text) is .Some(index) && std.text.eq_ignore_ascii_case(index.table, name.text)) { fail Refused { reason: "the table ${name.text} has no index ${wanted.text}" } }
+    if p.search.is_table(name.text) {
+        p.note_table(name)
+        // With an alias, no other name in the query is the one of the table.
+        table.is_wanted = alias.is_none() || p.search.column.is_some()
+    }
+    p.scopes[top].end = first + table.columns.len() + 1
+    p.scopes[top].tables.push(table)
+    JoinStep { kind: .Inner, source: .Rows(Operator.values(first, [])), first, end: p.end(), outer: [], inside: [], above: [] }
+}
+
+fn Planner.create_of(p: Planner, name: str) -> CreateTable fails { Refused } {
+    if std.text.eq_ignore_ascii_case(name, "sqlite_master") || std.text.eq_ignore_ascii_case(name, "sqlite_schema") { return parsed_table(LIST_SQL)? }
+    let .Some(listed) = p.catalog.find_listed("table", name) else { fail Refused { reason: "there is no table $name" } }
+    parsed_table(listed.sql)?
+}
+
+fn CreateTable.scope_table(create: CreateTable, name: str, first: u64) -> ScopeTable {
+    let columns = [ScopeColumn { name: create.columns[i].name.text.clone(), affinity: .None, collation: .None, labels: .None, value: .At(first + i) } for i in 0..create.columns.len()]
+    let rowid: Option<u64> = if create.without_rowid { .None } else { .Some(first + columns.len()) }
+    ScopeTable { name: name.clone(), columns, rowid, sure: .None, shared: [], is_wanted: false }
+}
+
+fn scope_with(move table: ScopeTable) -> Scope { 
+    let scope = Scope.new(0)
+    scope.end = table.columns.len() + 1
+    scope.tables.push(table)
+    scope
+ }
+
+/// The planner reads a table of WITH only when a query needs it. SQLite looks for names in the others too.
+fn Planner.search_unread(mut p: Planner, first: u64) fails { Refused } {
+    if !p.views.is_empty() { return }
+    for i in first..p.names.len() {
+        if p.search.read.contains(p.names[i].table.name.at) { continue }
+        p.open_scope()?
+        let _ = p.common_table(i, "", false)?
+        p.scopes.truncate(p.scopes.len() - 1)
+    }
+}
+
+/// For the next part of a UNION, the terms of ORDER BY that no part before it has. The first part with a term says what its names mean.
+fn without_matches(order_by: Vec<OrderTerm>, matches: Vec<Option<u64>>) -> Vec<OrderTerm> {
+    let terms = order_by.clone()
+    for i in 0..terms.len() { if matches[i].is_some() { terms[i].value = NULL } }
+    terms
+}
+
+/// Notes the position of a name, unless it stands in the text of a view that the statement reads. A name that nobody wrote has the position 0.
+fn Planner.note(mut p: Planner, at: u64) { if at > 0 && p.views.is_empty() { p.search.found.push(at) } }
+
+fn Planner.note_table(mut p: Planner, name: Name) { if p.search.column.is_none() { p.note(name.at) } }
+
+fn Planner.note_column(mut p: Planner, name: Name) { if p.search.is_column(name.text) { p.note(name.at) } }
+
+/// The name is a column of this table, or its rowid.
+fn Planner.note_in(mut p: Planner, table: ScopeTable, name: Name) { if p.search.is_column(name.text) || p.search.is_rowid && table.find(name.text).is_none() { p.note(name.at) } }
+
+/// The name means something in the scope `level`.
+fn Planner.note_name(mut p: Planner, level: u64, prefix: Option<Name>, name: Name) {
+    let of_table = p.search.column.is_none()
+    let found = p.scopes[level].tables.find_index { table => (if prefix is .Some(wanted) { std.text.eq_ignore_ascii_case(wanted.text, table.name) } else { true }) && (of_table || table.find(name.text).is_some() || table.rowid.is_some() && is_rowid_name(name.text)) }
+    let .Some(i) = found else { return }
+    let table = p.scopes[level].tables[i].clone()
+    if !table.is_wanted { return }
+    if of_table { if prefix is .Some(before) { p.note(before.at) } } else { p.note_in(table, name) }
+}
+
+/// The name of the table before `.*`.
+fn Planner.note_stars(mut p: Planner, columns: Vec<ResultColumn>) {
+    let top = p.scopes.len() - 1
+    if p.search.column.is_some() { return }
+    for column in columns {
+        let .AllOf(name) = column else { continue }
+        if (p.scopes[top].tables.view_of().any { table => table.is_wanted && std.text.eq_ignore_ascii_case(table.name, name.text) }) { p.note(name.at) }
+    }
+}
+
+/// The name means nothing in any scope. Returns whether it is a column of `Search.rows`.
+fn Planner.note_other_name(mut p: Planner, prefix: Option<Name>, name: Name) -> bool {
+    if prefix is .Some(wanted) {
+        for i in 0..p.search.rows.len() {
+            let row = p.search.rows[i]
+            if !std.text.eq_ignore_ascii_case(wanted.text, row.name) { continue }
+            if row.find(name.text).is_none() && !(row.rowid.is_some() && is_rowid_name(name.text)) { return false }
+            if row.is_wanted { p.note_in(row.clone(), name) }
+            return true
+        }
+    } else if name.quotes == .Double && p.views.is_empty() {
+        p.search.texts.push(name.at)
+    }
+    false
+}

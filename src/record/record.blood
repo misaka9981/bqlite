@@ -89,6 +89,11 @@ pub fn encode_record(values: [Value]) -> std.bytes.Bytes {
             .Unread => assert false,
         }
     }
+    record_of(codes, body)
+}
+
+/// Puts the header size before the type codes and the values.
+fn record_of(codes: std.bytes.Bytes, body: std.bytes.Bytes) -> std.bytes.Bytes {
     let record = std.bytes.Bytes.new()
     // The header size counts its own bytes, so it can need one more byte because of itself.
     let own_size: u64 = 1
@@ -155,6 +160,27 @@ pub fn decode_wanted(record: [u8], wanted: [u64], mut row: Vec<Value>) -> u64 fa
         i += 1
     }
     i
+}
+
+/// The record without its value number `at`. `None` if it has fewer values. The other values keep their bytes.
+fn without_value(record: [u8], at: u64) -> Option<std.bytes.Bytes> fails { Refused } {
+    let header = header_of(record)?
+    let (code_at, from) = (header.next, header.value)
+    for _ in 0..at {
+        if code_at >= header.value { return .None }
+        let code = read_varint(record[..header.value], code_at)?
+        code_at = code.next
+        from += size_of(code.value, record.len() - from)?
+    }
+    if code_at >= header.value { return .None }
+    let code = read_varint(record[..header.value], code_at)?
+    let codes = std.bytes.Bytes.new()
+    codes.push_bytes(record[header.next..code_at])
+    codes.push_bytes(record[code.next..header.value])
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(record[header.value..from])
+    body.push_bytes(record[from + size_of(code.value, record.len() - from)?..])
+    .Some(record_of(codes, body))
 }
 
 fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {

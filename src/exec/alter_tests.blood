@@ -1,0 +1,243 @@
+namespace bqlite
+
+// ALTER TABLE. tests/compare_alter.py compares much more of it with sqlite3.
+
+/// The text of a table, an index, or a view in the file.
+priv fn text(mut db: Pager, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } { std.text.join(run(mut db, "SELECT sql FROM sqlite_master WHERE name = '$name'")?, "\n") }
+
+/// Puts the text of a trigger into the list of tables, as sqlite3 does. `name` is that of its table.
+priv fn add_trigger(mut db: Pager, name: str, sql: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    add_to_list(mut db, "trigger", "g", name, 0, .Text(sql.clone()))?
+    count_schema_change(mut db)?
+}
+
+priv fn make_team(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for sql in [
+        "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT /* full */ NOT NULL, boss REFERENCES people(id), age INT CHECK (age > 0 AND 'age' <> people.name))", "CREATE TABLE pets(name, owner REFERENCES People)",
+        "CREATE INDEX by_age ON people(age) WHERE name <> \"age\"", "CREATE VIEW old AS SELECT people.name, p.name AS age FROM people JOIN pets AS p ON owner = people.id WHERE age > 50",
+        "INSERT INTO people VALUES (1, 'Ann', NULL, 40), (5, 'Bob', 1, 60)", "INSERT INTO pets VALUES ('Rex', 5)",
+    ] { let _ = run(mut db, sql)? }
+}
+
+test "RENAME TO changes the name in every text that means the table" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        let _ = run(mut db, "ALTER TABLE people RENAME TO staff")?
+        assert text(mut db, "staff")? == "CREATE TABLE \"staff\"(id INTEGER PRIMARY KEY, name TEXT /* full */ NOT NULL, boss REFERENCES \"staff\"(id), age INT CHECK (age > 0 AND 'age' <> \"staff\".name))"
+        assert text(mut db, "pets")? == "CREATE TABLE pets(name, owner REFERENCES \"staff\")"
+        assert text(mut db, "by_age")? == "CREATE INDEX by_age ON \"staff\"(age) WHERE name <> \"age\""
+        assert text(mut db, "old")? == "CREATE VIEW old AS SELECT \"staff\".name, p.name AS age FROM \"staff\" JOIN pets AS p ON owner = \"staff\".id WHERE age > 50"
+        assert run(mut db, "SELECT * FROM old")? == ["Bob|Rex"]
+        assert std.text.join(steps(mut db, "SELECT id FROM staff WHERE age = 60 AND name <> age")?, "").contains("the index by_age")
+        assert why_not(mut db, "SELECT * FROM people")? != ""
+        assert why_not(mut db, "DELETE FROM staff WHERE id = 5")?.starts_with("FOREIGN KEY constraint failed")
+    }
+}
+
+test "RENAME COLUMN changes the name only where it means this column" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        let _ = run(mut db, "ALTER TABLE people RENAME COLUMN name TO full_name")?
+        assert text(mut db, "people")?.contains("(id INTEGER PRIMARY KEY, full_name TEXT /* full */ NOT NULL,")
+        assert text(mut db, "people")?.ends_with("'age' <> people.full_name))")
+        assert text(mut db, "pets")?.contains("pets(name,")
+        assert text(mut db, "by_age")? == "CREATE INDEX by_age ON people(age) WHERE full_name <> \"age\""
+        assert text(mut db, "old")?.contains("SELECT people.full_name, p.name AS age")
+        let _ = run(mut db, "ALTER TABLE people RENAME id TO \"the id\"")?
+        assert text(mut db, "people")?.contains("(\"the id\" INTEGER PRIMARY KEY,")
+        assert text(mut db, "people")?.contains("REFERENCES people(\"the id\")")
+        assert text(mut db, "old")?.contains("ON owner = people.\"the id\"")
+        assert run(mut db, "SELECT \"the id\", full_name FROM people")? == ["1|Ann", "5|Bob"]
+    }
+}
+
+test "a new name in quotes gets a space if other quotes follow" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TABLE t(a)", "CREATE VIEW v AS SELECT [a]\"b\",\"c\"'d'FROM t\"e\"", "INSERT INTO t VALUES (1)", "ALTER TABLE t RENAME TO u", "ALTER TABLE u RENAME a TO z"] { let _ = run(mut db, sql)? }
+        assert text(mut db, "v")? == "CREATE VIEW v AS SELECT \"z\" \"b\",'c' 'd'FROM \"u\" \"e\""
+        assert run(mut db, "SELECT * FROM v")? == ["1|c"]
+    }
+}
+
+test "a new column has its default in the old rows too" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        let _ = run(mut db, "ALTER TABLE pets ADD COLUMN legs INT DEFAULT 4 CHECK (legs > 0) -- for shoes")?
+        let _ = run(mut db, "ALTER TABLE pets ADD tail")?
+        assert text(mut db, "pets")? == "CREATE TABLE pets(name, owner REFERENCES People, legs INT DEFAULT 4 CHECK (legs > 0), tail)"
+        let _ = run(mut db, "INSERT INTO pets(name, legs) VALUES ('Tweety', 2)")?
+        assert run(mut db, "SELECT name, legs, tail IS NULL FROM pets")? == ["Rex|4|1", "Tweety|2|1"]
+        assert why_not(mut db, "UPDATE pets SET legs = 0")? == "CHECK constraint failed: legs > 0"
+        for (column, reason) in [
+            ("id PRIMARY KEY", "cannot add a PRIMARY KEY column"), ("x UNIQUE", "cannot add a UNIQUE column"), ("NAME", "duplicate column name: NAME"), ("x NOT NULL", "cannot add a NOT NULL column with default value NULL"),
+            ("x DEFAULT CURRENT_DATE", "its default is not constant"), ("x DEFAULT 5 REFERENCES people", "cannot add a REFERENCES column"), ("x DEFAULT 5 CHECK (x > 5)", "CHECK constraint failed"),
+        ] { assert why_not(mut db, "ALTER TABLE pets ADD $column")?.contains(reason) }
+        // Without rows, there is nobody to break the rule.
+        let _ = run(mut db, "DELETE FROM pets")?
+        let _ = run(mut db, "ALTER TABLE pets ADD born NOT NULL")?
+        let _ = run(mut db, "ALTER TABLE pets ADD seen DEFAULT CURRENT_DATE")?
+        assert why_not(mut db, "INSERT INTO pets(name) VALUES ('Tom')")? == "NOT NULL constraint failed: pets.born"
+    }
+}
+
+test "DROP COLUMN takes the values out of the rows, and the rowids and indexes stay" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a, b, \"c c\" /* last */, d UNIQUE)")?
+        let _ = run(mut db, "CREATE INDEX i ON t(\"c c\")")?
+        for i in 1..2500i64 { let _ = run(mut db, "INSERT INTO t(rowid, a, b, \"c c\", d) VALUES (${i * 3}, $i, 'gone', ${i % 100}, 'd$i')")? }
+        let _ = run(mut db, "ALTER TABLE t ADD e DEFAULT 'new'")?
+        let _ = run(mut db, "ALTER TABLE t DROP COLUMN b")?
+        assert text(mut db, "t")? == "CREATE TABLE t(a, \"c c\" /* last */, d UNIQUE, e DEFAULT 'new')"
+        assert run(mut db, "SELECT count(*), sum(rowid), sum(a), sum(\"c c\"), max(e) FROM t")? == ["2499|9371250|3123750|123750|new"]
+        assert std.text.join(steps(mut db, "SELECT a FROM t WHERE \"c c\" = 7")?, "").contains("the index i")
+        assert run(mut db, "SELECT count(*), min(a) FROM t WHERE \"c c\" = 7")? == ["25|7"]
+        assert run(mut db, "SELECT rowid, * FROM t WHERE d = 'd2000'")? == ["6000|2000|0|d2000|new"]
+        // The last one goes too, although no row has a value for it.
+        let _ = run(mut db, "ALTER TABLE t DROP e")?
+        assert text(mut db, "t")? == "CREATE TABLE t(a, \"c c\" /* last */, d UNIQUE)"
+        assert run(mut db, "SELECT * FROM t WHERE rowid = 9")? == ["3|3|d3"]
+    }
+}
+
+test "DROP COLUMN keeps a column that something uses" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        let _ = run(mut db, "CREATE TABLE t(a PRIMARY KEY, b UNIQUE, c, d CHECK (d > 0), e REFERENCES t, f, CHECK (f > c))")?
+        let _ = run(mut db, "CREATE TABLE one(a)")?
+        for (table, column, reason) in [
+            ("people", "id", "a PRIMARY KEY or a UNIQUE has it"), ("people", "age", "error in index by_age after drop column"), ("pets", "owner", "error in view old after drop column"), ("t", "a", "a PRIMARY KEY or a UNIQUE has it"), ("t", "b", "a PRIMARY KEY or a UNIQUE has it"),
+            ("t", "c", "error in table t after drop column"), ("t", "f", "error in table t after drop column"), ("t", "x", "there is no column x"), ("one", "a", "no other columns exist"),
+        ] { assert why_not(mut db, "ALTER TABLE $table DROP COLUMN $column")?.contains(reason) }
+        // Here the rule goes with its column.
+        let _ = run(mut db, "ALTER TABLE t DROP d")?
+        let _ = run(mut db, "ALTER TABLE t DROP e")?
+        assert text(mut db, "t")? == "CREATE TABLE t(a PRIMARY KEY, b UNIQUE, c, f, CHECK (f > c))"
+    }
+}
+
+test "rules come and go" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a INT, b, CONSTRAINT small CHECK (a < 100) CONSTRAINT one UNIQUE (b))")?
+        let _ = run(mut db, "INSERT INTO t VALUES (1, 'x'), (2, NULL)")?
+        assert why_not(mut db, "ALTER TABLE t ALTER b SET NOT NULL")? == "NOT NULL constraint failed: t.b"
+        let _ = run(mut db, "ALTER TABLE t ALTER COLUMN a SET NOT NULL")?
+        assert text(mut db, "t")? == "CREATE TABLE t(a INT NOT NULL, b, CONSTRAINT small CHECK (a < 100) CONSTRAINT one UNIQUE (b))"
+        assert why_not(mut db, "INSERT INTO t VALUES (NULL, 'y')")? == "NOT NULL constraint failed: t.a"
+        let _ = run(mut db, "ALTER TABLE t ALTER a DROP NOT NULL")?
+        let _ = run(mut db, "INSERT INTO t VALUES (NULL, 'y')")?
+        assert why_not(mut db, "ALTER TABLE t ADD CONSTRAINT most CHECK (b <> 'y')")?.starts_with("CHECK constraint failed: most. Row 2 is there already")
+        assert why_not(mut db, "ALTER TABLE t ADD CONSTRAINT SMALL CHECK (b)")? == "the constraint SMALL exists already"
+        let _ = run(mut db, "ALTER TABLE t ADD CONSTRAINT most CHECK (b IS NOT 'z')")?
+        assert why_not(mut db, "INSERT INTO t VALUES (3, 'z')")? == "CHECK constraint failed: most"
+        let _ = run(mut db, "ALTER TABLE t DROP CONSTRAINT small")?
+        assert text(mut db, "t")? == "CREATE TABLE t(a INT, b, CONSTRAINT one UNIQUE (b), CONSTRAINT most CHECK (b IS NOT 'z'))"
+        let _ = run(mut db, "INSERT INTO t VALUES (1000, 'w')")?
+        assert why_not(mut db, "ALTER TABLE t DROP CONSTRAINT one")? == "the constraint one cannot be dropped. Only a CHECK or a NOT NULL can"
+        assert why_not(mut db, "ALTER TABLE t DROP CONSTRAINT two")? == "there is no constraint two"
+    }
+}
+
+test "ALTER TABLE refuses other names and things" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        let _ = run(mut db, "CREATE TYPE size AS ENUM ('small')")?
+        for (change, reason) in [
+            ("missing RENAME TO x", "there is no table missing"), ("old RENAME TO x", "old is a view"), ("old DROP name", "old is a view"), ("sqlite_master RENAME TO x", "may not be altered"), ("sqlite_schema ADD x", "may not be altered"), ("bqlite_types ADD x", "bqlite keeps its types"),
+            ("people RENAME TO pets", "the table pets exists already"), ("people RENAME TO People", "the table People exists already"), ("people RENAME TO by_age", "the index by_age exists already"), ("people RENAME TO old", "the view old exists already"), ("people RENAME TO sqlite_people", "belong to SQLite"),
+            ("people RENAME TO \"\"", "a name cannot be empty"), ("people RENAME missing TO x", "there is no column missing"), ("people RENAME name TO AGE", "duplicate column name: AGE"), ("people ALTER missing SET NOT NULL", "there is no column missing"),
+            ("people ADD CHECK (missing > 1)", "there is no column missing"),
+        ] {
+            let before = run(mut db, "SELECT * FROM sqlite_master")?
+            assert why_not(mut db, "ALTER TABLE $change")?.contains(reason)
+            assert run(mut db, "SELECT * FROM sqlite_master")? == before
+        }
+    }
+}
+
+test "ALTER TABLE keeps enums and domains, and a new column can have such a type" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        for sql in [
+            "CREATE TYPE size AS ENUM ('small', 'large')", "CREATE DOMAIN rank AS INTEGER DEFAULT 3 CHECK (VALUE < 5)", "CREATE DOMAIN high AS INTEGER CHECK (VALUE > 5)", "CREATE DOMAIN today AS TEXT DEFAULT CURRENT_DATE", "CREATE TABLE t(s size, x)", "INSERT INTO t VALUES ('large', 1)",
+            "ALTER TABLE t ADD other size DEFAULT 'large' CHECK (other <> 'small')", "ALTER TABLE t ADD r rank", "ALTER TABLE t RENAME s TO fit", "ALTER TABLE t DROP x", "ALTER TABLE t ADD CHECK (fit <> 'small')", "ALTER TABLE t RENAME TO shirts",
+        ] { let _ = run(mut db, sql)? }
+        assert run(mut db, "SELECT fit, other, r FROM shirts")? == ["large|large|3"]
+        assert text(mut db, "shirts")? == "CREATE TABLE \"shirts\"(fit size INTEGER, other size INTEGER DEFAULT 2 CONSTRAINT \"other <> 'small'\" CHECK (other <> 1), r rank INTEGER DEFAULT 3, CONSTRAINT \"fit <> 'small'\" CHECK (fit <> 1))"
+        for (sql, reason) in [
+            ("INSERT INTO shirts(fit) VALUES ('small')", "CHECK constraint failed: fit <> 'small'"), ("UPDATE shirts SET other = 'small'", "CHECK constraint failed: other <> 'small'"), ("UPDATE shirts SET r = 7", "rank"), ("ALTER TABLE shirts ADD x size DEFAULT 'huge'", "not a label"),
+            ("ALTER TABLE shirts ADD x high DEFAULT 2", "high"), ("DROP TYPE size", "shirts.fit"), ("ALTER TABLE shirts ADD x today", "its default is not constant"),
+        ] { assert why_not(mut db, sql)?.contains(reason) }
+        assert run(mut db, "SELECT DISTINCT type FROM bqlite_types ORDER BY 1")? == ["high", "rank", "size", "today"]
+    }
+}
+
+test "ALTER TABLE changes the triggers of sqlite3, and refuses what it cannot read" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        add_trigger(mut db, "people", "CREATE TRIGGER g AFTER UPDATE OF age ON people WHEN NEW.age > old.\"age\" BEGIN INSERT INTO pets(name) VALUES (new.age) ON CONFLICT DO NOTHING; UPDATE people SET age = age + 1 WHERE people.id = (SELECT count(*) AS age FROM pets); END")?
+        let _ = run(mut db, "ALTER TABLE people RENAME age TO years")?
+        assert text(mut db, "g")? == "CREATE TRIGGER g AFTER UPDATE OF years ON people WHEN NEW.years > old.\"years\" BEGIN INSERT INTO pets(name) VALUES (new.years) ON CONFLICT DO NOTHING; UPDATE people SET years = years + 1 WHERE people.id = (SELECT count(*) AS age FROM pets); END"
+        let _ = run(mut db, "ALTER TABLE people RENAME TO staff")?
+        assert text(mut db, "g")?.starts_with("CREATE TRIGGER g AFTER UPDATE OF years ON \"staff\" WHEN NEW.years")
+        assert text(mut db, "g")?.contains("UPDATE \"staff\" SET years = years + 1 WHERE \"staff\".id = ")
+        assert why_not(mut db, "ALTER TABLE staff DROP years")?.contains("after drop column")
+    }
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        make_team(mut db)?
+        // sqlite3 has window functions, and bqlite does not.
+        add_trigger(mut db, "pets", "CREATE TRIGGER g AFTER DELETE ON pets BEGIN SELECT row_number() OVER (ORDER BY age) FROM people; END")?
+        for change in ["people RENAME TO staff", "people RENAME age TO years", "pets RENAME TO animals"] {
+            let reason = why_not(mut db, "ALTER TABLE $change")?
+            assert reason.starts_with("bqlite cannot read the trigger g, so it does not know what a name there means")
+            assert reason.ends_with("Use sqlite3 for this ALTER TABLE")
+        }
+        // This name is not in the trigger.
+        let _ = run(mut db, "ALTER TABLE pets RENAME owner TO human")?
+        // Text in double quotes gets other quotes after RENAME COLUMN, wherever it is. So here bqlite would leave the wrong text.
+        add_trigger(mut db, "pets", "CREATE TRIGGER g AFTER DELETE ON pets BEGIN SELECT row_number() OVER (ORDER BY 1), \"Rex\"; END")?
+        assert why_not(mut db, "ALTER TABLE pets RENAME human TO owner")?.starts_with("bqlite cannot read the trigger g")
+    }
+}
+
+test "ROLLBACK takes an ALTER TABLE back, and the session sees each state at once" {
+    provide { std.sys.MemFs } {
+        let db = new_database()?
+        defer db.close()
+        let _ = run(mut db, "CREATE TABLE t(a, b)")?
+        let _ = run(mut db, "INSERT INTO t VALUES (1, 2)")?
+        db.commit()?
+        // What the session keeps between its statements.
+        let known = Known.new()
+        for (change, rows) in [("RENAME b TO a2", "1|2"), ("ADD c DEFAULT 3", "1|2|3"), ("DROP a", "2"), ("ALTER a SET NOT NULL", "1|2")] {
+            assert run_again(mut db, mut known, "SELECT * FROM t", .Cheapest)? == ["1|2"]
+            db.begin()?
+            let _ = run_again(mut db, mut known, "ALTER TABLE t $change", .Cheapest)?
+            assert run_again(mut db, mut known, "SELECT * FROM t", .Cheapest)? == [rows.clone()]
+            db.rollback()
+            assert text(mut db, "t")? == "CREATE TABLE t(a, b)"
+        }
+        assert run_again(mut db, mut known, "SELECT a, b FROM t", .Cheapest)? == ["1|2"]
+        db.begin()?
+    }
+}

@@ -14,6 +14,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Your own types:** `CREATE TYPE ... AS ENUM` makes a type from a list of labels, and `CREATE DOMAIN` one from a base type and rules. See [below](#your-own-types).
 - **Changes that answer:** `RETURNING` after an `INSERT`, `UPDATE`, or `DELETE` shows the changed rows, for example the new `id`. Without `BEGIN`, nobody sees them before the commit is saved. With `ON CONFLICT (word) DO UPDATE SET n = n + excluded.n`, an `INSERT` changes the row that has this key already, and with `DO NOTHING` it leaves it alone.
 - **Names for queries:** `WITH young AS (SELECT ...)` gives a query a name for one statement, and `CREATE VIEW` for as long as you want. The file stores a view as `sqlite3` does, so both programs can use it. A view or a name that only picks rows and columns costs nothing: a condition outside of it uses the indexes of the tables inside. If a statement reads a name of `WITH` more than once, the query runs once and its rows stay in memory. See [below](#queries-with-a-name).
+- **Tables that change:** `ALTER TABLE` gives a table or a column another name, adds and drops columns, and adds and drops `NOT NULL` and `CHECK` rules. See [below](#changing-a-table).
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -90,6 +91,23 @@ A query that reads its own name works through a queue of rows. `UNION ALL` needs
 
 A view cannot change, so `INSERT`, `UPDATE`, and `DELETE` refuse it. A condition does not go into a query with `DISTINCT`, `GROUP BY`, an aggregate function, `LIMIT`, or `UNION`. Such a query finds all its rows first. `sqlite3` moves some conditions into these too. bqlite takes at most 64 queries and views inside each other, and it does not support `CREATE TEMP VIEW`.
 
+### Changing a table
+
+```sql
+CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);
+INSERT INTO people(name) VALUES ('Ann'), ('Bob');
+ALTER TABLE people RENAME TO persons;
+ALTER TABLE persons RENAME COLUMN name TO full_name;      -- also in indexes, views, triggers, CHECK, and foreign keys
+ALTER TABLE persons ADD COLUMN age INT DEFAULT 18 CHECK (age > 0);
+ALTER TABLE persons ALTER COLUMN full_name SET NOT NULL;  -- or DROP NOT NULL
+ALTER TABLE persons ADD CONSTRAINT adult CHECK (age > 17);
+ALTER TABLE persons DROP CONSTRAINT adult;
+ALTER TABLE persons DROP COLUMN age;
+SELECT sql FROM sqlite_master WHERE name = 'persons';     -- CREATE TABLE "persons"(id INTEGER PRIMARY KEY, full_name TEXT NOT NULL)
+```
+
+Only `DROP COLUMN` writes the rows again. The other forms change the texts in the list of tables, and a new rule reads the rows once. The texts are those of `sqlite3`, with every space and comment. A change that would break something is refused, such as dropping a column that an index or a view uses. If a view or a trigger of `sqlite3` has something that bqlite cannot read, such as a window function, and also the name that would change, bqlite refuses too and says so. Then use `sqlite3`.
+
 ## Test it
 
 ```sh
@@ -115,6 +133,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_indexes.py` | The same for indexes, each checked after every kind of change. It also prints how long a large index takes |
 | `tests/compare_statistics.py` | `ANALYZE` of both programs writes the same numbers, and each one uses those of the other. Random queries on 100,000 rows give the same rows with every index that can be forced. The plan that bqlite chooses seldom reads more than twice the pages of the best one, and the script prints the worst case |
 | `tests/compare_types.py` | Random statements on tables with enums and domains give the rows that `sqlite3` gives for plain numbers and texts, with and without indexes and with every kind of join. `sqlite3` finds the same rules in the files of bqlite, and changes them in the same way |
+| `tests/compare_alter.py` | Random `ALTER TABLE` statements, some of them wrong, on random tables with indexes, foreign keys, views, and triggers, with odd names, comments, and spaces. After each one, the list of tables, all rows, and the reason of an error are the same, and `sqlite3` finds no damage. The programs go on with the file of the other one. Fixed cases cover what random tables reach too seldom |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

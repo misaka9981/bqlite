@@ -67,6 +67,7 @@ fn Planner.forget_queries(mut p: Planner, count: u64) {
 /// Adds the table number `i` of the open names to the scope.
 fn Planner.common_table(mut p: Planner, i: u64, move name: str, can_miss: bool) -> JoinStep fails { Refused } {
     let own_name = p.names[i].table.name.text.clone()
+    if p.search.is_on { p.search.read.push(p.names[i].table.name.at) }
     match p.names[i].state {
         .Open => {}
         .Busy => fail Refused { reason: "circular reference: $own_name" },
@@ -114,7 +115,7 @@ fn Planner.kept_rows(mut p: Planner, move name: str, number: u64, move columns: 
     let (first, end) = (p.end(), p.end() + columns.len())
     for i in 0..columns.len() { columns[i].value = .At(first + i) }
     let rows = Operator.kept(first, number, p.queries[number])
-    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [] })
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [], is_wanted: false })
     p.scopes[top].end = end
     JoinStep { kind: .Inner, source: .Rows(rows), first, end, outer: [], inside: [], above: [] }
 }
@@ -135,7 +136,7 @@ fn Planner.outer_row(mut p: Planner, move name: str, move columns: Vec<ScopeColu
         }
     }
     let end = first + row.len()
-    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [] })
+    p.scopes[top].tables.push(ScopeTable { name, columns, rowid: .None, sure: .None, shared: [], is_wanted: false })
     p.scopes[top].end = end
     JoinStep { kind: .Inner, source: .Rows(Operator.values(first, [row])), first, end, outer, inside: [], above: [] }
 }

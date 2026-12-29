@@ -16,6 +16,7 @@ pub enum Statement {
     DropTable { name: Name, if_exists: bool },
     DropIndex { name: Name, if_exists: bool },
     DropView { name: Name, if_exists: bool },
+    AlterTable { name: Name, change: TableChange },
     /// `CREATE TYPE name AS ENUM (...)`. The labels are in their order.
     CreateEnum { name: Name, labels: Vec<str> },
     CreateDomain(CreateDomain),
@@ -364,6 +365,32 @@ pub struct CreateIndex {
     pub sql: str,
 }
 
+/// What comes after `ALTER TABLE name`. `sql` is the new part of the CREATE TABLE, as the statement has it.
+pub enum TableChange {
+    RenameTo(Name),
+    RenameColumn { from: Name, to: Name },
+    AddColumn { column: ColumnDef, sql: str },
+    DropColumn(Name),
+    SetNotNull { column: Name, sql: str },
+    DropNotNull(Name),
+    AddCheck { check: Check, sql: str },
+    DropConstraint(Name),
+}
+
+/// What sqlite3 does by itself when rows change. bqlite cannot run it. It only reads the names in it for ALTER TABLE.
+pub struct CreateTrigger {
+    /// The table or view whose rows change.
+    pub table: Name,
+    /// Whether a changed row has an old version and a new one: `OLD.a` and `NEW.a`.
+    pub has_old: bool,
+    pub has_new: bool,
+    /// The columns after `UPDATE OF`.
+    pub columns: Vec<Name>,
+    pub when: Option<Expr>,
+    /// The statements that run.
+    pub steps: Vec<Statement>,
+}
+
 /// A query with a name that stays in the file.
 pub struct CreateView {
     pub name: Name,
@@ -538,6 +565,7 @@ impl Show for Statement {
             .DropTable { name, if_exists } => "DROP TABLE ${flag("IF EXISTS ", if_exists)}$name",
             .DropIndex { name, if_exists } => "DROP INDEX ${flag("IF EXISTS ", if_exists)}$name",
             .DropView { name, if_exists } => "DROP VIEW ${flag("IF EXISTS ", if_exists)}$name",
+            .AlterTable { name, change } => "ALTER TABLE $name $change",
             .CreateEnum { name, labels } => "CREATE TYPE $name AS ENUM (${std.text.join([quoted(label, "'") for label in labels], ", ")})",
             .CreateDomain(d) => "CREATE DOMAIN ${d.name} AS ${d.base}${after(" DEFAULT ", d.default)}${flag(" NOT NULL", d.not_null)}${std.text.join([" $check" for check in d.checks], "")}",
             .AddLabel { name, label, if_not_exists } => "ALTER TYPE $name ADD VALUE ${flag("IF NOT EXISTS ", if_not_exists)}${quoted(label, "'")}",
@@ -588,6 +616,21 @@ impl Show for CreateTable {
         s.push("CREATE TABLE ${flag("IF NOT EXISTS ", x.if_not_exists)}${x.name}(${commas(x.columns)}")
         for constraint in x.constraints { s.push(", $constraint") }
         s.push(")${flag(" WITHOUT ROWID", x.without_rowid)}${flag(",", x.without_rowid && x.strict)}${flag(" STRICT", x.strict)}")
+    }
+}
+
+impl Show for TableChange {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .RenameTo(name) => "RENAME TO $name",
+            .RenameColumn { from, to } => "RENAME COLUMN $from TO $to",
+            .AddColumn { column, .. } => "ADD COLUMN $column",
+            .DropColumn(name) => "DROP COLUMN $name",
+            .SetNotNull { column, sql } => "ALTER COLUMN $column SET $sql",
+            .DropNotNull(name) => "ALTER COLUMN $name DROP NOT NULL",
+            .AddCheck { check, .. } => "ADD $check",
+            .DropConstraint(name) => "DROP CONSTRAINT $name",
+        })
     }
 }
 
