@@ -110,6 +110,7 @@ EXPLAIN ANALYZE SELECT name FROM people WHERE age = 30;  -- run it, and compare 
 - **Names for queries:** `WITH young AS (SELECT ...)` gives a query a name for one statement, and `CREATE VIEW` for as long as you want. The file stores a view as `sqlite3` does, so both programs can use it. A view or a name that only picks rows and columns costs nothing: a condition outside of it uses the indexes of the tables inside. If a statement reads a name of `WITH` more than once, the query runs once and its rows stay in memory. See [below](#queries-with-a-name).
 - **Tables that change:** `ALTER TABLE` gives a table or a column another name, adds and drops columns, and adds and drops `NOT NULL` and `CHECK` rules. See [below](#changing-a-table).
 - **Functions:** dates (`date`, `strftime`, `julianday`, `timediff`, ...), `printf`, mathematics, `iif`, `random`, `changes()`, and the functions for texts, with the answers of SQLite 3.55. The time stands still during a statement. See [below](#functions).
+- **Checking a file:** `PRAGMA integrity_check` says whether a file is as it should be, and if not, where. See [below](#checking-a-file).
 - **Foreign keys:** checked, until `PRAGMA foreign_keys = OFF`. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 
 [docs/design.md](docs/design.md) lists the blocks in which this project is built, and their limits.
@@ -209,6 +210,28 @@ SELECT sql FROM sqlite_master WHERE name = 'persons';     -- CREATE TABLE "perso
 
 Only `DROP COLUMN` writes the rows again. The other forms change the texts in the list of tables, and a new rule reads the rows once. The texts are those of `sqlite3`, with every space and comment. A change that would break something is refused, such as dropping a column that an index or a view uses. If a view or a trigger of `sqlite3` has something that bqlite cannot read, such as a window function, and also the name that would change, bqlite refuses too and says so. Then use `sqlite3`.
 
+### Checking a file
+
+```sql
+CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+CREATE INDEX by_age ON people(age);
+PRAGMA integrity_check;          -- ok, or up to 100 rows with one problem each
+PRAGMA integrity_check(5);       -- at most 5 problems
+PRAGMA integrity_check(people);  -- only this table and its indexes
+PRAGMA quick_check;              -- faster, because it does not compare the indexes with their tables
+```
+
+If a disk or another program damaged the file, each row names the page, the table, the row, or the index, such as `index by_age: an entry for row 5 of table people is missing`. The check finds:
+
+- pages that two things use or that nobody uses, and a wrong list of free pages
+- pages whose parts overlap or lie outside, and trees that are not in order
+- rows that cannot be read, or whose overflow pages are too few or too many
+- index entries without a row, rows without an entry, and equal values in a `UNIQUE` index
+- values that break `NOT NULL`, `CHECK`, or the type of their column
+- full-text indexes that do not have exactly the words of their rows. `sqlite3` cannot check this
+
+It reads the file as it is at one moment, with the changes of its own transaction, and nobody waits for it. Some things are no problem, as in `sqlite3`: a text that is not UTF-8, a value that breaks a rule of a domain or an enum, and a broken foreign key. An old full-text index is no problem either, because `REINDEX` makes it new. If a table has something that bqlite does not understand, such as a generated column or `WITHOUT ROWID`, the check looks only at its pages. Then it ends with an error that names the table, and does not say `ok`.
+
 ### Functions
 
 ```sql
@@ -258,6 +281,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_match_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, an index that is old or not whole, and 450 damaged ones |
 | `tests/compare_rank.py` | Random queries give the `rank`, `bm25`, `highlight`, `snippet`, and order of FTS5. For all scripts, and inside joins, groups, subqueries, views, and `UPDATE`, a second program computes them from the words. The values are the same with an index, without one, with an old one, and after `REINDEX` |
 | `tests/compare_rank_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, sessions that keep numbers about the texts while others change them, and 300 damaged indexes |
+| `tests/compare_check.py` | For 3,000 damaged files, `PRAGMA integrity_check` and `quick_check` of both programs say `ok`, or both do not. The script counts the files where they may disagree, with the reason. One damage for each rule must be found at the right place. While four sessions write, both always say `ok` |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
@@ -269,7 +293,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_shell.py` | Rows with odd names and values look the same in every mode and with every setting, byte for byte. `.dump` writes the same text, each program makes the same database from the text of the other one, and a dump of a damaged file does not look complete. `.import` and `.read` do the same as in `sqlite3`. A pseudo terminal plays a person, and the examples of this file run as they stand |
 | `tests/compare_waiting.py` | bqlite and `sqlite3` wait for the same locks, in every combination of the two programs, and refuse the same statements at once. When many sessions of `parallel` write at the same time, nobody is refused and nothing is lost |
 
-`tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_parallel.py 500` kills 500 times instead of 40, and `tests/compare_shell.py 2000` plays 2,000 random sessions instead of 120.
+`tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_check.py 60000` damages 60,000 files, and takes a second number too. `tests/compare_parallel.py 500` kills 500 times instead of 40, and `tests/compare_shell.py 2000` plays 2,000 random sessions instead of 120.
 
 `python3 -I tests/postgres_types.py` compares enums and domains with PostgreSQL 18: about 14,000 random statements must give the same rows and the same refusals. It also has the list of all differences on purpose, with their reasons. It needs Docker, so `tools/test-all` does not run it, and it takes about 15 seconds.
 

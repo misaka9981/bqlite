@@ -776,6 +776,8 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
 fn Parser.pragma(mut p: Parser) -> Statement fails { Refused } {
     if p.take("busy_timeout") { return .BusyTimeout(p.milliseconds()?) }
     if p.take("foreign_keys") { return .ForeignKeys(p.switch()?) }
+    if p.take("integrity_check") { return .CheckFile(p.check_file(false)?) }
+    if p.take("quick_check") { return .CheckFile(p.check_file(true)?) }
     let is_mode = p.take("journal_mode")
     if !is_mode && !p.take("wal_checkpoint") { fail p.unsupported("PRAGMA ${p.next().shown(p.sql)}") }
     let in_parentheses = p.take("(")
@@ -820,6 +822,22 @@ fn Parser.milliseconds(mut p: Parser) -> Option<u64> fails { Refused } {
     p.at += 1
     if in_parentheses { p.expect(")")? }
     .Some(if negative || n < 0 || n > std.i32.MAX.to_i64() { 0 } else { n.to_u64() })
+}
+
+/// What a check of the file looks at: a number of problems, or a table. As in sqlite3, 0 means as many as without a number, and -5
+/// is the same as 5.
+fn Parser.check_file(mut p: Parser, quick: bool) -> CheckFile fails { Refused } {
+    let check = CheckFile { quick, only: .None, most: .None }
+    let in_parentheses = p.take("(")
+    if !in_parentheses && !p.take("=") { return check }
+    let has_sign = p.take("-") || p.take("+")
+    if p.next().kind == .Number || has_sign {
+        let .Integer(n) = p.next().value(p.sql)? else { fail p.expected("a whole number of problems") }
+        p.at += 1
+        if n > 0 { check.most = .Some(n.to_u64()) }
+    } else { check.only = .Some(p.table_name()?) }
+    if in_parentheses { p.expect(")")? }
+    check
 }
 
 /// Steps over the word TRANSACTION and a name after it. They mean nothing, not even in `BEGIN TRANSACTION IMMEDIATE`.
@@ -1362,7 +1380,7 @@ fn parse_trigger(sql: str) -> CreateTrigger fails { Refused } {
     p.expect("CREATE")?
     p.expect("TRIGGER")?
     let _ = p.if_not_exists()?
-    let _ = p.table_name()?
+    let name = p.table_name()?
     if p.take("INSTEAD") { p.expect("OF")? } else { let _ = p.take("BEFORE") || p.take("AFTER") }
     let (inserts, deletes) = (p.take("INSERT"), p.take("DELETE"))
     let columns: Vec<Name> = []
@@ -1383,5 +1401,5 @@ fn parse_trigger(sql: str) -> CreateTrigger fails { Refused } {
         steps.push(p.statement()?)
         p.expect(";")?
     }
-    CreateTrigger { table, has_old: !inserts, has_new: !deletes, columns, when, steps }
+    CreateTrigger { name, table, has_old: !inserts, has_new: !deletes, columns, when, steps }
 }

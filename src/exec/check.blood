@@ -1,0 +1,570 @@
+namespace bqlite
+
+// PRAGMA integrity_check and PRAGMA quick_check: whether the file is as it should be. For the pages, see src/storage/check.blood. This is
+// about what the records mean.
+//
+// An index has the same values as its table, only in another order. To look up a million rows in an index takes long. So this adds up
+// a hash of each entry that the index should have, and subtracts a hash of each entry that it has:
+//
+//   posts:   row 7 'rain'    row 8 'sun'       should have:  hash(rain, 7) + hash(sun, 8)
+//   index:   'rain', 7       'sun', 9          has:          hash(rain, 7) + hash(sun, 9)       the difference is not 0
+//
+// A sum does not depend on the order, and an entry that is there twice counts twice. The sum is divided into 1024 parts by the hash.
+// So if something is wrong, a second pass must remember only the entries of the few parts that are not 0, to find out which ones.
+//
+// As in sqlite3, some things are not a problem: a text that is not UTF-8, a value that breaks a rule of a domain or an enum, because
+// these rules are not in the CREATE TABLE, and the text of a view or a trigger.
+
+/// What a check found.
+pub struct CheckResult {
+    /// Empty if nothing is wrong.
+    pub problems: Vec<str>,
+    /// What bqlite could not check, and why. Then nobody may say that the file is right.
+    pub unchecked: Option<str>,
+}
+
+struct FileCheck {
+    pages: PageCheck,
+    unchecked: Option<str>,
+    trees: Vec<CheckedTree>,
+    /// The names of the indexes that the UNIQUE and PRIMARY KEY of the tables need.
+    needed: Set<str>,
+}
+
+/// A table or an index whose pages were checked. `count` is `None` if its pages are damaged, and then nobody may walk through it.
+@derive(Copy)
+struct CheckedTree { listed_at: i64, root: u32, count: Option<u64> }
+
+/// Something that must have the same values as a table.
+struct Twin {
+    /// For messages, such as `index i`.
+    name: str,
+    tree: IndexTree,
+    unique: bool,
+    source: Origin,
+    /// The hashes of what it should have, minus those of what it has.
+    sums: Vec<u64>,
+}
+
+/// Where the entries of a twin come from.
+enum Origin {
+    /// The values of these columns. `condition` is the number of the index in `Rules.partial`.
+    Columns { columns: Vec<u64>, condition: Option<u64> },
+    /// The words of a full-text index, and how many each row has.
+    Words(FullText),
+    Sizes(FullText),
+}
+
+const PARTS: u64 = 1024
+
+/// What the values of a column may be.
+@derive(Copy)
+struct ColumnRule { at: u64, not_null: bool, allowed: Allowed }
+
+@derive(Copy, Eq)
+enum Allowed {
+    Everything,
+    /// A STRICT table allows only the type.
+    OnlyInteger, OnlyNumber, OnlyText, OnlyBlob,
+    /// Other tables convert a value before they store it. So a TEXT column has no number, and an INTEGER column has no '5'.
+    NoNumber, NoTextOfNumber,
+}
+
+/// What the rows of a table must be. The rest is memory that is used again for each row.
+struct RowCheck {
+    name: str,
+    schema: Schema,
+    columns: Vec<ColumnRule>,
+    rules: Rules,
+    /// The columns that the conditions in `rules` read.
+    reads: Vec<u64>,
+    /// The default of each column, for a row that is too short to have a value. Each one is a record with one value.
+    defaults: Vec<std.bytes.Bytes>,
+    values: Vec<StoredValue>,
+    row: Row,
+    key: std.bytes.Bytes,
+}
+
+/// Checks the file as the transaction sees it, with its own changes.
+///
+/// In a concurrent transaction, the rows do not count as read, as long as nothing is wrong. No commit breaks the file, so the answer `ok` is
+/// right in every order of the transactions. But a problem can be a row that the next commit repairs. So then all rows count as read.
+pub fn run_check(mut p: Pager, check: CheckFile, now: std.time.Timestamp) -> CheckResult needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.write_all_waiting()?
+    let c = FileCheck { pages: PageCheck.new(mut p, check.most ?? 100)?, unchecked: .None, trees: [], needed: Set.new<str>() }
+    c.check(mut p, check, now)?
+    let problems = c.pages.problems.list
+    if p.concurrent && !problems.is_empty() { for tree in c.trees { p.reads.add(Tree { root: tree.root }.with_keys(), Place { key: [], side: .Before }, Place { key: [], side: .After }) } }
+    CheckResult { problems, unchecked: c.unchecked }
+}
+
+fn FileCheck.check(mut c: FileCheck, mut p: Pager, check: CheckFile, now: std.time.Timestamp) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let is_list = check.only is .Some(name) && ["sqlite_master", "sqlite_schema"].any { known => std.text.eq_ignore_ascii_case(name.text, known) }
+    let whole_file = check.only.is_none() || is_list
+    if whole_file {
+        c.pages.free_pages(mut p)?
+        // Without the list, nobody knows what else is in the file.
+        if c.pages.tree(mut p, 1, false, "table sqlite_schema")?.is_none() { return }
+    }
+    let catalog = try { read_catalog(mut p)? } catch { Refused { reason } => return c.cannot_check("the list of tables", reason), _ => ? }
+    if whole_file {
+        let list = catalog.open("sqlite_schema")?
+        list.schema.name = "sqlite_schema"
+        c.rows(mut p, catalog, list, [], check.quick, now)?
+    }
+    if is_list { return }
+    if check.only is .Some(name) {
+        let exists = catalog.list.view_of().any { listed => listed.kind is "table" | "view" && std.text.eq_ignore_ascii_case(listed.name, name.text) }
+        if !exists { fail Refused { reason: "there is no table ${name.text}" } }
+    }
+
+    if whole_file { c.list(catalog) }
+    let largest_root: i64 = 1
+    let wanted = [listed.clone() for listed in catalog.list if (listed.kind is "table" | "index") && (check.only is .None || check.only is .Some(name) && catalog.belongs_to(listed, name.text))]
+    for listed in wanted {
+        c.pages_of(mut p, listed, whole_file)?
+        largest_root = std.num.max(largest_root, listed.page)
+    }
+    if whole_file { c.pages.lost_pages(mut p, largest_root.to_u32())? }
+    for listed in wanted { if listed.kind == "table" { c.table(mut p, catalog, listed, check.quick, now)? } }
+    if !whole_file || c.unchecked.is_some() { return }
+    for listed in wanted {
+        if listed.kind != "index" || !listed.sql.is_empty() || c.needed.contains(std.text.ascii_lower_str(listed.name)) { continue }
+        c.pages.problems.add("index ${listed.name}: no table has a UNIQUE or PRIMARY KEY that needs it")
+    }
+}
+
+/// Remembers the first thing that bqlite cannot check.
+fn FileCheck.cannot_check(mut c: FileCheck, what: str, reason: str) { if c.unchecked.is_none() { c.unchecked = .Some("bqlite cannot check $what: ${without_start(reason)}") } }
+
+/// Whether something in the list is this table, one of its indexes, or a part of one of its full-text indexes.
+fn Catalog.belongs_to(catalog: Catalog, listed: Listed, table: str) -> bool {
+    std.text.eq_ignore_ascii_case(listed.table, table) || (catalog.fulltexts.view_of().any { index => std.text.eq_ignore_ascii_case(index.table, table) && index.has_part(listed) })
+}
+
+/// Checks what the list says. Its rows must fit their SQL, and each other.
+fn FileCheck.list(mut c: FileCheck, catalog: Catalog) {
+    if catalog.format > 4 { c.pages.problems.add("the file header has the schema format ${catalog.format}, but only 1 to 4 exist") }
+    let seen: Set<str> = Set.new<str>()
+    for listed in catalog.list {
+        let name = "table sqlite_schema: row ${listed.rowid}, ${listed.kind} ${listed.name}"
+        // An index may share its name with a table, and so may a trigger.
+        let space = match listed.kind {
+            "table" | "view" => "table",
+            "index" | "trigger" => listed.kind.clone(),
+            _ => { c.pages.problems.add("$name: there is no such kind of thing"); continue }
+        }
+        if !seen.insert("$space ${std.text.ascii_lower_str(listed.name)}") { c.pages.problems.add("$name: this name is there twice") }
+        if listed.sql.is_empty() {
+            // The index of a UNIQUE has no SQL. Its name says which table and which rule it belongs to, and `check` looks whether they exist.
+            if listed.kind != "index" { c.pages.problems.add("$name: it has no SQL") }
+            continue
+        }
+        if listed.kind == "index" && catalog.find_listed("table", listed.table).is_none() { c.pages.problems.add("$name: there is no table ${listed.table}") }
+        if listed.sql.contains("\0") { c.pages.problems.add("$name: its SQL has a zero byte, where sqlite3 stops reading") }
+        // Only a table and an index have pages. sqlite3 does not mind if a trigger has the number of one.
+        if (listed.kind == "view" && listed.page != 0) || (listed.kind == "trigger" && (listed.page < 0 || listed.page > catalog.page_count)) { c.pages.problems.add("$name: it has the page ${listed.page}, but it needs none") }
+        // What bqlite cannot parse can still be right.
+        let fits = try {
+            if listed.kind == "trigger" { let create = parse_trigger(listed.sql)?; listed.is("trigger", create.name.text, create.table.text) } else {
+                match parse(listed.sql)? {
+                    .Some(.CreateTable(create)) => {
+                        let names: Set<str> = Set.new<str>()
+                        for column in create.columns { if !names.insert(std.text.ascii_lower_str(column.name.text)) { c.pages.problems.add("$name: it has two columns ${column.name.text}") } }
+                        listed.is("table", create.name.text, create.name.text)
+                    }
+                    .Some(.CreateIndex(create)) => listed.is("index", create.name.text, create.table.text),
+                    .Some(.CreateView(create)) => listed.is("view", create.name.text, create.name.text),
+                    _ => false,
+                }
+            }
+        } catch { Refused { .. } => continue }
+        if !fits { c.pages.problems.add("$name: its SQL makes something else") }
+    }
+}
+
+fn Listed.is(listed: Listed, kind: str, name: str, table: str) -> bool { listed.kind == kind && std.text.eq_ignore_ascii_case(listed.name, name) && std.text.eq_ignore_ascii_case(listed.table, table) }
+
+/// Checks the pages of a table or an index.
+fn FileCheck.pages_of(mut c: FileCheck, mut p: Pager, listed: Listed, whole_file: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let name = "${listed.kind} ${listed.name}"
+    if listed.page < 1 || listed.page > p.header.page_count.to_i64() {
+        // A virtual table has no pages. `table` says that bqlite cannot check it.
+        if listed.page != 0 || !std.text.ascii_lower_str(listed.sql).starts_with("create virtual") { c.pages.problems.add("$name: its first page ${listed.page} is not in the file") }
+        return
+    }
+    let root = listed.page.to_u32()
+    if whole_file { c.pages.check_pointer(mut p, root, .Root, 0)? }
+    let create = try { parse(listed.sql)? } catch { Refused { .. } => .None }
+    // If nobody knows what kind of pages the table should have, the first one says it.
+    let of_index = listed.kind == "index" || (if create is .Some(.CreateTable(create)) { create.without_rowid } else { try { p.tree_page(root)?.of_index } catch { Refused { .. } => false, _ => ? } })
+    c.trees.push(CheckedTree { listed_at: listed.rowid, root, count: c.pages.tree(mut p, root, of_index, name)? })
+}
+
+/// How many rows or entries it has. `None` if its pages are damaged.
+fn FileCheck.count_of(c: FileCheck, listed: Listed) -> Option<u64> {
+    for tree in c.trees { if tree.listed_at == listed.rowid { return tree.count } }
+    .None
+}
+
+/// Checks the rows of a table, and its indexes.
+fn FileCheck.table(mut c: FileCheck, mut p: Pager, catalog: Catalog, listed: Listed, quick: bool, now: std.time.Timestamp) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let name = "table ${listed.name}"
+    for index in catalog.fulltexts {
+        if index.has_part(listed) && std.text.eq_ignore_ascii_case(listed.name, "${index.name}_words") {
+            if c.count_of(listed).is_some() { c.words(mut p, listed)? }
+            return
+        }
+    }
+    let schema = try { catalog.stored_schema(listed.sql)? } catch { Refused { reason } => return c.cannot_check(name, reason) }
+    let rules = [index_of_rule(schema.uniques[i], i + 1, schema.name) for i in 0..schema.uniques.len()]
+    for rule in rules { let _ = c.needed.insert(std.text.ascii_lower_str(rule.name)) }
+    let indexes: Vec<Index> = []
+    for other in catalog.list {
+        if other.kind != "index" { continue }
+        let rule = rules.find_index { rule => std.text.eq_ignore_ascii_case(rule.name, other.name) }
+        if rule.is_none() && (other.sql.is_empty() || !std.text.eq_ignore_ascii_case(other.table, listed.name)) { continue }
+        if c.count_of(other).is_none() { continue }
+        let known: Option<Index> = if rule is .Some(i) { .Some(rules[i].clone()) } else { .None }
+        try { indexes.push(catalog.read_index(schema, other.name, known)?) } catch { Refused { reason } => c.cannot_check("index ${other.name}", reason) }
+    }
+    for rule in rules { if catalog.find_listed("index", rule.name).is_none() { c.pages.problems.add("$name: it has a UNIQUE or PRIMARY KEY, but the index ${rule.name} is missing") } }
+    let .Some(count) = c.count_of(listed) else { return }
+    for index in indexes {
+        // The full check finds this too, and says which rows it is about.
+        if !quick || index.where.is_some() { continue }
+        for other in c.trees {
+            if other.root != index.tree.root || other.count == .Some(count) { continue }
+            if other.count is .Some(entries) { c.pages.problems.add("index ${index.name}: it has $entries entries, but $name has $count rows") }
+        }
+    }
+    c.rows(mut p, catalog, Table { schema, indexes: [], size: .None, tree: Tree { root: listed.page.to_u32() }, listed_at: listed.rowid }, indexes, quick, now)?
+}
+
+/// Checks all rows of a table whose pages are right, and compares them with their indexes.
+fn FileCheck.rows(mut c: FileCheck, mut p: Pager, catalog: Catalog, table: Table, indexes: Vec<Index>, quick: bool, now: std.time.Timestamp) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let schema = table.schema
+    let rows = RowCheck.new(schema)
+    let has_conditions = !schema.checks.is_empty() || (indexes.view_of().any { index => index.where.is_some() })
+    if has_conditions {
+        let planner = Planner.new(catalog, now)
+        try { rows.use_rules(planner.rules(schema, indexes)?) } catch { Refused { reason } => c.cannot_check(rows.name, reason) }
+    }
+
+    let twins: Vec<Twin> = []
+    if !quick {
+        for i in 0..indexes.len() {
+            let index = indexes[i]
+            // Without its condition, nobody knows which rows it should have.
+            if index.where.is_some() && rows.rules.partial.is_empty() { continue }
+            twins.push(Twin.new("index ${index.name}", index.tree, index.unique, .Columns { columns: [column.at for column in index.columns], condition: if index.where.is_some() { .Some(i) } else { .None } }))
+        }
+        for index in catalog.fulltexts {
+            // An old index does not have to fit. sqlite3 changed the table, and REINDEX makes the index new.
+            if !index.is_kept() || index.rules != CUT_RULES || !std.text.eq_ignore_ascii_case(index.table, schema.name) { continue }
+            if c.count_of(index.parts[0]).is_none() || c.count_of(index.parts[1]).is_none() { continue }
+            twins.push(Twin.new("full-text index ${index.name}", index.words(), false, .Words(index.clone())))
+            twins.push(Twin.new("full-text index ${index.name}", IndexTree { root: index.docs().root, order: [] }, false, .Sizes(index.clone())))
+        }
+    }
+
+    let walk = RecordWalk.new(mut p, table.tree.root, false)?
+    let hashes: Vec<u64> = []
+    while walk.next(mut p)? {
+        if c.pages.problems.is_full() { return }
+        try { rows.read(walk.rowid, walk.record)? } catch { Refused { reason } => { c.pages.problems.add("${rows.name}: row ${walk.rowid}: ${without_start(reason)}"); continue } }
+        rows.check_values(walk.record, mut c.pages.problems)
+        if has_conditions {
+            // A text that is not UTF-8 is no problem, but bqlite cannot compute with it.
+            try { rows.read_for_rules(walk.record)?; rows.check_rules(mut p, mut c.pages.problems)? } catch { Refused { reason } => { c.cannot_check("row ${walk.rowid} of ${rows.name}", reason); continue }, _ => ? }
+        }
+        for twin in mut twins {
+            hashes.clear()
+            rows.push_hashes(mut p, walk.record, twin.source, mut hashes)?
+            for hash in hashes { twin.add(hash) }
+        }
+    }
+    for twin in mut twins {
+        c.entries(mut p, mut twin, rows.name)?
+        if (twin.sums.view_of().any { sum => sum != 0 }) { c.find_wrong_entries(mut p, table, mut rows, twin)? }
+    }
+}
+
+// --- One row ---
+
+fn RowCheck.new(schema: Schema) -> RowCheck {
+    RowCheck {
+        name: "table ${schema.name}", columns: schema.column_rules(), rules: Rules.none(), reads: [], values: [], key: std.bytes.Bytes.new(),
+        // As for sqlite3, a default that is not constant counts as NULL here.
+        defaults: [encode_record([column.plain_default() ?? .Null]) for column in schema.columns],
+        row: Row { rowid: 0, values: unread(schema.columns.len()) }, schema: schema.clone(),
+    }
+}
+
+/// The rules for the kinds of values. Most columns have one.
+fn Schema.column_rules(schema: Schema) -> Vec<ColumnRule> {
+    let rules: Vec<ColumnRule> = []
+    for i in 0..schema.columns.len() {
+        let column = schema.columns[i]
+        if schema.rowid_column == .Some(i) { continue }
+        let allowed: Allowed = if column.only is .Some(_) {
+            match column.affinity { .Integer => .OnlyInteger, .Real => .OnlyNumber, .Text => .OnlyText, _ => .OnlyBlob }
+        } else { match column.affinity { .Blob => .Everything, .Text => .NoNumber, _ => .NoTextOfNumber } }
+        let not_null = column.not_null.is_some()
+        if not_null || allowed != .Everything { rules.push(ColumnRule { at: i, not_null, allowed }) }
+    }
+    rules
+}
+
+fn RowCheck.use_rules(mut rows: RowCheck, move rules: Rules) {
+    for i in 0..=rows.schema.columns.len() {
+        if (rules.checks.view_of().any { check => check.reads.contains(i) }) || (rules.partial.view_of().any { check => check is .Some(check) && check.reads.contains(i) }) { rows.reads.push(i) }
+    }
+    rows.rules = rules
+}
+
+/// Finds the values of a row in its record. Fails if the record is damaged.
+fn RowCheck.read(mut rows: RowCheck, rowid: i64, record: [u8]) fails { Refused } {
+    rows.row.rowid = rowid
+    find_fields(record, mut rows.values)?
+    let count = rows.values.len()
+    // A row can have more values than its table has columns. SQLite does not look at them, and so not at the end of the record.
+    if count <= rows.schema.columns.len() && (if count == 0 { true } else { rows.values[count - 1].to != record.len() }) { fail Refused { reason: "its record is longer than its values" } }
+}
+
+/// The type code of a value and its bytes. The value comes from the row, or it is the default of its column.
+fn RowCheck.stored(rows: RowCheck, record: [u8], at: u64) -> (u64, [u8]) {
+    if at < rows.values.len() {
+        let value = rows.values[at]
+        return (value.code, record[value.from..value.to])
+    }
+    // The header of a record with one value has two parts: its size and the type code. For a long text, the code has more bytes.
+    let header = rows.defaults[at].byte(0).to_u64()
+    ((read_varint(rows.defaults[at], 1) ?? Varint { value: 0, next: 0 }).value, rows.defaults[at].view_range(header, rows.defaults[at].len()))
+}
+
+fn RowCheck.check_values(mut rows: RowCheck, record: [u8], mut problems: Problems) {
+    for rule in rows.columns {
+        let (code, bytes) = rows.stored(record, rule.at)
+        // A real that is not a number counts as NULL for NOT NULL, but as a number for the type.
+        let is_null = rule.not_null && (code == 0 || is_no_number(code, bytes))
+        if !is_null && (code == 0 || rule.allowed.allows(code, bytes)) { continue }
+        let column = rows.schema.columns[rule.at]
+        let kind = match rank_of_code(code) { 1 => "a number", 2 => "a text", _ => "a blob" }
+        problems.add("${rows.name}: row ${rows.row.rowid}: ${column.name} ${if is_null { "is NULL, but it is NOT NULL" } else { "has $kind, which does not fit the type of the column" }}")
+    }
+}
+
+/// Whether a column may have a value with this type code. It is not NULL.
+fn Allowed.allows(allowed: Allowed, code: u64, bytes: [u8]) -> bool {
+    let kind = rank_of_code(code)
+    match allowed {
+        .Everything => true,
+        .OnlyInteger => kind == 1 && code != 7,
+        .OnlyNumber => kind == 1,
+        .OnlyText => kind == 2,
+        .OnlyBlob => kind == 3,
+        .NoNumber => kind != 1,
+        .NoTextOfNumber => kind != 2 || !number_in(bytes).whole,
+    }
+}
+
+/// Reads the values that the conditions need.
+fn RowCheck.read_for_rules(mut rows: RowCheck, record: [u8]) fails { Refused } {
+    for at in rows.reads {
+        // The number after the last column is the rowid.
+        if at == rows.schema.columns.len() { continue }
+        let value = rows.value(record, at)?
+        rows.row.values[at] = value
+    }
+}
+
+fn RowCheck.value(rows: RowCheck, record: [u8], at: u64) -> Value fails { Refused } {
+    if rows.schema.rowid_column == .Some(at) { return .Integer(rows.row.rowid) }
+    let (code, bytes) = rows.stored(record, at)
+    if is_no_number(code, bytes) { .Null } else { rows.schema.columns[at].loaded(decode_value(code, bytes)?) }
+}
+
+/// Reports each CHECK that is false. NULL means unknown, and that is allowed.
+fn RowCheck.check_rules(mut rows: RowCheck, mut p: Pager, mut problems: Problems) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    for check in rows.rules.checks { if check.truth(rows.row, mut p)? == .Some(false) { problems.add("${rows.name}: row ${rows.row.rowid}: the rule CHECK (${check.name}) is broken") } }
+}
+
+/// Adds the hash of each entry that a twin should have for this row.
+fn RowCheck.push_hashes(mut rows: RowCheck, mut p: Pager, record: [u8], source: Origin, mut hashes: Vec<u64>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let rowid: Value = .Integer(rows.row.rowid)
+    match source {
+        .Columns { columns, condition } => {
+            if condition is .Some(i) && rows.rules.partial[i] is .Some(check) && check.truth(rows.row, mut p)? != .Some(true) { return }
+            let key = std.mem.take(mut rows.key)
+            key.clear()
+            for at in columns {
+                if rows.schema.rowid_column == .Some(at) { push_key(mut key, rowid, .Binary); continue }
+                let (code, bytes) = rows.stored(record, at)
+                push_stored_key(mut key, code, bytes)
+            }
+            push_key(mut key, rowid, .Binary)
+            hashes.push(std.hash.wyhash(key, 0))
+            rows.key = key
+        }
+        .Words(index) => {
+            let words = rows.words(record, index)
+            let next = words.group(0)
+            while next is .Some(group) {
+                let key = std.bytes.Bytes.new()
+                push_stored_key(mut key, 13, words.word_at(group.from))
+                push_key(mut key, rowid, .Binary)
+                push_stored_key(mut key, 12, words.places(group))
+                hashes.push(std.hash.wyhash(key, 0))
+                next = words.group(group.to)
+            }
+        }
+        .Sizes(index) => {
+            let key = std.bytes.Bytes.new()
+            push_key(mut key, rowid, .Binary)
+            push_stored_key(mut key, 12, rows.words(record, index).sizes)
+            hashes.push(std.hash.wyhash(key, 0))
+        }
+    }
+}
+
+/// Cuts the columns of a full-text index into words, as every change of the row does it.
+fn RowCheck.words(rows: RowCheck, record: [u8], index: FullText) -> RowWords {
+    let values = unread(rows.schema.columns.len())
+    for at in index.at {
+        let (code, bytes) = rows.stored(record, at)
+        // The words of a text are those of its bytes, whether they are UTF-8 or not.
+        values[at] = if code >= 12 { .Blob(bytes.to_vec()) } else { rows.value(record, at) ?? .Null }
+    }
+    index.words_of(values)
+}
+
+// --- Twins ---
+
+fn Twin.new(move name: str, tree: IndexTree, unique: bool, move source: Origin) -> Twin { Twin { name, tree: tree.clone(), unique, source, sums: Vec.filled<u64>(PARTS, 0) } }
+
+fn Twin.add(mut twin: Twin, hash: u64) { twin.sums[hash % PARTS] = twin.sums[hash % PARTS].wrapping_add(hash) }
+
+fn Twin.subtract(mut twin: Twin, hash: u64) { twin.sums[hash % PARTS] = twin.sums[hash % PARTS].wrapping_sub(hash) }
+
+/// The entries of a twin, one after another.
+struct Entries { walk: RecordWalk, values: Vec<StoredValue>, key: std.bytes.Bytes, rowid: i64 }
+
+fn Entries.new(mut p: Pager, twin: Twin) -> Entries needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    Entries { walk: RecordWalk.new(mut p, twin.tree.root, !(twin.source is .Sizes(_)))?, values: [], key: std.bytes.Bytes.new(), rowid: 0 }
+}
+
+/// Reads the values of the entry where the walk is, and returns its hash: the same as `RowCheck.push_hashes` has for the row.
+fn Entries.hash(mut entries: Entries, twin: Twin) -> u64 fails { Refused } {
+    entries.key.clear()
+    if twin.source is .Sizes(_) {
+        entries.rowid = entries.walk.rowid
+        push_key(mut entries.key, .Integer(entries.rowid), .Binary)
+        find_fields(entries.walk.record, mut entries.values)?
+        if entries.values.len() > 1 { push_stored_key(mut entries.key, entries.values[1].code, entries.walk.record.view_range(entries.values[1].from, entries.values[1].to)) }
+    } else {
+        entries.rowid = twin.tree.read_entry(entries.walk.record, mut entries.values)?
+        for value in entries.values { push_stored_key(mut entries.key, value.code, entries.walk.record.view_range(value.from, value.to)) }
+    }
+    std.hash.wyhash(entries.key, 0)
+}
+
+/// Whether one of the first values is NULL.
+fn Entries.has_null(entries: Entries, columns: u64) -> bool { entries.values.view_of()[..columns].any { value => value.code == 0 || is_no_number(value.code, entries.walk.record.view_range(value.from, value.to)) } }
+
+/// Finds the values of an entry, and returns its rowid. The entry must have exactly the values that its tree needs.
+fn IndexTree.read_entry(tree: IndexTree, record: [u8], mut values: Vec<StoredValue>) -> i64 fails { Refused } {
+    find_fields(record, mut values)?
+    let columns = tree.order.len()
+    let count = columns + if tree.has_places { 2 } else { 1 }
+    if values.len() != count { fail Refused { reason: "it has ${values.len()} values and not $count" } }
+    if values[count - 1].to != record.len() { fail Refused { reason: "its record is longer than its values" } }
+    if tree.has_places && rank_of_code(values[columns + 1].code) != 3 { fail no_places() }
+    let rowid = values[columns]
+    if rank_of_code(rowid.code) != 1 || rowid.code == 7 { fail no_rowid() }
+    if stored_number(rowid.code, record[rowid.from..rowid.to]) is .Integer(n) { n } else { 0 }
+}
+
+/// Checks the entries of an index alone: each one can be read, they are in order, and a UNIQUE index has no key twice. Subtracts their hashes.
+fn FileCheck.entries(mut c: FileCheck, mut p: Pager, mut twin: Twin, table: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let entries = Entries.new(mut p, twin)?
+    let before = std.bytes.Bytes.new()
+    let values_before: Vec<StoredValue> = []
+    let columns = twin.tree.order.len()
+    while entries.walk.next(mut p)? {
+        if c.pages.problems.is_full() { return }
+        let hash = try { entries.hash(twin)? } catch { Refused { reason } => {
+            // `words` reports this for a full-text index.
+            if twin.source is .Columns { .. } { c.pages.problems.add("${twin.name}: an entry cannot be read: ${without_start(reason)}") }
+            continue
+        } }
+        twin.subtract(hash)
+        // `words` checks the order of a full-text index, and the pages of a table are in order already.
+        if !(twin.source is .Columns { .. }) { continue }
+        if !values_before.is_empty() {
+            let (order, at) = compare_entries(before, values_before, entries.walk.record, entries.values, twin.tree)
+            if order != .Less { c.pages.problems.add("${twin.name}: the entry for row ${entries.rowid} of $table is not in order") }
+            else if twin.unique && at == columns && !entries.has_null(columns) { c.pages.problems.add("${twin.name}: it is UNIQUE, but row ${entries.rowid} of $table has the same values as another row") }
+        }
+        std.mem.swap(mut before, mut entries.walk.record)
+        std.mem.swap(mut values_before, mut entries.values)
+    }
+}
+
+/// The order of two entries, and the number of the first value that is different.
+fn compare_entries(a: [u8], values: [StoredValue], b: [u8], others: [StoredValue], tree: IndexTree) -> (Ordering, u64) {
+    for i in 0..tree.order.len() + 1 {
+        let (value, other) = (values[i], others[i])
+        let part = part_of(tree.order, i)
+        let found = compare_stored(value.code, a[value.from..value.to], other.code, b[other.from..other.to], part.collation)
+        if found != .Equal { return (if part.descending { found.reverse() } else { found }, i) }
+    }
+    (.Equal, tree.order.len() + 1)
+}
+
+/// Checks the table with the words of a full-text index alone. For sqlite3 it is a table WITHOUT ROWID with a PRIMARY KEY of the word and the row.
+fn FileCheck.words(mut c: FileCheck, mut p: Pager, listed: Listed) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let tree = IndexTree { root: listed.page.to_u32(), order: [KeyPart { collation: .Binary, descending: false }], has_places: true }
+    let walk = RecordWalk.new(mut p, tree.root, true)?
+    let values: Vec<StoredValue> = []
+    let before = std.bytes.Bytes.new()
+    let values_before: Vec<StoredValue> = []
+    while walk.next(mut p)? {
+        if c.pages.problems.is_full() { return }
+        let rowid = try { tree.read_entry(walk.record, mut values)? } catch { Refused { reason } => { c.pages.problems.add("table ${listed.name}: a row cannot be read: ${without_start(reason)}"); continue } }
+        if rank_of_code(values[0].code) < 2 { c.pages.problems.add("table ${listed.name}: a word of row $rowid is not a text") }
+        if !values_before.is_empty() && compare_entries(before, values_before, walk.record, values, tree).0 != .Less { c.pages.problems.add("table ${listed.name}: a word of row $rowid is not in order") }
+        std.mem.swap(mut before, mut walk.record)
+        std.mem.swap(mut values_before, mut values)
+    }
+}
+
+/// Says which entries of a twin are missing and which ones are wrong, after its sums showed that some are.
+///
+/// Each part of the sums that is not 0 has at least one problem. So it is enough to look at as many parts as there may be problems.
+fn FileCheck.find_wrong_entries(mut c: FileCheck, mut p: Pager, table: Table, mut rows: RowCheck, twin: Twin) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let looks_at = Vec.filled<bool>(PARTS, false)
+    let left = c.pages.problems.most
+    for part in 0..PARTS { if twin.sums[part] != 0 && left > 0 { looks_at[part] = true; left -= 1 } }
+
+    // What should be there: the hash of each entry, and its row.
+    let missing: Map<u64, i64> = Map.new()
+    let walk = RecordWalk.new(mut p, table.tree.root, false)?
+    let hashes: Vec<u64> = []
+    while walk.next(mut p)? {
+        try { rows.read(walk.rowid, walk.record)?; rows.read_for_rules(walk.record)? } catch { Refused { .. } => continue }
+        hashes.clear()
+        rows.push_hashes(mut p, walk.record, twin.source, mut hashes)?
+        for hash in hashes { if looks_at[hash % PARTS] { missing.insert(hash, walk.rowid) } }
+    }
+    // A full-text index has many entries for one row. One problem for each row is enough.
+    let reported: Set<i64> = Set.new<i64>()
+    let entries = Entries.new(mut p, twin)?
+    while entries.walk.next(mut p)? {
+        let hash = entries.hash(twin) ?? continue
+        if !looks_at[hash % PARTS] || missing.remove(hash).is_some() || !reported.insert(entries.rowid) { continue }
+        c.pages.problems.add("${twin.name}: it has a wrong entry for row ${entries.rowid} of ${rows.name}")
+    }
+    let without = Set.new<i64>()
+    for rowid in missing.values_view() { if without.insert(rowid) { c.pages.problems.add("${twin.name}: an entry for row $rowid of ${rows.name} is missing") } }
+}

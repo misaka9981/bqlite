@@ -107,6 +107,18 @@ test "names before a query, and views" {
     ])
 }
 
+test "a check of the file takes a number of problems or a table" {
+    check_all([
+        ("pragma integrity_check", "PRAGMA integrity_check"), ("PRAGMA quick_check(5)", "PRAGMA quick_check(5)"), ("PRAGMA integrity_check = 5;", "PRAGMA integrity_check(5)"),
+        // As in sqlite3, 0 counts as no number, and a sign means nothing.
+        ("PRAGMA integrity_check(0)", "PRAGMA integrity_check"), ("PRAGMA integrity_check(-5)", "PRAGMA integrity_check(5)"),
+        ("PRAGMA integrity_check(posts)", "PRAGMA integrity_check(posts)"), ("PRAGMA quick_check('my posts')", "PRAGMA quick_check(`my posts`)"),
+        ("PRAGMA integrity_check(1.5)", "line 1, column 24: expected a whole number of problems, but found 1.5"),
+        ("PRAGMA integrity_check(posts", "line 1, column 29: expected ), but found the end of the text"),
+        ("EXPLAIN PRAGMA integrity_check", "line 1, column 9: bqlite does not support EXPLAIN PRAGMA"),
+    ])
+}
+
 test "statements about types" {
     check_all([
         ("create type size as enum ('small', 'it''s')", "CREATE TYPE size AS ENUM ('small', 'it''s')"),

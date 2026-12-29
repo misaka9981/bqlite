@@ -172,8 +172,13 @@ def sqlite(db, sql):
     """Runs SQL in the real sqlite3 and returns its output lines."""
     done = subprocess.run([*SQLITE, str(db)], input=sql.encode(), capture_output=True)
     check(done.returncode == 0 and not done.stderr, f"sqlite3 failed on {db}", sql[:300], done.stderr.decode())
+    lines = done.stdout.decode().splitlines()
+    if sql.lower().startswith("pragma integrity_check") and lines[0] == "ok":
+        # So the check of bqlite meets the files of all scripts. Some of them have things that only sqlite3 understands.
+        ours = subprocess.run([bqlite, str(db), "PRAGMA integrity_check"], capture_output=True, text=True)
+        check(ours.stdout == "ok\n" or not ours.stdout and ours.stderr.startswith("error: bqlite cannot check "), f"bqlite finds a problem in {db}, and sqlite3 does not", ours.stdout[:1000], ours.stderr[:500])
     use_wal(db)
-    return done.stdout.decode().splitlines()
+    return lines
 
 
 def shell(db, sql):

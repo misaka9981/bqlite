@@ -134,6 +134,24 @@ fn size_of(code: u64, left: u64) -> u64 fails { Refused } {
     size
 }
 
+/// Where a value lies in its record, and its type code.
+@derive(Copy)
+struct StoredValue { code: u64, from: u64, to: u64 }
+
+/// Finds the values of a record, but does not read them. So a text may have any bytes.
+fn find_fields(record: [u8], mut fields: Vec<StoredValue>) fails { Refused } {
+    fields.clear()
+    let header = header_of(record)?
+    let (at, from) = (header.next, header.value)
+    while at < header.value {
+        let code = read_varint(record[..header.value], at)?
+        let to = from + size_of(code.value, record.len() - from)?
+        fields.push(StoredValue { code: code.value, from, to })
+        at = code.next
+        from = to
+    }
+}
+
 /// Reads from a record only the values at the positions `wanted`, from the smallest to the largest, and puts them into `row` at the
 /// same positions. The rest of `row` stays as it is. The record is checked as `decode_record` does it, also the values that nobody
 /// wants. Returns how many values the record has.
@@ -192,9 +210,7 @@ fn signed_integer(bytes: [u8]) -> i64 {
 
 fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {
     if code == 0 { return .Null }
-    if code < 7 { return .Integer(signed_integer(bytes)) }
-    if code == 7 { return .Real(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))) }
-    if code < 10 { return .Integer((code - 8).cast_signed()) }
+    if code < 10 { return stored_number(code, bytes) }
     if code % 2 == 0 { return .Blob(bytes.to_vec()) }
     .Text(try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail not_utf8() })
 }

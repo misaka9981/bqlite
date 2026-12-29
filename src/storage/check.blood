@@ -1,0 +1,243 @@
+namespace bqlite
+
+// PRAGMA integrity_check, the part about pages. It does not know what the rows mean: see src/exec/check.blood.
+//
+//   Each page of the file has one use, and only one:
+//
+//   | page 1 | page of a tree | overflow page | free page | pointer map | lock page |
+//
+// So this goes through the list of free pages and through all trees, and sets a bit for each page. A bit that is set already is a page
+// with two uses, and a page without a bit at the end is lost. This also ends every circle.
+//
+// What must be true inside a page is not here: `Page.check`, `Page.layout_problem`, `open_page`, and `Pager.child_of` say it.
+
+/// The problems so far, up to the number that the statement asked for.
+struct Problems { list: Vec<str>, most: u64 }
+
+fn Problems.add(mut problems: Problems, move problem: str) { if !problems.is_full() { problems.list.push(problem) } }
+
+fn Problems.is_full(problems: Problems) -> bool { problems.list.len() >= problems.most }
+
+struct PageCheck {
+    problems: Problems,
+    /// One bit for each page. Page 0 does not exist, and its bit is never set.
+    used: Vec<u64>,
+    /// Whether the file has pointer maps, because sqlite3 made it with auto_vacuum. They say for each page who points to it.
+    has_maps: bool,
+    /// The pointer map that was read last, and its number.
+    map: std.bytes.Bytes,
+    map_page: u32,
+    /// For `Page.layout_problem`.
+    spans: Vec<u64>,
+}
+
+/// What a pointer map says about a page: why somebody points to it. The numbers are those of the file format.
+@derive(Copy, Eq)
+enum Pointer { Root, Free, FirstOverflow, NextOverflow, Child }
+
+fn PageCheck.new(mut p: Pager, most: u64) -> PageCheck needs { std.sys.Fs } fails { std.sys.IoError } {
+    let has_maps = std.bytes.load_u32_be(p.read_page(1)?, 52) != 0
+    PageCheck { problems: Problems { list: [], most }, used: Vec.filled<u64>(p.header.page_count.to_u64() / 64 + 1, 0), has_maps, map: std.bytes.Bytes.new(), map_page: 0, spans: [] }
+}
+
+/// Notes that something uses the page. Returns false if the page cannot be used for this.
+fn PageCheck.use_page(mut c: PageCheck, p: Pager, number: u32, user: str) -> bool {
+    if number != 1 && !p.has_page(number) {
+        c.problems.add("$user: it needs page $number, but this is no page for data in the file")
+        return false
+    }
+    let bit: u64 = 1 << (number % 64).to_u64()
+    let at = (number / 64).to_u64()
+    if c.used[at] & bit != 0 {
+        c.problems.add("$user: page $number has another use already")
+        return false
+    }
+    c.used[at] |= bit
+    true
+}
+
+/// Checks a tree with all its pages. Returns how many rows or entries it has, or `None` if something is wrong with it.
+/// `name` is what the tree belongs to, for the messages.
+fn PageCheck.tree(mut c: PageCheck, mut p: Pager, root: u32, of_index: bool, name: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let problems = c.problems.list.len()
+    let count: u64 = 0
+    // How many pages stand on the way to a leaf page. It must be the same for each one.
+    let levels: u64 = 0
+    let path: Vec<Step> = []
+    let next: Option<Step> = .Some(Step { number: root, at: 0, min: std.i64.MIN, max: std.i64.MAX })
+    loop {
+        if next is .Some(step) && c.use_page(p, step.number, name) && c.page(mut p, path, step, of_index, name)? { path.push(step) }
+        next = .None
+        if path.is_empty() || c.problems.is_full() { break }
+        let last = path.len() - 1
+        let step = path[last]
+        let page = p.tree_page(step.number)?
+        if step.at == 0 && (page.is_leaf() || of_index) { count += page.len() }
+        if page.is_leaf() {
+            if levels == 0 { levels = path.len() }
+            if path.len() != levels { c.problems.add("$name: page ${step.number} is a leaf page on level ${path.len()}, but another one is on level $levels") }
+        }
+        if page.is_leaf() || step.at > page.len() { path.truncate(last); continue }
+        path[last].at += 1
+        try { next = .Some(p.child_of(step, page, step.at)?) } catch { Refused { reason } => c.problems.add("$name: ${without_start(reason)}") }
+        if next is .Some(child) { c.check_pointer(mut p, child.number, .Child, step.number)? }
+    }
+    if c.problems.list.len() == problems { .Some(count) } else { .None }
+}
+
+/// Checks one page of a tree, below the pages of the path, and the overflow pages of its records. Returns false if nobody can read it.
+fn PageCheck.page(mut c: PageCheck, mut p: Pager, path: [Step], step: Step, of_index: bool, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let number = step.number
+    try {
+        if p.tree_page(number)?.of_index != of_index { fail Refused { reason: "it is a page of ${if of_index { "a table and not of an index" } else { "an index and not of a table" }}" } }
+        let _ = open_page(mut p, path, step, of_index)?
+    } catch {
+        Refused { reason } => {
+            c.problems.add("$name: page $number: ${without_start(reason)}")
+            return false
+        }
+        _ => ?
+    }
+    let page = p.tree_page(number)?
+    // On page 1, the file header can take the room of the only cell.
+    if !page.is_leaf() && page.len() == 0 && number != 1 { c.problems.add("$name: page $number is an interior page without a cell") }
+    if page.layout_problem(mut c.spans)? is .Some(reason) { c.problems.add("$name: page $number: $reason") }
+    let long: Vec<Cell> = []
+    for i in 0..page.len() {
+        let cell = page.cell(i)?
+        if cell.size > 0 && page.bytes.byte(cell.record) < 2 { c.problems.add("$name: page $number: the record of cell $i has a wrong header size") }
+        if !cell.is_whole() { long.push(cell) }
+    }
+    for cell in long { c.overflow(mut p, cell, number, of_index, name)? }
+    true
+}
+
+/// Checks that the overflow pages of a record are as many as its size needs.
+fn PageCheck.overflow(mut c: PageCheck, mut p: Pager, cell: Cell, number: u32, of_index: bool, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let of = if of_index { "an entry in page $number" } else { "row ${cell.rowid} in page $number" }
+    if cell.size > p.header.page_count.to_u64() * p.header.page_size.to_u64() { return c.problems.add("$name: $of has ${cell.size} bytes, which is more than the file") }
+    let missing = cell.overflow_pages(p.header.usable())
+    let (before, next) = (number, cell.overflow)
+    let why: Pointer = .FirstOverflow
+    while missing > 0 && next != 0 {
+        c.check_pointer(mut p, next, why, before)?
+        if !c.use_page(p, next, "$name: $of") { return }
+        before = next
+        next = std.bytes.load_u32_be(p.read_page(next)?, 0)
+        why = .NextOverflow
+        missing -= 1
+    }
+    if missing > 0 { c.problems.add("$name: $of ends too early, $missing overflow pages are missing") }
+    if next != 0 { c.problems.add("$name: $of has more overflow pages than its size needs, the first one is page $next") }
+}
+
+/// Checks the list of free pages.
+fn PageCheck.free_pages(mut c: PageCheck, mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = "the list of free pages"
+    let count: u64 = 0
+    let next = p.header.first_trunk
+    while next != 0 && !c.problems.is_full() {
+        c.check_pointer(mut p, next, .Free, 0)?
+        // The first page that comes again ends this.
+        if !c.use_page(p, next, name) { return }
+        let trunk = p.read_page(next)?
+        let listed = std.bytes.load_u32_be(trunk, 4)
+        if listed > most_listed(p.header) { return c.problems.add("$name: page $next lists $listed pages, which is more than fit in it") }
+        for i in 0..listed {
+            let number = std.bytes.load_u32_be(trunk, listed_at(i))
+            c.check_pointer(mut p, number, .Free, 0)?
+            let _ = c.use_page(p, number, name)
+        }
+        count += 1 + listed.to_u64()
+        next = std.bytes.load_u32_be(trunk, 0)
+    }
+    if count != p.header.free_pages.to_u64() { c.problems.add("$name: it has $count pages, but the file header says ${p.header.free_pages}") }
+}
+
+/// Reports the pages without a use, after everything that can use a page was checked. `largest_root` is the largest root of a tree.
+fn PageCheck.lost_pages(mut c: PageCheck, mut p: Pager, largest_root: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = p.read_page(1)?
+    let stored = std.bytes.load_u32_be(first, 52)
+    if c.has_maps && stored != largest_root { c.problems.add("the file header says that page $stored is the largest root of a table or an index, but it is page $largest_root") }
+    if !c.has_maps && std.bytes.load_u32_be(first, 64) != 0 { c.problems.add("the file header turns on incremental vacuum, but the file has no pointer maps") }
+    for number in 1..=p.header.page_count {
+        if c.problems.is_full() { return }
+        let is_used = c.used[(number / 64).to_u64()] & 1 << (number % 64).to_u64() != 0
+        let is_map = c.has_maps && map_page_of(number, p.header) == number
+        if is_map && is_used { c.problems.add("page $number is a pointer map, but something else uses it too") }
+        if !is_map && !is_used && number != lock_page(p.header.page_size) { c.problems.add("page $number: nothing uses it, and it is not in the list of free pages") }
+    }
+}
+
+// --- Pointer maps ---
+//
+//   | map | page | page | ... | map | page | ...        a map has 5 bytes for each page behind it: | why | who points to it |
+
+/// The number of the pointer map with the entry of a page. For a map itself, this is its own number.
+fn map_page_of(number: u32, h: Header) -> u32 {
+    if number < 2 { return 0 }
+    let pages = h.usable().to_u32() / 5 + 1
+    let map = (number - 2) / pages * pages + 2
+    if map == lock_page(h.page_size) { map + 1 } else { map }
+}
+
+/// Checks what the pointer map says about a page, if the file has one.
+fn PageCheck.check_pointer(mut c: PageCheck, mut p: Pager, number: u32, why: Pointer, from: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A page that does not exist is reported by `use_page`.
+    if !c.has_maps || !p.has_page(number) { return }
+    let map = map_page_of(number, p.header)
+    if map >= number { return }
+    if map != c.map_page {
+        c.map = p.read_page(map)?
+        c.map_page = map
+    }
+    let at = (number - map - 1).to_u64() * 5
+    let (code, stored) = (c.map.byte(at), std.bytes.load_u32_be(c.map, at + 1))
+    let wanted: u8 = match why { .Root => 1, .Free => 2, .FirstOverflow => 3, .NextOverflow => 4, .Child => 5 }
+    if (code, stored) != (wanted, from) { c.problems.add("the pointer map in page $map has the wrong entry $code, $stored for page $number. It should be $wanted, $from") }
+}
+
+/// The reason without its first words. They are in most reasons, and a list of problems does not need them in each line.
+fn without_start(reason: str) -> str {
+    let start = "the file is damaged: "
+    if reason.starts_with(start) { reason[start.len()..].clone() } else { reason.clone() }
+}
+
+// --- All records of a tree ---
+
+/// Goes through the records of a tree in their order, and reads no value. Only for a tree that `PageCheck.tree` found right, because
+/// this would never end in a circle of pages.
+struct RecordWalk {
+    way: Way,
+    /// The whole record, and its rowid if the tree is a table.
+    record: std.bytes.Bytes,
+    rowid: i64,
+}
+
+fn RecordWalk.new(mut p: Pager, root: u32, of_index: bool) -> RecordWalk needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let way = Way.new(mut p, [open_root_page(mut p, root, of_index)?])?
+    way.go_down(mut p, .Forward)?
+    RecordWalk { way, record: std.bytes.Bytes.new(), rowid: 0 }
+}
+
+/// Goes to the next record. Returns false after the last one.
+fn RecordWalk.next(mut walk: RecordWalk, mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    while !walk.way.steps.is_empty() {
+        let last = walk.way.steps.len() - 1
+        let at = walk.way.steps[last].at
+        let page = walk.way.pages[last]
+        if at == page.len() { walk.way.go_up(); continue }
+        let (is_leaf, has_record) = (page.is_leaf(), page.is_leaf() || page.of_index)
+        if has_record {
+            let cell = page.cell(at)?
+            walk.rowid = cell.rowid
+            walk.record.clear()
+            walk.record.push_bytes(page.record(cell))
+            if !cell.is_whole() { walk.record.push_bytes(p.read_overflow(cell)?.bytes) }
+        }
+        walk.way.steps[last].at = at + 1
+        if !is_leaf { walk.way.go_down(mut p, .Forward)? }
+        if has_record { return true }
+    }
+    false
+}

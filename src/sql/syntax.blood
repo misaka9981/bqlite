@@ -38,6 +38,8 @@ pub enum Statement {
     BusyTimeout(Option<u64>),
     /// PRAGMA foreign_keys. `None` asks whether the session follows them.
     ForeignKeys(Option<bool>),
+    /// `PRAGMA integrity_check` and `PRAGMA quick_check`.
+    CheckFile(CheckFile),
     /// `ANALYZE`, with the name of a table or an index, or without one for everything.
     Analyze(Option<Name>),
     /// `EXPLAIN` and `EXPLAIN QUERY PLAN` both ask for the plan of a statement.
@@ -372,6 +374,18 @@ pub struct CreateIndex {
     pub sql: str,
 }
 
+/// What a check of the file looks at. A quick one does not compare indexes with their tables.
+pub struct CheckFile {
+    pub quick: bool,
+    /// Only this table and its indexes.
+    pub only: Option<Name>,
+    /// How many problems it may report.
+    pub most: Option<u64>,
+}
+
+/// The name of the PRAGMA. The column of the answer has it too.
+pub fn CheckFile.name(check: CheckFile) -> str { if check.quick { "quick_check" } else { "integrity_check" } }
+
 /// `CREATE FULLTEXT INDEX name ON table(columns)`. sqlite3 does not have it.
 pub struct CreateFullText { pub name: Name, pub table: Name, pub if_not_exists: bool, pub columns: Vec<Name> }
 
@@ -389,6 +403,7 @@ pub enum TableChange {
 
 /// What sqlite3 does by itself when rows change. bqlite cannot run it. It only reads the names in it for ALTER TABLE.
 pub struct CreateTrigger {
+    pub name: Name,
     /// The table or view whose rows change.
     pub table: Name,
     /// Whether a changed row has an old version and a new one: `OLD.a` and `NEW.a`.
@@ -595,6 +610,7 @@ impl Show for Statement {
             },
             .ForeignKeys(on) => "PRAGMA foreign_keys${if on is .Some(yes) { if yes { " = ON" } else { " = OFF" } } else { "" }}",
             .BusyTimeout(milliseconds) => "PRAGMA busy_timeout${if milliseconds is .Some(n) { " = $n" } else { "" }}",
+            .CheckFile(check) => "PRAGMA ${check.name()}${if check.only is .Some(name) { "($name)" } else if check.most is .Some(n) { "($n)" } else { "" }}",
             .Analyze(name) => "ANALYZE${after(" ", name)}",
             .Explain(statement) => "EXPLAIN QUERY PLAN $statement",
             .ExplainAnalyze(select) => "EXPLAIN ANALYZE $select",

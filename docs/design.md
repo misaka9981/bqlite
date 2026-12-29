@@ -965,3 +965,48 @@ rain      9  7000                          the short list decides how much of th
 - **Marks are decided by bytes, not by words.** 京天 and 天气 are two words of the index, but share a character in 北京天气, so they get one pair of marks. A search for one character finds a pair and marks only that character.
 - **Measured,** 100,000 rows next to FTS5: the ten best rows of a word in most rows take 7.8 ms, 0.07 times as long. Two such words take 0.12 times, a phrase 0.32, and a rare word 0.57 times as long. `highlight` of 1,000 texts of 2,000 words takes 1.13 times as long. The first `rank` of a session takes 2.8 ms, and FTS5 needs 1.0 ms, because FTS5 keeps the totals in the file.
 - **Not covered:** the words of the marks are cut again from the text, so `highlight` of long texts takes as long as cutting them. After any change of the index, the next `rank` reads `s_docs` again.
+
+## Block 16: backup and restore
+
+Question: how do you copy a database that never stands still, and how do you know that the copy is good?
+
+```text
+bqlite shop.db "PRAGMA integrity_check"                      is every page, row, and index entry right?
+bqlite shop.db ".backup monday.db"                           one state, while others write
+bqlite archive shop.db ./archive                             every commit from now on
+bqlite restore ./archive shop-new.db --time '2026-12-30 14:59:00'     the state just before the wrong DELETE
+```
+
+| Part | What it adds |
+|---|---|
+| 16a | `PRAGMA integrity_check`: is the whole file right |
+| 16b | A backup of one state while others write, and logs that nobody can mix up |
+| 16c | A copy of every commit in a folder, and restoring any of them |
+
+- **A copy that nobody checked is no backup.** So the check comes first, and backup and restore use it.
+- **The log already has every commit** as whole pages, in order, with checksums. To keep a copy of it is to keep the history.
+- **Nothing is ever overwritten.** A backup or a restored file is written under another name, made safe, checked, and only then gets its name. If that name exists, it is refused.
+- **The target is a folder.** Copying it to another computer is the work of other programs.
+
+### 16a: PRAGMA integrity_check
+
+```text
+posts:   row 7 'rain'    row 8 'sun'       should have:  hash(rain, 7) + hash(sun, 8)
+index:   'rain', 7       'sun', 9          has:          hash(rain, 7) + hash(sun, 9)       the difference is not 0
+```
+
+| File | Owns |
+|---|---|
+| `src/storage/check.blood` | Pages: each one has exactly one use, trees, overflow pages, the list of free pages, pointer maps |
+| `src/exec/check.blood` | Records: the list of tables, rows and their rules, indexes against their tables, full-text words |
+| `src/storage/page.blood`, `layout_problem` | What must be true of the free space in a page. Only the check asks for it |
+| `tests/compare_check.py` | Damages files, and asks sqlite3 for its verdict |
+
+- **One bit for each page.** The check goes through the list of free pages and all trees. A bit that is set already is a page with two uses, and a page without a bit is lost. This also ends every circle.
+- **An index is compared by sums.** To look up each row in each index is a random read for each entry. The check goes through the table once and through each index once, and adds up hashes. The order does not matter, and an entry that is there twice counts twice. The sum has 1,024 parts. If one is wrong, a second pass keeps only the entries of the wrong parts, and names the rows.
+- **It is an ordinary reader.** It sees one snapshot and its own changes, and takes no write lock. In `BEGIN CONCURRENT`, the answer `ok` counts no row as read, because no commit breaks the file. After a problem all rows count, because the next commit could repair it.
+- **`ok` means that everything was checked.** If bqlite does not understand a table, such as one `WITHOUT ROWID`, it checks the pages, and then ends with an error that names the table.
+- **Full-text indexes:** only bqlite knows which words must be in them. An old index is no problem, because `REINDEX` makes it new.
+- **Measured:** 1,000,000 rows with 2 indexes take 0.24 seconds, and 1.9 seconds in sqlite3. Reading and copying pages takes most of it.
+- **sqlite3 judges the verdict.** In about 3% of the damaged files the two disagree on purpose. `tests/compare_check.py` lists each reason and counts it. For example, with a view in the file, sqlite3 can skip the free pages.
+- **Not covered:** the rules of domains and enums are not in the `CREATE TABLE`, so neither program checks them here. Damaged SQL of a view or a trigger is not reported. Pages that the session has in its memory are not read from the disk again.

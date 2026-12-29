@@ -58,6 +58,12 @@ CREATE TABLE ids(x INTEGER);
 INSERT INTO ids SELECT value * 7919 % {BIG} + 1 FROM generate_series(1, 100000);
 ANALYZE;
 """
+CHECKED = f"""
+CREATE TABLE n(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, s TEXT);
+INSERT INTO n SELECT value, value * 7919 % {BIG + 3}, value * 31337 % 100003, 'word ' || (value * 733 % 9973) FROM generate_series(1, {BIG});
+CREATE INDEX n_k ON n(k);
+CREATE INDEX n_s ON n(s, v);
+"""
 # Everybody has 10 people below him, and the view shows their titles.
 TREE = f"""
 CREATE TABLE staff(id INTEGER PRIMARY KEY, boss INTEGER, name TEXT);
@@ -131,6 +137,7 @@ WORKLOADS = {
     "recursion": ("a recursive query counts to 1,000,000", PLAIN, lambda: "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 1000000) SELECT count(*), sum(i) FROM r;\n"),
     "tree": ("a recursive query walks a tree of 100,000 rows", TREE, lambda: "WITH RECURSIVE below(id, depth) AS (SELECT 0, 0 UNION ALL SELECT staff.id, depth + 1 FROM below JOIN staff ON boss = below.id) SELECT count(*), sum(id), max(depth) FROM below;\n"),
     "view": ("find 20,000 values by index through a view", TREE, finds_in_view),
+    "check": ("integrity_check of 1,000,000 rows with 2 indexes", CHECKED, lambda: "PRAGMA integrity_check;\n"),
 }
 
 
@@ -166,7 +173,7 @@ def measure(name, commands, runs, folder, start):
     script.write_text(sql)
     for_sqlite.write_text(FULL_SYNC + sql if name == "D" else sql)
     # A workload that also changes something starts with a new copy each time, and both its answers and its rows are checked.
-    is_query = "SELECT" in sql
+    is_query = "SELECT" in sql or "PRAGMA" in sql
     changes_file = any(word in sql for word in ("INSERT", "UPDATE", "DELETE"))
     times = {program: [] for program in commands}
     right = None
@@ -216,7 +223,7 @@ def main():
         if len(commands) != max(len(options.programs), 1) + 1:
             parser.error("give each program another name: NAME=PATH")
         starts = {}
-        print(f"{'best / middle ms':54}" + "".join(f"{name:>24}" for name in commands))
+        print(f"{'best / middle ms':56}" + "".join(f"{name:>24}" for name in commands))
         for name in options.only:
             what, tables, _ = WORKLOADS[name]
             if tables not in starts:
@@ -225,7 +232,7 @@ def main():
             times = measure(name, commands, options.runs, folder, starts[tables])
             middle = {program: statistics.median(runs) for program, runs in times.items()}
             cells = [f"{min(runs):.0f} / {middle[program]:.0f}" + ("" if program == "sqlite3" else f" {middle[program] / middle['sqlite3']:5.1f}x") for program, runs in times.items()]
-            print(f"{name + ': ' + what:54}" + "".join(f"{cell:>24}" for cell in cells), flush=True)
+            print(f"{name + ': ' + what:56}" + "".join(f"{cell:>24}" for cell in cells), flush=True)
 
 
 if __name__ == "__main__":

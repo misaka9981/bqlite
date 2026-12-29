@@ -217,8 +217,7 @@ fn compare_records(a: [u8], b: [u8], order: [KeyPart]) -> Ordering fails { Refus
         let bytes = a[from..from + size_of(code.value, a.len() - from)?]
         let other_bytes = b[other_from..other_from + size_of(other.value, b.len() - other_from)?]
         let part = part_of(order, i)
-        let is_text = code.value >= 12 && code.value % 2 == 1 && other.value >= 12 && other.value % 2 == 1
-        let found = if is_text { compare_texts(bytes, other_bytes, part.collation) } else { compare_with_bytes(decode_value(code.value, bytes)?, other.value, other_bytes, part.collation)? }
+        let found = compare_stored(code.value, bytes, other.value, other_bytes, part.collation)
         if found != .Equal { return if part.descending { found.reverse() } else { found } }
         at = code.next
         from += bytes.len()

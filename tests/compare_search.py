@@ -122,7 +122,7 @@ def index_in(file, name):
         while places:
             count, place = places.pop(0), 0
             if not count and not places:
-                check(False, f"the places of {word} in row {doc} end with an empty column")
+                raise ValueError(f"the places of {word} in row {doc} end with an empty column")
             for _ in range(count):
                 place += places.pop(0)
                 words.add((word.decode(), doc, column, place))

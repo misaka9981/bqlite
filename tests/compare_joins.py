@@ -235,6 +235,8 @@ def compare_plans(db, seed):
     # Starting the shell takes a few milliseconds.
     chosen = measure(db, sql, "", 60)
     others = {way: measure(db, sql, way, max(1, chosen[2] / 200)) for way in ["loops", "hashes", *(str(i) for i in range(1, 40 if FULL else 9))]}
+    # One run can be slow by chance. The best of the others is the fastest of many, so the chosen plan gets more runs too.
+    chosen = min([chosen, *(measure(db, sql, "", 60) for _ in range(3))], key=lambda run: run[2])
     found = {"": chosen, **{way: run for way, run in others.items() if run}}
     for way, (rows, _, _, plan) in found.items():
         check(rows == wanted, "a plan gives other rows", f"{sql};", f"joins {way or 'by cost'}", plan, f"bqlite:  {rows[:300]}", f"sqlite3: {wanted[:300]}")

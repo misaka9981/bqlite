@@ -535,3 +535,68 @@ test "the commits of a deleted log are not mixed with those of the next log" {
         assert rows_now(mut other, "SELECT id FROM people WHERE id > 9")? == ["20"]
     }
 }
+
+// --- PRAGMA integrity_check in transactions ---
+//
+// tests/compare_check.py damages files in many ways, and asks sqlite3 about them.
+
+/// The problems that a check of the whole file finds.
+priv fn problems_of(mut p: Pager) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let found = run_check(mut p, CheckFile { quick: false, only: .None, most: .None }, std.sys.Clock.wall())?
+    assert found.unchecked.is_none()
+    found.problems
+}
+
+/// Removes Bob, who is 40 years old, from the index by_age and not from the table. No statement does this.
+priv fn forget_bob(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let index = read_catalog(mut p)?.open("people")?.indexes[0].tree.clone()
+    p.start_writing()?
+    p.note_row_change("people", .None, .None)
+    assert index.delete(mut p, [.Integer(40), .Integer(5)])?
+}
+
+const BOB_IS_MISSING: str = "index by_age: an entry for row 5 of table people is missing"
+
+test "a check sees the changes of its own transaction, and also the index entries that are not in their pages yet" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for concurrent in [false, true] {
+            let two = two_sessions()?
+            defer two.close()
+            if concurrent { two.a.begin_concurrent()? } else { two.a.begin()? }
+            let _ = run(mut two.a, "INSERT INTO people(name, age) VALUES ('Dan', 7), ('Eve', NULL)")?
+            let _ = run(mut two.a, "UPDATE people SET age = age + 1 WHERE id = 1")?
+            assert problems_of(mut two.a)?.is_empty()
+            forget_bob(mut two.a)?
+            assert problems_of(mut two.a)? == [BOB_IS_MISSING]
+            // The check took no lock and changed nothing for the others.
+            assert problems_now(mut two.b)?.is_empty()
+            two.a.rollback()
+            assert problems_now(mut two.a)?.is_empty()
+            std.sys.Fs.remove(SCHOOL)?
+        }
+    }
+}
+
+priv fn problems_now(mut p: Pager) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.begin()?
+    defer p.rollback()
+    problems_of(mut p)?
+}
+
+test "after the answer ok, other commits are no conflict, but after a problem they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let two = two_sessions()?
+        defer two.close()
+        // After a problem, every table counts as read.
+        for (broken, other) in [(false, "UPDATE people SET name = 'Anna' WHERE id = 1"), (true, "UPDATE people SET name = 'Anne' WHERE id = 1"), (true, "INSERT INTO notes VALUES ('late')")] {
+            if broken && problems_now(mut two.a)?.is_empty() { two.a.begin()?; forget_bob(mut two.a)?; two.a.commit()? }
+            two.a.begin_concurrent()?
+            assert problems_of(mut two.a)?.is_empty() != broken
+            let _ = run(mut two.a, "INSERT INTO notes VALUES ('checked')")?
+            // This is another row, but it could be the one that repairs the file.
+            commit_alone(mut two.b, [other.clone()])?
+            assert problems_of(mut two.a)?.is_empty() != broken
+            assert why_no_commit(mut two.a)?.contains("Please try again") == broken
+        }
+    }
+}

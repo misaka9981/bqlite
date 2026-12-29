@@ -89,6 +89,13 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
     let failed: Option<str> = .None
     let planned = false
     try {
+        if typed.statement is .Some(.CheckFile(check)) {
+            // It has no plan, because it must also work if nobody can read the list of tables.
+            planned = true
+            shell.check_file(check)?
+            if alone { shell.session.pager.commit()? }
+            return
+        }
         let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, std.sys.Clock.wall(), shell.joins)?
         planned = true
         match move work {
@@ -164,6 +171,14 @@ fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { s
     shell.print_answer(["journal_mode"], [.Text(if has_log { "wal" } else { "delete" })])?
 }
 
+/// Prints a row for each problem in the file, or one with `ok`.
+fn Shell.check_file(mut shell: Shell, check: CheckFile) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let found = run_check(mut shell.session.pager, check, std.sys.Clock.wall())?
+    if found.problems.is_empty() && found.unchecked.is_none() { found.problems.push("ok") }
+    shell.print_returned([check.name()], [[.Text(problem.clone())] for problem in found.problems])?
+    if found.unchecked is .Some(reason) { fail Refused { reason } }
+}
+
 /// A statement that is ready to run.
 enum Work { Print(Plan), Insert(PlainInsert), Change(ChangePlan), Explain(str) }
 
@@ -180,7 +195,7 @@ fn Typed.new(move sql: str, move tokens: Vec<Token>) -> Typed { Typed { shape: s
 
 /// Whether it needs no lock for writing.
 fn Typed.only_reads(typed: Typed) -> bool {
-    match typed.statement { .Some(statement) => statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_), .None => typed.tokens[0].reads(typed.sql, "SELECT") }
+    match typed.statement { .Some(statement) => statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_) | .CheckFile(_), .None => typed.tokens[0].reads(typed.sql, "SELECT") }
 }
 
 /// Whether there must be a file before this can run.

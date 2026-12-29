@@ -130,7 +130,7 @@ fn count_schema_change(mut pager: Pager) needs { std.sys.Fs } fails { std.sys.Io
 pub struct Catalog {
     pub list: Vec<Listed>,
     page_count: i64,
-    /// The schema format of the file. See `Catalog.choose_order`.
+    /// The schema format of the file. See `Catalog.choose_order`. SQLite looks only at the last of its four bytes.
     format: u32,
     /// Empty until `Catalog.read_statistics`.
     statistics: Statistics,
@@ -172,7 +172,7 @@ fn Catalog.with_list(catalog: Catalog, move list: Vec<Listed>) -> Catalog {
 pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let first = pager.read_page(1)?
     if std.bytes.load_u32_be(first, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
-    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44), statistics: Statistics.new(), types: [], foreign_keys_count: true, joins: .Cheapest }
+    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44) & 0xFF, statistics: Statistics.new(), types: [], foreign_keys_count: true, joins: .Cheapest }
     let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     while cursor.next(mut pager)? is .Some(raw) {
         let row = decode_record(raw.record)?

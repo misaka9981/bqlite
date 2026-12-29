@@ -59,18 +59,20 @@ fn Catalog.indexes(catalog: Catalog, mut schema: Schema) -> Vec<Index> {
 
 /// Finds the pages of an index and adds it to the others. Without `known`, the CREATE INDEX in the list says what it is.
 fn Catalog.add_index(catalog: Catalog, mut schema: Schema, mut found: Vec<Index>, name: str, known: Option<Index>) {
-    try {
-        let .Some(listed) = catalog.find_listed("index", name) else { fail Refused { reason: "it is missing in the list of tables" } }
-        let index = if known is .Some(index) { index.clone() } else {
-            let .Some(.CreateIndex(create)) = parse(listed.sql)? else { fail Refused { reason: "it has no CREATE INDEX" } }
-            index_of(create, schema)?
-        }
-        catalog.place(mut index, listed)?
-        index.counts = catalog.statistics.counts.get_cloned(std.text.ascii_lower_str(name)) ?? []
-        found.push(index)
-    } catch {
+    try { found.push(catalog.read_index(schema, name, known)?) } catch {
         Refused { reason } => { if schema.read_only.is_none() { schema.read_only = .Some("bqlite cannot keep the index $name up to date: $reason") } },
     }
+}
+
+fn Catalog.read_index(catalog: Catalog, schema: Schema, name: str, known: Option<Index>) -> Index fails { Refused } {
+    let .Some(listed) = catalog.find_listed("index", name) else { fail Refused { reason: "it is missing in the list of tables" } }
+    let index = if known is .Some(index) { index.clone() } else {
+        let .Some(.CreateIndex(create)) = parse(listed.sql)? else { fail Refused { reason: "it has no CREATE INDEX" } }
+        index_of(create, schema)?
+    }
+    catalog.place(mut index, listed)?
+    index.counts = catalog.statistics.counts.get_cloned(std.text.ascii_lower_str(name)) ?? []
+    index
 }
 
 fn Catalog.place(catalog: Catalog, mut index: Index, listed: Listed) fails { Refused } {

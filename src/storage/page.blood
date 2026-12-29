@@ -103,6 +103,47 @@ pub fn Page.check(mut page: Page) fails { Refused } {
     page.checked = true
 }
 
+/// Says what is wrong in the layout of a page that `check` accepted, if something is. The cells and the free blocks must fill the space from
+/// the first cell to the end, except for the few bytes that the header counts as lost.
+///
+/// bqlite can read and change a page without this: see `pack`. But sqlite3 writes new cells into the free blocks, over whatever is there.
+/// `spans` is only memory that the caller uses again.
+fn Page.layout_problem(page: Page, mut spans: Vec<u64>) -> Option<str> fails { Refused } {
+    // Each span is one number, so that sorting them is fast: | where it starts | where it ends |
+    spans.clear()
+    for i in 0..page.len() {
+        let cell = page.cell(i)?
+        // The smallest cell takes 4 bytes, because a free block needs as many when the cell goes.
+        spans.push(cell.from << 32 | std.num.max(cell.to, cell.from + 4))
+    }
+    let block = std.bytes.load_u16_be(page.bytes, page.start + 1).to_u64()
+    let before = page.cells_begin()
+    while block != 0 {
+        // Each one comes after the one before, so this ends.
+        if block < before || block + 4 > page.end { return .Some("the list of free blocks goes to byte $block, where no free block can be") }
+        let size = std.bytes.load_u16_be(page.bytes, block + 2).to_u64()
+        if size < 4 || block + size > page.end { return .Some("the free block at byte $block has the wrong size $size") }
+        spans.push(block << 32 | block + size)
+        // Free blocks with fewer than 4 bytes between them would be one block.
+        before = block + size + 4
+        block = std.bytes.load_u16_be(page.bytes, block).to_u64()
+    }
+    spans.sort()
+    let lost: u64 = 0
+    let end = page.cells_begin()
+    for span in spans {
+        let from = span >> 32
+        if from < end { return .Some("two cells or free blocks share byte $from") }
+        lost += from - end
+        end = span & 0xFFFFFFFF
+    }
+    if end > page.end { return .Some("a cell goes past the end") }
+    lost += page.end - end
+    let stored = page.bytes.byte(page.start + 7).to_u64()
+    if lost != stored { return .Some("$lost bytes between its cells are lost, but its header says $stored") }
+    .None
+}
+
 pub fn Page.is_leaf(page: Page) -> bool { page.bytes.byte(page.start) >= 10 }
 
 /// How many cells the page has. An interior page has one more child than cells.
