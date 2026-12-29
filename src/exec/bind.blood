@@ -111,6 +111,7 @@ fn Planner.bind_other(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             for argument in arguments { no_enum(argument, expr)? }
             call_of(.Glob, arguments)
         }
+        .Match { value, query } => p.bind_match(value, query, expr)?,
         .Between { value, low, high } => {
             let parts: Vec<Bound> = [p.bind(value)?, p.bind(low)?, p.bind(high)?]
             let _ = p.same_type(mut parts, expr)?

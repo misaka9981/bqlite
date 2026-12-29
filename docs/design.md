@@ -21,14 +21,14 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/catalog/` | Which tables exist, and the operations on them |
 | `src/sql/`, `src/exec/` | Block 5: SQL text into a syntax tree, and the operators that run a query |
 | `src/txn/` | Block 9: transactions that write at the same time |
-| `src/search/` | Block 15: cutting a text into words |
+| `src/search/` | Block 15: cutting a text into words, reading a search, and finding its rows |
 | `src/shell/` | Block 14e: the shell, how rows look, `.dump`, and `.import`. `src/main.blood` reads the arguments |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
 | `tools/` | The pinned Blood release, and `test-all`, which runs every check |
 
 ## Blocks
 
-Done: blocks 1 to 14, and 15a.
+Done: blocks 1 to 14, 15a, and 15b.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -877,7 +877,7 @@ SELECT id, highlight(posts, 1, '[', ']') FROM posts WHERE posts MATCH '北京 we
 - **`MATCH` is a condition like any other.** It has a meaning for one row alone, so it gives the same rows with and without the index. The index only makes it fast.
 - **Chinese and Japanese have no spaces.** A run of such characters is cut into all pairs of neighbors: 北京天气 is 北京, 京天, 天气. A search for 天气 finds it, and no dictionary is needed.
 - **No virtual tables.** SQLite's FTS5 is a table of its own that triggers must keep up to date. Here it is an index of an ordinary table, and the one place that changes rows keeps it right. The queries and functions have the names and the meaning of FTS5, so FTS5 is the judge.
-- **sqlite3 can still open and change the file.** It sees ordinary tables, and three triggers that mark the index as old when sqlite3 changes a row. bqlite then asks for `REINDEX` and does not give wrong answers.
+- **sqlite3 can still open and change the file.** It sees ordinary tables, and three triggers that mark the index as old when sqlite3 changes a row. bqlite then reads the table until `REINDEX`, and does not give wrong answers.
 
 ### 15a: an index of words
 
@@ -906,3 +906,32 @@ s_state  pairs1 | 0      by which rules the words were cut, and whether the inde
 - **The last character of a run is a word alone.** So a search for one character needs only the words that start with it.
 - **Measured,** 100,000 rows of about 60 words, next to FTS5: building the index takes 1.3 times as long, inserting rows in one transaction 1.2 times, with one commit each 1.7 times, deleting 1.4 times, and updating one word a quarter. The file has 152 MB, and with FTS5 89 MB: FTS5 packs all rows of a word into one entry, and here each has its own.
 - **Not covered:** if `REPLACE` of sqlite3 deletes another row, it starts no trigger, unless `PRAGMA recursive_triggers` is on, and the index keeps the words of the deleted row. The next change of this row by bqlite can notice it, and `REINDEX` repairs it. `CREATE FULLTEXT INDEX` keeps all words and places in memory. Columns of an enum are refused. A line break inside a Chinese text parts words.
+
+### 15b: MATCH
+
+```text
+heavy rain NOT snow        All( heavy, rain ) without snow
+天气预报                    the phrase  天气 气预 预报
+
+weather   2  5  9  ...  7000               weather AND rain: rain says 9, so weather jumps to 9, and so on
+rain      9  7000                          the short list decides how much of the long one is read
+```
+
+| File | Owns |
+|---|---|
+| `src/search/query.blood` | `read_word_query`: a text into a `WordQuery`. `WordQuery.finds`: whether the words of one row fulfil it |
+| `src/search/rows.blood` | `WordQuery.rows`: the same rows out of the index |
+| `src/storage/word_cursor.blood` | The entries of one word, in the order of the rowids, with jumps |
+| `src/exec/match.blood` | What the left side of `MATCH` means, and its value for one row |
+| `src/exec/word_scan.blood` | When a query uses the index, and what `EXPLAIN` says |
+
+- **`MATCH` is a condition about one row,** and the index only makes it fast. So it works inside `CASE`, `OR`, and joins, and `NOT INDEXED` gives the same rows. The tests compare the two ways.
+- **Every part of a query answers one question:** which is your first row that is not before this one? `AND` asks its parts in turn until all name the same row. The rows come out in the order of the rowid, so `ORDER BY id LIMIT 10` stops after ten, also backward.
+- **A jump costs about 20 steps,** so a list first tries 4 steps. In the measurement, a rare word `AND` a word of 98,272 rows takes 0.06 ms, and the common word alone 4.9 ms.
+- **A run of characters without spaces is a phrase of pairs.** Its last character is not looked up, because in a longer text it starts another pair. It keeps its position for the word after it. One character alone is a prefix search.
+- **The planner guesses that a search finds 1 row of 100.** Nothing in the file says how often a word occurs. A limit for the rowid makes the search smaller, and `id = 5` is cheaper than the index.
+- **An index that is old, not whole, or cut by other rules is not used.** The query is slow and right, and `EXPLAIN` names the reason and the remedy.
+- **A concurrent transaction writes down each piece of a list that it read,** also where nothing was. Another one that adds a row with this word then conflicts with it.
+- **Refused in `CHECK`, `DEFAULT`, domains, and the `WHERE` of an index:** sqlite3 cannot compute it, and could then not change the table at all.
+- **Measured,** 100,000 rows next to FTS5: one common word takes 0.45 times as long, two 0.66, a phrase 1.1, one column 1.2, `NOT` 1.2, and `count(*)` 1.9 times, because here each row of a word has its own entry. A rare word takes 0.025 ms, and 271 ms without the index.
+- **Not covered:** `NEAR` and `^`. A prefix reads all entries of its words before the first row comes. If a table with `posts MATCH` in a view gets the name of one of its columns, or a column gets the name of the table, the view then searches only this column: a column comes before a table. `RENAME COLUMN` refuses a column that a view names in a filter inside the query. sqlite3 refuses `ALTER TABLE` in a file where a view has `posts MATCH`, because for it `posts` is no column.

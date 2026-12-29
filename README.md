@@ -102,7 +102,7 @@ EXPLAIN ANALYZE SELECT name FROM people WHERE age = 30;  -- run it, and compare 
 - **Threads:** each session can run in its own thread. With a write-ahead log, one sync saves the commits of all sessions that write at the same time, with `BEGIN CONCURRENT` or with a single `INSERT`, `UPDATE`, or `DELETE`. So 8 writers make about 4 times as many commits per second as one. No session gets an answer before its commit is saved, and before everything that it saw is saved.
 - **Waiting:** only one transaction can write at a time. While the disk saves a single statement, the next one can already run. If the disk then cannot save the first one, both are taken back, and both sessions get an error. With `PRAGMA busy_timeout = 5000`, a statement that needs the lock of another session or program waits for up to 5 seconds, and then gives the usual error. The sessions of one process stand in line, and the next one is woken at once. For other programs, bqlite asks again and again, as `sqlite3` does. A statement that waited sees the newest rows. In the shell the time is 0, as in `sqlite3`, and in `parallel` it is 5,000 ms. As in `sqlite3`, a transaction that already read something and then wants to write is refused at once if somebody else writes. `BEGIN IMMEDIATE` avoids that.
 - **Indexes:** `CREATE INDEX`, `UNIQUE`, and `PRIMARY KEY` on any columns, with `DESC`, `COLLATE`, and `WHERE`. Each change keeps them right. Queries use them to find rows, to skip a sort, and for `min` and `max`. `NOT INDEXED` after a table forbids them, and `INDEXED BY name` forces one.
-- **Full-text indexes:** `CREATE FULLTEXT INDEX s ON posts(title, body)` stores every word of these columns, also of Chinese and Japanese texts, and each change of a row changes its words in the same transaction. The table needs an `INTEGER PRIMARY KEY`, and no query searches the index yet.
+- **Full-text indexes:** `CREATE FULLTEXT INDEX s ON posts(title, body)` stores every word of these columns, also of Chinese and Japanese texts, and each change of a row changes its words in the same transaction. `WHERE posts MATCH 'rain'` then finds the rows without reading the others. The table needs an `INTEGER PRIMARY KEY`. See [below](#searching-texts).
 - **Plans by cost:** for each table, bqlite estimates how many pages and rows the scan and each index would read, and takes the cheapest way. `ANALYZE` counts the rows and values, into the same table `sqlite_stat1` as `sqlite3`. `EXPLAIN` shows the steps with the estimated rows. `EXPLAIN ANALYZE` also runs the query, and shows the real rows next to them. Wrong or old numbers make a query slower, but never wrong.
 - **Joins:** bqlite chooses the order of the tables, up to 64 of them, and how to join each one: it searches an index for each row, or it reads both inputs once and keeps the smaller one in memory as a hash table. This table must fit in memory. A million rows with two values take about 390 MB. Nothing moves over an outer join, and `CROSS JOIN` keeps the order that you wrote, as in `sqlite3`.
 - **Your own types:** `CREATE TYPE ... AS ENUM` makes a type from a list of labels, and `CREATE DOMAIN` one from a base type and rules. See [below](#your-own-types).
@@ -167,6 +167,24 @@ A query that reads its own name works through a queue of rows. `UNION ALL` needs
 
 A view cannot change, so `INSERT`, `UPDATE`, and `DELETE` refuse it. A condition does not go into a query with `DISTINCT`, `GROUP BY`, an aggregate function, `LIMIT`, or `UNION`. Such a query finds all its rows first. `sqlite3` moves some conditions into these too. bqlite takes at most 64 queries and views inside each other, and it does not support `CREATE TEMP VIEW`.
 
+### Searching texts
+
+```sql
+CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT, body TEXT);
+INSERT INTO posts VALUES (1, 'Weather', 'Heavy rain, then snow'), (2, '北京天气', '明天下雨'), (3, 'My iPhone手机壳', 'rainy days');
+CREATE FULLTEXT INDEX posts_text ON posts(title, body);
+SELECT id FROM posts WHERE posts MATCH 'rain snow';            -- 1: both words, anywhere in the row
+SELECT id FROM posts WHERE posts MATCH '"heavy rain" OR days'; -- 1, 3: words side by side, or another word
+SELECT id FROM posts WHERE posts MATCH 'rain* NOT snow';       -- 3: words that start with rain
+SELECT id FROM posts WHERE posts MATCH 'title : weather';      -- 1: only in this column. The same as title MATCH 'weather'
+SELECT id FROM posts WHERE posts MATCH '天气';                 -- 2
+SELECT id FROM posts WHERE posts MATCH 'iphone 手机';          -- 3
+SELECT id FROM posts WHERE posts MATCH search_words('"rain, snow'); -- 1: no text that a person types can be a mistake
+EXPLAIN SELECT id FROM posts WHERE posts MATCH 'rain' ORDER BY id DESC LIMIT 10;
+```
+
+The language after `MATCH` is that of FTS5 in SQLite, without `NEAR` and `^`. Large and small letters and accents make no difference. In Chinese, Japanese, and other scripts without spaces, a search finds the characters wherever they stand together. A column can be searched without an index too, but then each row is read. `sqlite3` can change the table, and that makes the index old. Then queries read the table until `REINDEX posts_text`, and `EXPLAIN` says so. `sqlite3` cannot run `MATCH` itself, so `CHECK`, `DEFAULT`, and the condition of an index refuse it. A search does not sort its rows by how well they fit yet.
+
 ### Changing a table
 
 ```sql
@@ -228,6 +246,9 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_types.py` | Random statements on tables with enums and domains give the rows that `sqlite3` gives for plain numbers and texts, with and without indexes and with every kind of join. `sqlite3` finds the same rules in the files of bqlite, and changes them in the same way |
 | `tests/compare_alter.py` | Random `ALTER TABLE` statements, some of them wrong, on random tables with indexes, foreign keys, views, and triggers, with odd names, comments, and spaces. After each one, the list of tables, all rows, and the reason of an error are the same, and `sqlite3` finds no damage. The programs go on with the file of the other one. Fixed cases cover what random tables reach too seldom |
 | `tests/compare_functions.py` | Each function gives the same value of the same type, for fixed corners in several time zones and for random arguments. The script runs a second judge, the SQLite of Python, because old and new versions differ. It also tries the functions in indexes, `CHECK`, `DEFAULT`, views, and `ALTER TABLE`, compares `changes()` and its relatives after random changes, and checks that the time stands still in a statement. `--full` tries more |
+| `tests/compare_search.py` | After random changes, `ALTER TABLE`, and `REINDEX`, a full-text index has exactly the words that a second program finds in the rows. ASCII and accented letters give the words of FTS5 |
+| `tests/compare_match.py` | Random queries after `MATCH`, a third of them wrong, find the rows that FTS5 finds, and both refuse the same ones. For all scripts, a second reader looks at single characters. Each query runs with the index, without it, and inside conditions, joins, subqueries, views, `UPDATE`, and `DELETE` |
+| `tests/compare_match_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, an index that is old or not whole, and 450 damaged ones |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
@@ -254,6 +275,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 `python3 -I tests/measure_readers.py` shows how often a reader or a writer is refused while another program works, with a journal and with a log, and how long the log gets while one reader stays open. It takes about 70 seconds.
 
 `python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, with `BEGIN CONCURRENT`, with single statements, and with `BEGIN IMMEDIATE`, next to SQLite. It also shows how long one commit takes with its wait: the median, the 99th percentile, and the longest. Then it shows how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute and a half.
+
+`python3 -I tests/measure_search.py` shows how long full-text indexes take next to FTS5, with 100,000 rows: to build them, to change rows, and to answer 14 kinds of queries. It checks that both find the same rows. `--only often,count` picks some of them. It takes about two minutes.
 
 `python3 -I tests/measure_joins.py` shows the pages and the time of large and small joins, next to SQLite. With `BQLITE_BEFORE=PATH`, it also runs another build of bqlite. It takes a few seconds.
 

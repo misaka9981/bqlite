@@ -365,11 +365,13 @@ fn Planner.table(mut p: Planner, name: Name, alias: Option<Name>, indexing: Inde
     let indexes = if indexing is .None { [] } else { p.usable_indexes(table, first) }
     let forced: Option<str> = .None
     if indexing is .By(wanted) {
-        if !(table.indexes.view_of().any { index => std.text.eq_ignore_ascii_case(index.name, wanted.text) }) { fail Refused { reason: "the table ${table.schema.name} has no index ${wanted.text}" } }
+        if !(table.indexes.view_of().any { index => std.text.eq_ignore_ascii_case(index.name, wanted.text) }) && !(p.catalog.find_fulltext(wanted.text) is .Some(index) && std.text.eq_ignore_ascii_case(index.table, table.schema.name)) { fail Refused { reason: "the table ${table.schema.name} has no index ${wanted.text}" } }
         indexes = [usable.clone() for usable in indexes if std.text.eq_ignore_ascii_case(usable.0.name, wanted.text)]
         forced = .Some(wanted.text.clone())
     }
-    let source = TableSource { name: if alias is .Some(other) { "${table.schema.name} AS ${other.text}" } else { table.schema.name.clone() }, table, indexes, forced }
+    let unused: Vec<(FullText, str)> = []
+    for index in p.catalog.fulltexts { if std.text.eq_ignore_ascii_case(index.table, table.schema.name) && index.why_unused() is .Some(reason) { unused.push((index.clone(), reason)) } }
+    let source = TableSource { uses_words: !(indexing is .None), unused, name: if alias is .Some(other) { "${table.schema.name} AS ${other.text}" } else { table.schema.name.clone() }, table, indexes, forced }
     JoinStep { kind: .Inner, source: .Table(source), first, end: p.end(), outer: [], inside: [], above: [] }
 }
 

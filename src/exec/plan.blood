@@ -582,6 +582,7 @@ fn Expr.push_aggregates(expr: Expr, mut calls: Vec<Expr>) {
             if escape is .Some(e) { e.push_aggregates(mut calls) }
         }
         .Glob { value, pattern } => { value.push_aggregates(mut calls); pattern.push_aggregates(mut calls) }
+        .Match { value, query } => { value.push_aggregates(mut calls); query.push_aggregates(mut calls) }
         .Between { value, low, high } => { value.push_aggregates(mut calls); low.push_aggregates(mut calls); high.push_aggregates(mut calls) }
         .InList { value, list } => { value.push_aggregates(mut calls); for item in list { item.push_aggregates(mut calls) } }
         .Case { base, branches, otherwise } => {

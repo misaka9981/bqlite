@@ -40,6 +40,8 @@ pub struct ScopeTable {
     pub shared: Vec<Shared>,
     /// Whether `Planner.search` wants the names that mean this table or its column.
     pub is_wanted: bool,
+    /// The name in the file, if this is a table there.
+    pub table: str = "",
 }
 
 pub struct ScopeColumn {
@@ -91,7 +93,7 @@ pub fn Scope.add_table(mut scope: Scope, name: str, schema: Schema) {
         let at = if schema.rowid_column == .Some(i) { rowid } else { first + i }
         columns.push(ScopeColumn { name: column.name.clone(), affinity: .Some(column.affinity), collation: .Some(column.collation), labels: schema.enum_of(i), value: .At(at) })
     }
-    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), sure: .Some(rowid), shared: [], is_wanted: false })
+    scope.tables.push(ScopeTable { name: name.clone(), columns, rowid: .Some(rowid), sure: .Some(rowid), shared: [], is_wanted: false, table: schema.name.clone() })
     scope.end = rowid + 1
 }
 

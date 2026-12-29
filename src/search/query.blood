@@ -1,0 +1,325 @@
+namespace bqlite
+
+// Reads what stands after MATCH. The language is the one of FTS5:
+//
+//   heavy rain                  both words, anywhere in the row
+//   "heavy rain"                the two words side by side. heavy + rain is the same
+//   snow*                       every word that starts with snow
+//   snow OR rain NOT heavy      NOT binds tighter than AND, and AND tighter than OR. The three count only in capitals
+//   title : rain                only in this column. Also {title body} : (rain OR snow), and - title : rain for all other columns
+//
+// A piece is cut into words as the texts are, so `wi-fi` in quotes is the phrase `wi fi`. In a script without spaces a word is a pair of
+// characters, and a phrase of pairs finds the characters wherever they stand together:
+//
+//   天气预报      "天气 气预 预报"     报 alone is also a word in a text, but only at the end of a run. So nobody looks for it.
+//   天            天*                 In a text, 天 starts a pair, or it stands alone at the end of a run.
+
+/// A search, ready to be compared with the words of rows. The columns are numbers in the list of names that the reader got.
+@derive(Eq)
+pub enum WordQuery {
+    Phrase(Phrase),
+    All(Vec<WordQuery>),
+    Any(Vec<WordQuery>),
+    Without { wanted: WordQuery, unwanted: WordQuery },
+}
+
+/// Words that stand side by side in one column. Without words, it is nowhere.
+@derive(Eq)
+pub struct Phrase {
+    pub words: Vec<PhraseWord>,
+    /// `None` allows every column.
+    pub columns: Option<Vec<u64>>,
+}
+
+@derive(Eq)
+pub struct PhraseWord {
+    pub letters: str,
+    /// How many words after the start of the phrase it stands.
+    pub offset: u64,
+    /// Whether every word that starts with these letters counts.
+    pub is_start: bool,
+}
+
+/// As in FTS5. Each level needs some of the stack, here and when the search runs.
+const MOST_PARENTHESES: u64 = 97
+
+@derive(Copy, Eq)
+enum QueryTokenKind { Word, Quoted, Sign, End }
+
+/// The bytes `from` to `to` of the query.
+@derive(Copy)
+struct QueryToken { kind: QueryTokenKind, from: u64, to: u64 }
+
+struct QueryReader {
+    text: std.bytes.Bytes,
+    /// The names that can stand before a colon.
+    names: Vec<str>,
+    tokens: Vec<QueryToken>,
+    /// The number of the next token.
+    at: u64,
+    depth: u64,
+}
+
+pub fn read_word_query(text: [u8], names: Vec<str>) -> WordQuery fails { Refused } {
+    // As in FTS5, the query ends at a zero byte.
+    let whole = std.bytes.Bytes.new()
+    for c in text { if c == 0 { break } else { whole.push_byte(c) } }
+    let reader = QueryReader { text: whole, names: names.clone(), tokens: [], at: 0, depth: 0 }
+    reader.find_tokens()?
+    if reader.next().kind == .End { fail Refused { reason: "the search query is empty. Write at least one word after MATCH" } }
+    let query = reader.any_of(.None)?
+    if reader.next().kind != .End { fail reader.wrong("AND, OR, or NOT must stand between parentheses and what comes before or after them") }
+    query
+}
+
+// --- Tokens ---
+
+fn QueryReader.find_tokens(mut r: QueryReader) fails { Refused } {
+    let at: u64 = 0
+    loop {
+        while at < r.text.len() && (r.text.byte(at) == ' ' || r.text.byte(at) == '\t' || r.text.byte(at) == '\n' || r.text.byte(at) == '\r') { at += 1 }
+        let from = at
+        if at == r.text.len() { r.tokens.push(QueryToken { kind: .End, from, to: at }); return }
+        let c = r.text.byte(at)
+        let kind: QueryTokenKind = if c == '"' { .Quoted } else if is_word_byte(c) { .Word } else { .Sign }
+        at += 1
+        if kind == .Word { while at < r.text.len() && is_word_byte(r.text.byte(at)) { at += 1 } }
+        // Two quotes stand for one inside.
+        while kind == .Quoted {
+            if at == r.text.len() { fail wrong_at(r.text, from, "the quote \" has no end. Write \"\" for a quote inside a phrase") }
+            at += 1
+            if r.text.byte(at - 1) == '"' { if at < r.text.len() && r.text.byte(at) == '"' { at += 1 } else { break } }
+        }
+        r.tokens.push(QueryToken { kind, from, to: at })
+    }
+}
+
+/// Everything else needs quotes. All characters outside ASCII are fine.
+fn is_word_byte(c: u8) -> bool { c >= 0x80 || std.text.is_ascii_alnum(c) || c == '_' || c == 0x1A }
+
+fn QueryReader.next(r: QueryReader) -> QueryToken { r.tokens[std.num.min(r.at, r.tokens.len() - 1)] }
+
+fn QueryReader.bytes(r: QueryReader, token: QueryToken) -> [u8] { r.text.view_range(token.from, token.to) }
+
+fn QueryReader.sees(r: QueryReader, text: str, ahead: u64 = 0) -> bool {
+    let token = r.tokens[std.num.min(r.at + ahead, r.tokens.len() - 1)]
+    token.kind != .End && std.bytes.eq(r.bytes(token), std.bytes.of_str(text))
+}
+
+fn QueryReader.take(mut r: QueryReader, text: str) -> bool {
+    let found = r.sees(text)
+    if found { r.at += 1 }
+    found
+}
+
+/// Whether a word or a quoted text comes next.
+fn QueryReader.sees_text(r: QueryReader, ahead: u64 = 0) -> bool {
+    let token = r.tokens[std.num.min(r.at + ahead, r.tokens.len() - 1)]
+    token.kind == .Quoted || token.kind == .Word && !r.sees("AND", ahead) && !r.sees("OR", ahead) && !r.sees("NOT", ahead)
+}
+
+/// The next token without its quotes.
+fn QueryReader.take_text(mut r: QueryReader) -> str {
+    let token = r.next()
+    r.at += 1
+    if token.kind == .Word { return std.text.from_utf8_lossy(r.bytes(token)) }
+    let text = std.text.from_utf8_lossy(r.text.view_range(token.from + 1, token.to - 1))
+    text.replace("\"\"", "\"").clone()
+}
+
+/// The next token is wrong.
+fn QueryReader.wrong(r: QueryReader, what: str) -> Refused {
+    let token = r.next()
+    let is_unknown = token.kind == .Sign && !std.bytes.of_str("()*+:-{}^").contains(r.text.byte(token.from))
+    wrong_at(r.text, token.from, if is_unknown { "this sign means nothing in a query, so it must stand in quotes" } else { what })
+}
+
+fn wrong_at(text: std.bytes.Bytes, at: u64, what: str) -> Refused {
+    let place = if at == text.len() { "at its end" } else { "at character ${std.text.char_count(std.text.from_utf8_lossy(text.view_range(0, at))) + 1}, `${std.text.from_utf8_lossy(text.view_range(at, std.num.min(at + 20, text.len())))}`" }
+    Refused { reason: "the search query is wrong $place: $what. To search for a text as somebody typed it, use search_words(text)" }
+}
+
+// --- The parts of a query. `inside` has the columns that the filters around a part allow. ---
+
+fn QueryReader.any_of(mut r: QueryReader, inside: Option<Vec<u64>>) -> WordQuery fails { Refused } {
+    let parts: Vec<WordQuery> = [r.all_of(inside)?]
+    while r.take("OR") { parts.push(r.all_of(inside)?) }
+    if parts.len() == 1 { parts[0].clone() } else { .Any(parts) }
+}
+
+fn QueryReader.all_of(mut r: QueryReader, inside: Option<Vec<u64>>) -> WordQuery fails { Refused } {
+    let parts: Vec<WordQuery> = [r.difference(inside)?]
+    while r.take("AND") { parts.push(r.difference(inside)?) }
+    if parts.len() == 1 { parts[0].clone() } else { .All(parts) }
+}
+
+/// `a NOT b NOT c` is what has a, but neither b nor c.
+fn QueryReader.difference(mut r: QueryReader, inside: Option<Vec<u64>>) -> WordQuery fails { Refused } {
+    let wanted = r.neighbors(inside)?
+    let unwanted: Vec<WordQuery> = []
+    while r.take("NOT") { unwanted.push(r.neighbors(inside)?) }
+    if unwanted.is_empty() { wanted } else { .Without { wanted, unwanted: if unwanted.len() == 1 { unwanted[0].clone() } else { .Any(unwanted) } } }
+}
+
+/// Something in parentheses, or phrases without a word between them, which must all be there.
+fn QueryReader.neighbors(mut r: QueryReader, inside: Option<Vec<u64>>) -> WordQuery fails { Refused } {
+    let found: Vec<WordQuery> = []
+    let is_first = true
+    loop {
+        let allowed = r.columns(inside)?
+        if is_first && r.sees("(") { return r.parentheses(allowed)? }
+        is_first = false
+        let phrase = r.phrase(allowed)?
+        // As in FTS5, signs alone between words ask for nothing.
+        if !phrase.words.is_empty() { found.push(.Phrase(phrase)) }
+        if !(r.sees_text() || r.sees("-") || r.sees("{")) { break }
+    }
+    if found.is_empty() { return .Phrase(Phrase { words: [], columns: .None }) }
+    if found.len() == 1 { found[0].clone() } else { .All(found) }
+}
+
+fn QueryReader.parentheses(mut r: QueryReader, inside: Option<Vec<u64>>) -> WordQuery fails { Refused } {
+    if r.depth == MOST_PARENTHESES { fail r.wrong("more than $MOST_PARENTHESES parentheses are inside each other") }
+    r.at += 1
+    r.depth += 1
+    let query = r.any_of(inside)?
+    if !r.take(")") { fail r.wrong("a closing parenthesis is missing") }
+    r.depth -= 1
+    query
+}
+
+/// Reads `title :`, `{title body} :`, or one of them behind a minus, if it comes next. Returns the columns that are allowed after it.
+fn QueryReader.columns(mut r: QueryReader, inside: Option<Vec<u64>>) -> Option<Vec<u64>> fails { Refused } {
+    if !(r.sees("-") || r.sees("{") || r.sees_text() && r.sees(":", 1)) { return inside.clone() }
+    let others = r.take("-")
+    let found: Vec<u64> = []
+    if r.take("{") {
+        while found.is_empty() || !r.sees("}") { found.push(r.column()?) }
+        r.at += 1
+    } else { found.push(r.column()?) }
+    if !r.take(":") { fail r.wrong("a colon must follow the columns, as in title : rain") }
+    // Filters inside each other can only leave less.
+    .Some([i for i in 0..r.names.len() if found.contains(i) != others && (if inside is .Some(some) { some.contains(i) } else { true })])
+}
+
+fn QueryReader.column(mut r: QueryReader) -> u64 fails { Refused } {
+    if !r.sees_text() { fail r.wrong("the name of a column must stand here") }
+    let from = r.next().from
+    let name = r.take_text()
+    for i in 0..r.names.len() { if std.text.eq_ignore_ascii_case(r.names[i], name) { return i } }
+    fail wrong_at(r.text, from, "there is no column $name to search in${if r.names.is_empty() { "" } else { ". The columns are ${std.text.join(r.names, ", ")}" }}")
+}
+
+fn QueryReader.phrase(mut r: QueryReader, columns: Option<Vec<u64>>) -> Phrase fails { Refused } {
+    if r.sees("^") { fail r.wrong("bqlite cannot search with ^ for the start of a column yet") }
+    if r.sees("NEAR") && r.sees("(", 1) { fail r.wrong("bqlite does not know NEAR yet. Use AND, or quotes for words side by side") }
+    if !r.sees_text() { fail r.wrong("a word or a phrase in quotes must stand here") }
+    let phrase = Phrase { words: [], columns: columns.clone() }
+    let offset: u64 = 0
+    loop {
+        offset = phrase.add(std.bytes.of_str(r.take_text()), offset)
+        // The star belongs to the last word, also if that came from a part before.
+        let is_start = r.take("*")
+        let last = phrase.words.len()
+        if last > 0 { phrase.words[last - 1].is_start = is_start || is_one_of_pairs(phrase.words[last - 1].letters) }
+        if !r.take("+") { return phrase }
+        if !r.sees_text() { fail r.wrong("a word or a phrase in quotes must follow +") }
+    }
+}
+
+/// Adds the words of a text. Returns the offset for the word after them.
+fn Phrase.add(mut phrase: Phrase, text: [u8], offset: u64) -> u64 {
+    let words = Words.new()
+    words.cut(text, 0)
+    for i in 0..words.list.len() {
+        let word = words.list[i]
+        // The last character of a run ends where the pair before it ends.
+        if i > 0 && words.list[i - 1].end == word.end { continue }
+        let letters = std.text.from_utf8_lossy(words.text(word))
+        phrase.words.push(PhraseWord { is_start: is_one_of_pairs(letters), letters, offset: offset + word.position })
+    }
+    offset + words.list.len()
+}
+
+/// Whether this word is one character of a script without spaces.
+fn is_one_of_pairs(word: str) -> bool {
+    let (c, size) = character_at(std.bytes.of_str(word), 0)
+    size == word.len() && kind_of(c) == .Pair
+}
+
+// --- One row ---
+
+/// Whether a row with these words is wanted. The words of each column must stand together, as `Words.cut` leaves them.
+pub fn WordQuery.finds(query: WordQuery, words: Words) -> bool {
+    match query {
+        .Phrase(phrase) => {
+            for i in 0..words.list.len() { if phrase.starts_at(words, i) { return !phrase.words.is_empty() } }
+            false
+        }
+        .All(parts) => parts.view_of().all { part => part.finds(words) },
+        .Any(parts) => parts.view_of().any { part => part.finds(words) },
+        .Without { wanted, unwanted } => wanted.finds(words) && !unwanted.finds(words),
+    }
+}
+
+/// Whether the phrase stands at word number `first`.
+fn Phrase.starts_at(phrase: Phrase, words: Words, first: u64) -> bool {
+    let column = words.list[first].column
+    if phrase.columns is .Some(some) && !some.contains(column) { return false }
+    for wanted in phrase.words {
+        let i = first + wanted.offset
+        if i >= words.list.len() || words.list[i].column != column { return false }
+        let word = words.text(words.list[i])
+        if !(if wanted.is_start { word.starts_with(std.bytes.of_str(wanted.letters)) } else { std.bytes.eq(word, std.bytes.of_str(wanted.letters)) }) { return false }
+    }
+    true
+}
+
+// --- What a person typed ---
+
+/// A query that finds the rows with all pieces of a text. No text makes it fail, because each piece stands in quotes.
+fn query_of_words(text: [u8]) -> str {
+    let query = ""
+    let in_piece = false
+    let at: u64 = 0
+    while at < text.len() {
+        let (c, size) = character_at(text, at)
+        // A zero byte would end the query, and bytes that are no character cannot be in it.
+        let parts = c == 0 || c == 0xFFFD || (if std.text.Char.check(c) is .Some(known) { std.text.is_whitespace(known) } else { true })
+        if parts == in_piece { query.push(if in_piece { "\"" } else if query.is_empty() { "\"" } else { " \"" }); in_piece = !parts }
+        if !parts { if c == '"' { query.push("\"\"") } else { std.text.push_scalar(mut query, c) } }
+        at += size
+    }
+    if in_piece { query.push("\"") }
+    if query.is_empty() { "\"\"" } else { query }
+}
+
+// --- For EXPLAIN ---
+
+/// Shows the words that are looked up. `names` are those that the reader got.
+pub fn WordQuery.shown(query: WordQuery, names: Vec<str>) -> str {
+    match query {
+        .Phrase(phrase) => phrase.shown(names),
+        .All(parts) => std.text.join([part.shown_inside(names) for part in parts], " AND "),
+        .Any(parts) => std.text.join([part.shown_inside(names) for part in parts], " OR "),
+        .Without { wanted, unwanted } => "${wanted.shown_inside(names)} NOT ${unwanted.shown_inside(names)}",
+    }
+}
+
+fn WordQuery.shown_inside(query: WordQuery, names: Vec<str>) -> str { if query is .Phrase(phrase) { phrase.shown(names) } else { "(${query.shown(names)})" } }
+
+fn Phrase.shown(phrase: Phrase, names: Vec<str>) -> str {
+    if phrase.words.is_empty() { return "nothing" }
+    let text = ""
+    let next: u64 = 0
+    for word in phrase.words {
+        // A place in the phrase where any word can stand.
+        while next < word.offset { text.push(if next == 0 { "?" } else { " ?" }); next += 1 }
+        text.push("${if next == 0 { "" } else { " " }}${word.letters}${if word.is_start { "*" } else { "" }}")
+        next += 1
+    }
+    if phrase.words.len() > 1 { text = "\"$text\"" }
+    let .Some(columns) = phrase.columns else { return text }
+    let shown = [names[i].clone() for i in columns]
+    if shown.len() == 1 { "${shown[0]} : $text" } else { "{${std.text.join(shown, " ")}} : $text" }
+}

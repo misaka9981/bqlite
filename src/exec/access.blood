@@ -31,8 +31,11 @@ enum Wanted {
 
 /// One way to read a table.
 struct Access {
-    /// `None` is the table itself.
+    /// `None` is the table itself, unless `words` says something else.
     index: Option<Index>,
+    /// The search in a full-text index, if this way uses one. Then `range` is about the rowids of the rows that it finds. There is never
+    /// more than one, but in a list it needs little of the stack: each query inside a query has a few of these there.
+    words: Vec<WordSearch>,
     /// What the rows are sorted by. `at` is the position in the row. The rowid is always the last one, so no two rows are equal.
     parts: Vec<KeyColumn>,
     /// For each of the first parts, the limit that gives its values: `=`, `IS`, or `IN`.
@@ -50,6 +53,8 @@ struct Access {
     /// The rows that this way finds, and how many of them fulfil all conditions. `TableSource.priced` sets both.
     estimate: Estimate,
     left: f64,
+    /// For EXPLAIN: why an index is not used. Empty if there is nothing to say.
+    note: str,
 }
 
 /// The order that a step above wants, with positions in the whole row. It wants none if there are no keys.
@@ -70,6 +75,9 @@ struct TableSource {
     name: str,
     /// The indexes that a query may use, each with its WHERE.
     indexes: Vec<(Index, Vec<Condition>)>,
+    /// Whether the full-text indexes may be used, and why some of them cannot.
+    uses_words: bool,
+    unused: Vec<(FullText, str)>,
     /// The name after INDEXED BY. Then only this index may be used, and not the table alone.
     forced: Option<str>,
 }
@@ -95,6 +103,8 @@ fn TableSource.accesses(source: TableSource, first: u64, conditions: Vec<Conditi
         if !access.equal.is_empty() || !access.range.is_empty() || access.in_order || access.covers || !where.is_empty() || source.forced.is_some() { found.push(access) }
     }
     for access in mut found { access.uses = uses.clone() }
+    for access in move source.word_accesses(first, conditions, limits, used, order) { found.push(access) }
+    if !found.is_empty() && !source.unused.is_empty() { found[0].note = source.missed_index(first, conditions) }
     found
 }
 
@@ -104,7 +114,7 @@ fn Index.position(index: Index, i: u64, schema: Schema, first: u64) -> u64 { if 
 /// This way to read the table, with all limits that it can use.
 fn access_by(move index: Option<Index>, parts: Vec<KeyColumn>, schema: Schema, first: u64, limits: Vec<ColumnLimit>, order: RowOrder) -> Access {
     let rowid = first + schema.columns.len()
-    let access = Access { index, parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, uses: [], covers: false, estimate: Estimate.new(1.0, 0.0), left: 1.0 }
+    let access = Access { index, words: [], parts: parts.clone(), equal: [], range: [], direction: .Forward, in_order: false, uses: [], covers: false, estimate: Estimate.new(1.0, 0.0), left: 1.0, note: "" }
     for part in parts {
         // Another collation has another order, so the rows with equal texts would not stand together. Rowids have no texts.
         let fitting = [limit.clone() for limit in limits if limit.at == part.at && (part.at == rowid || limit.rule.collation == part.part.collation)]
@@ -164,10 +174,13 @@ fn column_limits(schema: Schema, first: u64, conditions: Vec<Condition>) -> Vec<
     limits
 }
 
-/// Whether the scan finds exactly the rows that fulfil the condition, although each call of `random()` in it gives another number.
+/// Whether the scan finds exactly the rows that fulfil the condition. This is so for each search in a full-text index.
+///
+/// It is also so if the condition calls `random()`, although each call of `random()` in it gives another number.
 /// The scan computes its limits once, as in SQLite, so `id = abs(random()) % 10` is one row. Checked again, it would be another one.
 /// For all other conditions the answer is no: checking them again costs little.
 fn Access.decides(access: Access, condition: Condition) -> bool {
+    if (access.words.view_of().any { words => words.has(condition) }) { return true }
     if condition.formula.is_as_steady_as(.InStatement) { return false }
     let found: u64 = 0
     for limit in access.equal { if limit.text == condition.text { found += 1 } }
@@ -246,4 +259,4 @@ fn Access.finds_one(access: Access) -> bool {
     index.unique && access.equal.len() >= index.columns.len() && (access.equal.view_of()[..index.columns.len()].all { limit => limit.wanted is .Compare { op: .Equal, .. } })
 }
 
-fn Access.uses_left(access: Access) -> bool { (access.equal.view_of().any { limit => limit.from_left }) || (access.range.view_of().any { limit => limit.from_left }) }
+fn Access.uses_left(access: Access) -> bool { (access.equal.view_of().any { limit => limit.from_left }) || (access.range.view_of().any { limit => limit.from_left }) || (access.words.view_of().any { words => words.parts.view_of().any { part => part.from_left } }) }

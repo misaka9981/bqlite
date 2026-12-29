@@ -27,8 +27,9 @@ from programs import SQLITE, check
 FULL = "--full" in sys.argv
 STEPS = 8
 
-# sqlite3 on a Mac leaves the old name in views and triggers, unless the first PRAGMA says no. bqlite always checks foreign keys.
-SETTINGS = "PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;\n"
+# Without the first PRAGMA, sqlite3 refuses to change anything if a view inside a view has MATCH.
+# sqlite3 on a Mac leaves the old name in views and triggers, unless the second PRAGMA says no. bqlite always checks foreign keys.
+SETTINGS = "PRAGMA trusted_schema = ON; PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;\n"
 
 # How an error begins in sqlite3 and in bqlite, or what it contains.
 REASONS = [
@@ -120,7 +121,7 @@ class Writer:
         a, b = self.value(scope, depth - 1 if queries else 0), self.value(scope, 0)
         found = [f"{a} = {b}", f"{a} > 5", f"{a} IS NOT {b}", f"{a} IN ({b}, 1)", f"{a} BETWEEN {b} AND 9", f"{a} LIKE 'a%'", f"{a} IS NULL", f"NOT {a} < {b}", f"{a} NOTNULL"]
         if queries and depth > 0:
-            found += [f"EXISTS ({self.query(scope, 1, depth - 1)})", f"{a} IN ({self.query(scope, 1, depth - 1)})"]
+            found += [f"EXISTS ({self.query(scope, 1, depth - 1)})", f"{a} IN ({self.query(scope, 1, depth - 1)})", f"{a} MATCH 'a OR b'", f"{a} NOT MATCH {b} || 'c'"]
         one = self.r.choice(found)
         return f"{one} {self.r.choice(['AND', 'OR'])} {self.condition(scope, depth - 1, queries)}" if depth > 0 and self.chance(0.3) else one
 
@@ -556,6 +557,35 @@ def compare_fulltext(folder):
     return collections.Counter({"a full-text index follows": len(changes)})
 
 
+def compare_match_views(folder):
+    """MATCH in views. On its left side, the name of a table changes too. sqlite3 cannot do that, because for it `posts` is a column there."""
+    db = folder / "match-views.db"
+    programs.create(db)
+    before = """SELECT id FROM posts WHERE posts MATCH 'rain' AND NOT "posts" /* here */ MATCH 'snow';
+        SELECT id FROM posts AS p WHERE p MATCH 'rain' AND p.title MATCH 'rain OR snow';
+        SELECT (SELECT count(*) FROM other AS o WHERE "posts" MATCH 'rain'), (SELECT count(*) FROM other WHERE posts MATCH 'a') FROM posts AS q WHERE EXISTS (SELECT 1 FROM posts WHERE posts MATCH 'rain');
+        SELECT id FROM posts WHERE posts MATCH title || ' : rain'"""
+    after = """SELECT id FROM "all posts" WHERE "all posts" MATCH 'rain' AND NOT "all posts" /* here */ MATCH 'snow';
+        SELECT id FROM "all posts" AS p WHERE p MATCH 'rain' AND p.headline MATCH 'rain OR snow';
+        SELECT (SELECT count(*) FROM other AS o WHERE "posts" MATCH 'rain'), (SELECT count(*) FROM other WHERE posts MATCH 'a') FROM "all posts" AS q WHERE EXISTS (SELECT 1 FROM "all posts" WHERE "all posts" MATCH 'rain');
+        SELECT id FROM "all posts" WHERE "all posts" MATCH headline || ' : rain'"""
+    before, after = ([one.strip() for one in text.split(";")] for text in (before, after))
+    programs.run_bqlite(db, """CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, n INT); CREATE TABLE other(posts TEXT); INSERT INTO other VALUES ('a rain');
+        INSERT INTO posts VALUES (1, 'body', 'rain', 1), (2, 'snow', 'rain', 2), (3, 'sun', 'title', 3); CREATE FULLTEXT INDEX s ON posts(title, body);""" + "".join(f"CREATE VIEW v{i} AS {sql};" for i, sql in enumerate(before)))
+    look = lambda: programs.run_bqlite(db, "".join(f"SELECT '--'; SELECT * FROM v{i};" for i in range(3)))
+    rows = look()
+    check(rows == ["--", "1", "--", "2", "--", "1|1", "1|1", "1|1"], "the views have other rows", rows)
+    programs.run_bqlite(db, 'ALTER TABLE posts RENAME TO "all posts"; ALTER TABLE "all posts" RENAME title TO headline;')
+    texts = programs.run_bqlite(db, "SELECT sql FROM sqlite_master WHERE type = 'view' ORDER BY name;")
+    check(texts == [f"CREATE VIEW v{i} AS {sql}" for i, sql in enumerate(after)], "the names in a view with MATCH", *texts)
+    check(look() == rows, "a view with MATCH has other rows after ALTER TABLE", look())
+    # A filter in the text of a query names a column too. Nobody can change it there, so the view would stop working.
+    programs.run_bqlite(db, "CREATE VIEW w AS SELECT id FROM \"all posts\" WHERE \"all posts\" MATCH 'headline : rain';")
+    reason = "in view w after rename: the search query is wrong at character 1, `headline : rain`: there is no column headline to search in"
+    programs.refused(db, 'ALTER TABLE "all posts" RENAME headline TO title;', reason)
+    return collections.Counter({"a view with MATCH": len(before)})
+
+
 def known_difference(sql, reason, wanted, listed, is_same):
     """What bqlite does in another way than sqlite3 3.54, and tells so. `None` if there is nothing special."""
     texts = [row[5].decode() for row in listed if row[5]]
@@ -571,6 +601,10 @@ def known_difference(sql, reason, wanted, listed, is_same):
     # bqlite cannot read this view, and it does not have the name. So bqlite does not see that something else in it is wrong.
     if not reason and (view := re.match(r"error in view (\w+): ", wanted)) and any(re.search(rf"VIEW\s.*\b{view[1]}\b.*\bOVER\b", text, re.S) for text in texts):
         return "an error in a view that bqlite cannot read"
+    # In a query inside a query, `SELECT a ... UNION ... ORDER BY a` is fine for bqlite, also if `a` is a column of the query outside. SQLite
+    # does not look outside for ORDER BY, so it cannot run this view at all.
+    if not reason and (view := re.match(r"error in view (\w+): \d+\w+ ORDER BY term does not match", wanted)) and any(re.search(rf"VIEW\s.*\b{view[1]}\b.*\(\s*SELECT\b.*\b(UNION|INTERSECT|EXCEPT)\b.*\bORDER\b", text, re.S) for text in texts):
+        return "ORDER BY after UNION has a column of the query outside"
     if not reason and " RENAME TO " in sql and not wanted and not is_same and any(re.search(r"\bexcluded\b", text) for text in texts):
         return "excluded after RENAME TO"
     if not reason and " RENAME " in sql and (re.search(r"after rename: (no such column|\d+\w+ ORDER BY term)", wanted) or not wanted and not is_same) and any(re.search(r"\*.*\bORDER\b", text, re.S) for text in texts):
@@ -610,7 +644,7 @@ def count_kinds(kinds, sql, before, after):
 
 KINDS = {
     "a comment": r"/\*|--", "WHERE in an index": r"^CREATE INDEX.*WHERE", "a foreign key": r"REFERENCES", "a CHECK": r"^CREATE TABLE.*CHECK", "NEW and OLD": r"(?i)\b(new|old)\.", "WITH": r"\bWITH\b(?! ?OUT)", "UNION": r"UNION", "ORDER BY": r"ORDER\s+BY",
-    "GROUP BY": r"GROUP BY", "a query inside": r"\(SELECT", "a text in double quotes": r'"(no name|zz)"', "excluded": r"excluded", "UPDATE OF": r"UPDATE\s+OF", "INSTEAD OF": r"INSTEAD\s+OF", "a join": r"JOIN", "an alias": r"\bx\d+\b",
+    "GROUP BY": r"GROUP BY", "a query inside": r"\(SELECT", "a text in double quotes": r'"(no name|zz)"', "excluded": r"excluded", "UPDATE OF": r"UPDATE\s+OF", "INSTEAD OF": r"INSTEAD\s+OF", "a join": r"JOIN", "MATCH": r"MATCH", "an alias": r"\bx\d+\b",
 }
 WANTED = [
     *KINDS, "RENAME TO", "RENAME COLUMN", "ADD COLUMN", "DROP COLUMN", "SET NOT NULL", "DROP NOT NULL", "ADD CHECK", "DROP CONSTRAINT", *(f"{kind} changes {what}" for kind in ("RENAME TO", "RENAME COLUMN") for what in ("table", "index", "view", "trigger")),
@@ -624,7 +658,7 @@ def main():
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder, syncs=False)
-        kinds = sum(programs.run_together([(compare_short_rows, folder), (compare_cases, folder), (compare_fulltext, folder), *((compare, folder, seed) for seed in range(rounds))]), collections.Counter())
+        kinds = sum(programs.run_together([(compare_short_rows, folder), (compare_cases, folder), (compare_fulltext, folder), (compare_match_views, folder), *((compare, folder, seed) for seed in range(rounds))]), collections.Counter())
     missing = [kind for kind in WANTED if not kinds[kind]]
     check(not missing, "some kinds never happened", *missing, kinds)
     print("  " + ", ".join(f"{what}: {count:,}" for what, count in sorted(kinds.items())))

@@ -6,6 +6,9 @@
 There are 100,000 rows with about 60 words each. As in real texts, a few words are in most rows, and most words are in few: word number n
 comes 1/n as often as the first one. The same seed always gives the same rows. The programs take turns. Each cell shows the best time in
 milliseconds, how many times that of sqlite3 this is, and the size of the file after it. The words of each index are compared once.
+
+Then come queries. Each cell shows the milliseconds of one query, without the time that the program needs to start. Both programs must give
+the same rows.
 """
 
 import argparse
@@ -58,6 +61,60 @@ def words_in(db, ours):
             return index_in(file, "s")[0]
         file.execute("CREATE VIRTUAL TABLE temp.v USING fts5vocab(main, s, instance)")
         return {(word, doc, ("title", "body").index(column), place) for word, doc, column, place in file.execute("SELECT term, doc, col, offset FROM v")}
+
+
+def queries(texts):
+    """name: (what it is, how often it runs in one script, the query with MATCH)"""
+    first, second, third, rare, common = texts.words[0], texts.words[1], texts.words[2], texts.words[20_000], texts.words[300]
+    # These letters start many words.
+    start = "ta"
+    ids = "SELECT id FROM posts WHERE posts MATCH "
+    return {
+        "rare": ("a rare word", 300, f"{ids}'{rare}'"),
+        "often": ("a word in most rows", 10, f"{ids}'{first}'"),
+        "rare-and": ("a rare word AND one in most rows", 300, f"{ids}'{rare} AND {first}'"),
+        "both": ("two words in most rows", 5, f"{ids}'{first} {second}'"),
+        "phrase": ("a phrase of common words", 5, f"{ids}'\"{first} {second}\"'"),
+        "column": ("a common word in one column", 5, f"{ids}'title : {third}'"),
+        "prefix": ("a prefix with many words", 5, f"{ids}'{start}*'"),
+        "or": ("two common words with OR", 5, f"{ids}'{second} OR {third}'"),
+        "not": ("a common word NOT another one", 5, f"{ids}'{second} NOT {third}'"),
+        "count": ("count(*) of a word in most rows", 10, f"SELECT count(*) FROM posts WHERE posts MATCH '{first}'"),
+        "ten": ("the first 10 of two common words", 300, f"{ids}'{first} {second}' ORDER BY id LIMIT 10"),
+        "last-ten": ("the last 10 of them", 300, f"{ids}'{first} {second}' ORDER BY id DESC LIMIT 10"),
+        "texts": ("the texts of a common word", 5, f"SELECT id, title, body FROM posts WHERE posts MATCH '{common}'"),
+        "all-texts": ("the texts of a word in most rows", 1, f"SELECT id, title, body FROM posts WHERE posts MATCH '{first}'"),
+    }
+
+
+def measure_queries(commands, files, texts, options, folder):
+    def milliseconds(program, sql, count):
+        (folder / "script.sql").write_text(f"{sql};\n" * count)
+        return run([*commands[program], str(files[program])], folder / "script.sql", folder / "output")
+
+    print(f"\n{'best ms of one query':52}" + "".join(f"{name:>26}" for name in commands))
+    # No program has the name of the table in FTS5, so there the table `s` stands for `posts`, and `rowid` for `id`.
+    for_fts5 = lambda sql: sql.replace("FROM posts WHERE posts", "FROM s WHERE s").replace("SELECT id", "SELECT rowid").replace("BY id", "BY rowid")
+    starting = {program: min(milliseconds(program, "SELECT 1", 1) for _ in range(5)) for program in commands}
+    for name, (what, count, sql) in queries(texts).items():
+        if options.only and name not in options.only:
+            continue
+        times, right = {program: [] for program in commands}, None
+        for _ in range(options.runs):
+            for program in commands:
+                times[program].append(max(milliseconds(program, sql if program != "sqlite3" else for_fts5(sql), count) - starting[program], 0) / count)
+                found = (folder / "output").read_bytes()
+                right = right or found
+                if found != right:
+                    sys.exit(f"{name}: {program} finds other rows than FTS5")
+        cells = [f"{min(runs):.3f}" + (f" {min(runs) / min(times['sqlite3']):5.2f}x" if program != "sqlite3" else "") for program, runs in times.items()]
+        print(f"{name + ': ' + what:52}" + "".join(f"{cell:>26}" for cell in cells) + f"   {len(right.splitlines()) // count} rows", flush=True)
+    if options.only and "row-by-row" not in options.only:
+        return
+    for program in commands:
+        if program != "sqlite3":
+            took = milliseconds(program, queries(texts)["rare"][2].replace("FROM posts", "FROM posts NOT INDEXED"), 1) - starting[program]
+            print(f"row-by-row: the rare word without the index, {program}: {took:.0f} ms")
 
 
 def main():
@@ -131,6 +188,7 @@ def main():
                             sys.exit(f"{name}: {program} has other words than FTS5")
             cells = [f"{min(runs):.0f}" + (f" {min(runs) / min(times['sqlite3']):5.2f}x" if program != "sqlite3" else "") + f" {sizes[program]:7.1f}" for program, runs in times.items()]
             print(f"{name + ': ' + what:52}" + "".join(f"{cell:>26}" for cell in cells), flush=True)
+        measure_queries(commands, {program: start(program, True, True) for program in commands}, texts, options, folder)
 
 
 if __name__ == "__main__":

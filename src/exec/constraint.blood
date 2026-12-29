@@ -33,6 +33,7 @@ fn Planner.rules(mut p: Planner, schema: Schema, indexes: Vec<Index>) -> Rules f
     let queries = p.queries.len()
     let as_sqlite3 = std.mem.replace(mut p.as_sqlite3, true)
     let defaults = [if column.default is .Some(e) { p.bind(e)?.formula.clone() } else { Formula.Constant(.Null) } for column in schema.columns]
+    for default in defaults { check_default(default)? }
     let types: Vec<TypeRule> = []
     for ColumnType { column, user_type } in schema.types {
         let checks: Vec<ReadyCheck> = []
@@ -78,6 +79,7 @@ fn Planner.domain_default(mut p: Planner, domain: CreateDomain) -> Formula fails
     no_enum(bound, value)?
     if p.queries.len() > queries { fail Refused { reason: "the DEFAULT of the domain ${domain.name.text} has a query inside, and that is not allowed" } }
     p.scopes = scopes
+    check_default(bound.formula)?
     bound.formula.clone()
 }
 

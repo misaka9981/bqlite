@@ -1,0 +1,129 @@
+namespace bqlite
+
+// `title MATCH 'rain'` and `posts MATCH 'rain'` as conditions about one row. This cuts the texts of the row into words, and needs no index.
+// How an index finds the same rows faster is in word_scan.blood.
+
+@derive(Eq)
+pub struct Match {
+    texts: Vec<SearchedText>,
+    /// What can stand before a colon in the query.
+    names: Vec<str>,
+    query: Formula,
+    /// The query, if it is a constant. Then it is read once, before the first row, and a mistake in it is an error even if there is no row.
+    ready: Option<WordQuery>,
+}
+
+/// A text of the row. `column` is the number of its name, for the column filters in the query.
+@derive(Eq)
+struct SearchedText { column: u64, value: Formula }
+
+// --- Finding out what it means ---
+
+@inline(never)
+fn Planner.bind_match(mut p: Planner, value: Expr, query: Expr, expr: Expr) -> Bound fails { Refused } {
+    let rule = match p.spot { .Statement => "", .Check => "a CHECK", .Index => "the WHERE of an index" }
+    if rule != "" { fail no_match_in(rule) }
+    let (names, texts) = p.searched_texts(value)?
+    let wanted = p.bind(query)?.with_label()
+    let ready: Option<WordQuery> = .None
+    if wanted.formula is .Constant(v) && !(v is .Null) {
+        let read = try { read_word_query(bytes_of(v), names)? } catch { Refused { reason } => fail Refused { reason: "$reason. It is the query in $expr" } }
+        ready = .Some(read)
+    }
+    plain(.Match(Match { texts, names, query: wanted.formula.clone(), ready }), [])
+}
+
+fn no_match_in(rule: str) -> Refused { Refused { reason: "$rule cannot use MATCH, because sqlite3 could not compute it and would refuse every change of the table" } }
+
+/// Refuses a DEFAULT with MATCH. No other part of a formula can have it, because no query is allowed there.
+fn check_default(formula: Formula) fails { Refused } { if !formula.has_no_match() { fail no_match_in("a DEFAULT") } }
+
+fn Formula.has_no_match(formula: Formula) -> bool { !(formula is .Match(_)) && formula.parts_all { part => part.has_no_match() } }
+
+/// What the left side of MATCH means: the names for column filters, and the texts to search. As everywhere, the innermost query with the
+/// name counts, and a column comes before a table.
+fn Planner.searched_texts(mut p: Planner, value: Expr) -> (Vec<str>, Vec<SearchedText>) fails { Refused } {
+    let names: Vec<str> = []
+    let column: u64 = 0
+    if value is .Column { table: prefix, name } {
+        let level = p.scopes.len()
+        while level > 0 {
+            level -= 1
+            if p.scopes[level].hidden { continue }
+            for i in 0..p.scopes[level].tables.len() {
+                let table = p.scopes[level].tables[i]
+                if prefix is .Some(wanted) && !std.text.eq_ignore_ascii_case(wanted.text, table.name) { continue }
+                let .Some(at) = table.columns.find_index { one => std.text.eq_ignore_ascii_case(one.name, name.text) } else { continue }
+                names = [one.name.clone() for one in table.columns]
+                column = at
+                break
+            }
+            if !names.is_empty() || prefix.is_some() { break }
+            if (p.scopes[level].tables.find_index { table => std.text.eq_ignore_ascii_case(table.name, name.text) }) is .Some(i) { return p.whole_table(level, i, name)? }
+            if (p.scopes[level].aliases.view_of().any { alias => std.text.eq_ignore_ascii_case(alias.name, name.text) }) { break }
+        }
+    }
+    (names, [SearchedText { column, value: p.bind(value)?.with_label().formula.clone() }])
+}
+
+/// The left side is a table: all columns of its full-text index.
+fn Planner.whole_table(mut p: Planner, level: u64, i: u64, name: Name) -> (Vec<str>, Vec<SearchedText>) fails { Refused } {
+    let table = p.scopes[level].tables[i].clone()
+    if p.search.is_on {
+        if table.is_wanted { p.note_table(name) }
+        return ([column.name.clone() for column in table.columns], [])
+    }
+    if table.table == "" { fail Refused { reason: "${name.text} is a query and has no full-text index. Search one of its columns, as in ${name.text}.${if table.columns.is_empty() { "title" } else { sql_name(table.columns[0].name) }} MATCH ..." } }
+    let of_table = [index.clone() for index in p.catalog.fulltexts if std.text.eq_ignore_ascii_case(index.table, table.table)]
+    let usable = [index.clone() for index in of_table if index.broken.is_none()]
+    if usable.len() > 1 { fail Refused { reason: "${table.table} has ${usable.len()} full-text indexes: ${std.text.join([index.name.clone() for index in usable], ", ")}. So ${name.text} MATCH could mean each of them. Search a column instead, as in ${sql_name(usable[0].columns[0])} MATCH ..." } }
+    if usable.is_empty() {
+        if !of_table.is_empty() { fail Refused { reason: "the full-text index ${of_table[0].name} is not whole, because ${of_table[0].broken ?? ""}. Use DROP INDEX ${sql_name(of_table[0].name)}, and then CREATE FULLTEXT INDEX makes a new one" } }
+        // The first column is mostly the key.
+        let example = table.columns[if table.columns.len() > 1 { 1 } else { 0 }].name
+        fail Refused { reason: "${table.table} has no full-text index, so nobody knows which columns ${name.text} MATCH should search. Make one, as in CREATE FULLTEXT INDEX ${sql_name("${table.table}_text")} ON ${sql_name(table.table)}(${sql_name(example)}), or search one column" }
+    }
+    let texts: Vec<SearchedText> = []
+    for number in 0..usable[0].at.len() {
+        let column = table.columns[usable[0].at[number]]
+        p.use_column(level, column)
+        texts.push(SearchedText { column: number, value: bound_columns([column.clone()]).with_label().formula.clone() })
+    }
+    (usable[0].columns.clone(), texts)
+}
+
+// --- Running it ---
+
+/// NULL for a query that is NULL. A text that is NULL has no words.
+@inline(never)
+fn Match.value(search: Match, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let known: u64 = 0
+    if search.ready.is_none() {
+        let query = search.query.value(here, mut pager, mut queries)?
+        if query is .Null { return .Null }
+        known = pager.facts.word_query(bytes_of(query), search.names)?
+    }
+    let words = Words.new()
+    for text in search.texts {
+        if text.value.seen(here) is .Some(v) { words.cut_value(v, text.column) } else { words.cut_value(text.value.value(here, mut pager, mut queries)?, text.column) }
+    }
+    truth_value(if search.ready is .Some(query) { query.finds(words) } else { pager.facts.word_queries[known].query.finds(words) })
+}
+
+/// A query that is no constant, but was read already. Most often it is the same for the next row.
+struct KnownWordQuery { text: std.bytes.Bytes, names: Vec<str>, query: WordQuery }
+
+/// Enough for a statement with several of them.
+const MOST_WORD_QUERIES: u64 = 8
+
+/// The place of this query in `word_queries`. Reads it, if it is not there.
+fn SessionFacts.word_query(mut session: SessionFacts, move text: std.bytes.Bytes, names: Vec<str>) -> u64 fails { Refused } {
+    for i in 0..session.word_queries.len() {
+        let known = session.word_queries[i]
+        if known.text.view_of() == text.view_of() && known.names == names { return i }
+    }
+    let query = read_word_query(text, names)?
+    if session.word_queries.len() == MOST_WORD_QUERIES { session.word_queries = [] }
+    session.word_queries.push(KnownWordQuery { text, names: names.clone(), query })
+    session.word_queries.len() - 1
+}

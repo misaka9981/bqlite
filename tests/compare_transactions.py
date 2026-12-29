@@ -13,6 +13,7 @@ For every history, a fresh SQLite in memory runs the same transactions one after
 SQLite does not know what bqlite wrote down about reads. So this finds a read that is missing there.
 
 In two of three histories, a table has a full-text index. SQLite has no such index, so its words are compared with the rows in the end.
+For MATCH, SQLite calls a function of compare_match.py, which reads the texts and knows nothing about the index.
 
 With threads, nobody knows before which commit comes first. But `.sessions` says of the last transaction of a session which
 commit it saw, which one it made, and how many commits its sync saved. This is enough to put all of them in their order.
@@ -34,6 +35,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import compare_match
 import compare_search
 import programs
 from programs import check
@@ -51,7 +53,7 @@ FREE = 1000000
 CONFLICT = "Please try again"
 # What the changes must do sometimes. See `History.count`.
 KINDS = ("RETURNING shows a row", "RETURNING has a query", "a statement without BEGIN has RETURNING", "RETURNING shows nothing, because the statement fails", "DO NOTHING skips a row", "DO UPDATE changes a row",
-         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped", "ALTER TABLE changes a table")
+         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped", "ALTER TABLE changes a table", "MATCH finds a row", "MATCH finds nothing", "a change has MATCH")
 
 
 class Step:
@@ -198,8 +200,15 @@ class Transaction:
         return ""
 
 
+def connect(path, **settings):
+    """SQLite calls the function `match` for the operator MATCH."""
+    db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, **settings)
+    db.create_function("match", 2, lambda query, text: compare_match.finds(query, ["x"], {0: text}))
+    return db
+
+
 def copy_of(db):
-    copy = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+    copy = connect(":memory:")
     db.backup(copy)
     copy.execute("PRAGMA foreign_keys = ON")
     return copy
@@ -285,6 +294,12 @@ class Generator:
         other = self.rng.choice(TABLES)
         return f" RETURNING 'new', token, rowid, *{self.rng.choice(['', f', (SELECT count(*) FROM {other} WHERE {self.condition(other)})'])}"
 
+    def search(self, table):
+        """The right side of a MATCH: words that a few rows have, or none."""
+        word = lambda: str(self.rowid()) if table == "c" else self.rng.choice("abcdef") * self.length + str(self.rng.randint(1, self.width))
+        one, other = word(), word()
+        return "'" + self.rng.choice([one, one, f"{one} OR {other}", f"{one}*", f"{one[:-1]}*" if len(one) > 1 else one, f"{one} {other}", f"{one}* NOT {other}", f'"{one}"']) + "'"
+
     def condition(self, table):
         number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
         text_value = self.rowid() if table == "c" else self.name()
@@ -293,6 +308,7 @@ class Generator:
             f"rowid = {self.rowid()}", f"rowid = {self.rowid()}", f"rowid BETWEEN {low} AND {low + 2}", f"rowid > {self.rowid()}", f"rowid IN ({self.rowid()}, {self.rowid()})",
             f"{number} = {low}", f"{number} > {low}", f"{number} BETWEEN {low} AND {low + 1}", f"{number} IN ({low}, {self.number()})", f"{number} IS NULL",
             f"{text} = {text_value}", f"{text} >= {text_value}", f"{text} = {text_value} AND {number} < {low}", "1",
+            *(f"{text} MATCH {self.search(table)}{self.rng.choice(['', '', f' AND rowid > {self.rowid()}', f' AND {number} > {low}'])}" for _ in range(4)),
         ])  # fmt: skip
 
     def with_or_view(self):
@@ -325,7 +341,7 @@ class Generator:
             f"SELECT {number}, count(*) FROM {table} GROUP BY {number}",
             f"SELECT p.id, c.id, c.b FROM p JOIN c ON c.p = p.id WHERE p.a > {self.number()}" if self.rng.random() < 0.8 else "SELECT p.id, c.id FROM p LEFT JOIN c ON c.p = p.id",
             f"SELECT p.id, c.id, k.rowid FROM k JOIN c ON c.b = k.x JOIN p ON p.id = c.p WHERE k.x < {self.number()}", "SELECT c.id, (SELECT count(*) FROM p JOIN k ON k.x = p.a WHERE p.id = c.p) FROM c",
-            "SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.p = p.id)",
+            "SELECT id FROM p WHERE NOT EXISTS (SELECT 1 FROM c WHERE c.p = p.id)", f"SELECT k.rowid, p.id FROM k {self.rng.choice(['', 'LEFT '])}JOIN p ON p.name MATCH k.y WHERE k.x < {self.number()}",
             f"SELECT EXISTS (SELECT 1 FROM {table} WHERE {where})",
         ]))  # fmt: skip
 
@@ -372,7 +388,7 @@ class History:
         self.words = [None, ("p", ["name", "a"]), ("c", ["p", "b"])][seed % 3]
         self.generator.has_words = bool(self.words)
         # The commits so far, one after another.
-        self.serial = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        self.serial = connect(":memory:")
         self.serial.execute("PRAGMA foreign_keys = ON")
         self.other, self.index = None, None
         self.open = {}
@@ -402,6 +418,11 @@ class History:
         self.seen["a view is created or dropped"] += " VIEW " in step.sql and not step.error
         self.seen["ALTER TABLE changes a table"] += "ALTER" in step.sql and not step.error
         self.seen["a full-text index is made again"] += step.sql.startswith("REINDEX") and not step.error
+        if " MATCH " in step.sql and not step.error:
+            is_query = step.sql.startswith("SELECT rowid")
+            self.seen["MATCH finds a row"] += is_query and bool(step.rows)
+            self.seen["MATCH finds nothing"] += is_query and not step.rows
+            self.seen["a change has MATCH"] += step.sql.startswith(("UPDATE", "DELETE"))
         if " RETURNING " not in step.sql:
             return
         shown = [line.split("|")[1] for line in step.rows if line.startswith("new|")]
@@ -535,7 +556,7 @@ class History:
     def other_program(self):
         """sqlite3 makes a commit, if nobody writes now."""
         if not self.other:
-            self.other = sqlite3.connect(self.path, isolation_level=None, timeout=0, check_same_thread=False)
+            self.other = connect(self.path, timeout=0)
             self.other.execute("PRAGMA foreign_keys = ON")
             self.other.execute("PRAGMA synchronous = OFF")
         try:
@@ -714,7 +735,7 @@ class ParallelHistory(History):
     def write_with_sqlite3(self, process):
         """sqlite3 makes commits as long as the other program runs, and returns them. Each one changes a row, so that it counts."""
         done = []
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=20)
+        db = connect(self.path, timeout=20)
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA synchronous = OFF")
         while process.poll() is None:

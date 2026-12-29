@@ -30,6 +30,8 @@ pub enum Formula {
     /// From the number of a label to its text, and back. See enums.blood.
     Label { value: Formula, labels: EnumType },
     Number { value: Formula, labels: EnumType },
+    /// See match.blood.
+    Match(Match),
 }
 
 /// The rule compares the base of the CASE with `when`.
@@ -160,6 +162,7 @@ pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries
             .Text(label) => .Integer(labels.number_of(label)?),
             v => fail Refused { reason: "$v is not a label of ${labels.name}, because it is not a text" },
         },
+        .Match(search) => search.value(here, mut pager, mut queries)?,
     }
 }
 
@@ -181,6 +184,7 @@ fn Formula.parts_all(formula: Formula, check: Formula -> bool) -> bool {
             (if base is .Some(part) { check(part) } else { true }) && (if otherwise is .Some(part) { check(part) } else { true })
         }
         .Call { arguments, .. } | .DateCall { arguments, .. } => arguments.view_of().all { part => check(part) },
+        .Match(search) => check(search.query) && search.texts.view_of().all { text => check(text.value) },
     }
 }
 

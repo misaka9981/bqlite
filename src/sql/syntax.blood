@@ -88,6 +88,8 @@ pub enum Expr {
     /// `value LIKE pattern ESCAPE escape`
     Like { value: Expr, pattern: Expr, escape: Option<Expr> },
     Glob { value: Expr, pattern: Expr },
+    /// The value can also be the name of a table.
+    Match { value: Expr, query: Expr },
     Between { value: Expr, low: Expr, high: Expr },
     InList { value: Expr, list: Vec<Expr> },
     /// `value IN people` is here too, as `value IN (SELECT * FROM people)`.
@@ -434,6 +436,7 @@ impl Show for Expr {
             .Binary { op, left, right } => "($left ${op.symbol()} $right)",
             .Like { value, pattern, escape } => "($value LIKE $pattern${after(" ESCAPE ", escape)})",
             .Glob { value, pattern } => "($value GLOB $pattern)",
+            .Match { value, query } => "($value MATCH $query)",
             .Between { value, low, high } => "($value BETWEEN $low AND $high)",
             .InList { value, list } => "($value IN (${commas(list)}))",
             .InSelect { value, select } => "($value IN ($select))",

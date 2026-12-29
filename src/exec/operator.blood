@@ -62,9 +62,11 @@ struct State {
     /// The rows that the steps below gave last: see `Operator.next`. A join has two.
     input: Vec<Value>,
     partner: Vec<Value>,
-    /// Where a scan of a table or of an index is.
+    /// Where a scan of a table or of an index is. A list has one scan or none: so it stays where it is for each row, and an operator needs
+    /// little of the stack while a query is planned.
     in_table: Option<TableScan>,
-    in_index: Option<IndexScan>,
+    in_index: Vec<IndexScan>,
+    in_words: Vec<WordScan>,
     /// The keys of the rows that Distinct let through, or that Lookup looks for.
     seen: Set<Vec<u8>>,
     /// All rows of the input, and the order in which they go up.
@@ -91,7 +93,7 @@ struct State {
 
 fn State.new() -> State {
     State {
-        count: 0, input: [], partner: [], in_table: .None, in_index: .None, seen: Set.new(), kept: Blocks.new<Value>(0), order: [], groups: .None, current: .None,
+        count: 0, input: [], partner: [], in_table: .None, in_index: [], in_words: [], seen: Set.new(), kept: Blocks.new<Value>(0), order: [], groups: .None, current: .None,
         matched: false, table: .None, partners: [], ended: false, bounds: .None, queue: Queue.new(), changes: 0,
     }
 }
@@ -103,7 +105,8 @@ fn State.restart(mut state: State) {
     state.input.clear()
     state.partner.clear()
     state.in_table = .None
-    state.in_index = .None
+    if !state.in_index.is_empty() { state.in_index.clear() }
+    if !state.in_words.is_empty() { state.in_words.clear() }
     if !state.seen.is_empty() { state.seen = Set.new() }
     if !state.kept.blocks.is_empty() { state.kept = Blocks.new<Value>(0) }
     state.order.clear()

@@ -288,8 +288,10 @@ fn Parser.comparison(mut p: Parser, move value: Expr) -> Expr fails { Refused } 
         .Like { value: move value, pattern, escape: if p.take("ESCAPE") { .Some(p.operand(EQUALITY + 1)?) } else { .None } }
     } else if p.take("GLOB") {
         .Glob { value: move value, pattern: p.operand(EQUALITY + 1)? }
+    } else if p.take("MATCH") {
+        .Match { value: move value, query: p.operand(EQUALITY + 1)? }
     } else {
-        fail p.unsupported("REGEXP and MATCH")
+        fail p.unsupported("REGEXP")
     }
     if !negated { return result }
     p.grow()?

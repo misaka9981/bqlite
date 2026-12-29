@@ -1,0 +1,179 @@
+namespace bqlite
+
+// Reads the words of a full-text index. Its entries (word, rowid, places) are in the order of the words, and those of one word are in the
+// order of the rowids. A search can want a million of them, so they are not taken apart into values as `IndexCursor` does it. The
+// cursor only says where the parts of an entry are.
+
+/// Stands on an entry, or between two.
+struct WordCursor {
+    tree: IndexTree,
+    direction: Direction,
+    /// As in `IndexCursor`: in each page, the place before the next entry.
+    way: Way,
+    levels: u64,
+    /// Which page of the way has the entry, and where its parts are in the page.
+    page: u64,
+    entry: WordEntry,
+    /// The whole entry, if it goes on in overflow pages.
+    long: std.bytes.Bytes,
+}
+
+@derive(Copy)
+struct WordEntry { doc: i64, word: u64, word_end: u64, places: u64, places_end: u64 }
+
+fn WordCursor.new(tree: IndexTree, direction: Direction) -> WordCursor {
+    WordCursor { tree: tree.clone(), direction, way: Way { steps: [], pages: [] }, levels: 0, page: 0, entry: WordEntry { doc: 0, word: 0, word_end: 0, places: 0, places_end: 0 }, long: std.bytes.Bytes.new() }
+}
+
+/// Goes to the place before the entries that equal the key, in the direction of the cursor.
+fn WordCursor.jump(mut c: WordCursor, mut p: Pager, key: [Value]) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let side: Side = if c.direction == .Forward { .Before } else { .After }
+    let last = c.way.steps.len()
+    // Often the next wanted entry is in the same page.
+    if last > 0 && c.way.pages[last - 1].is_leaf() {
+        let Step { number, at, .. } = c.way.steps[last - 1]
+        let count = c.way.pages[last - 1].len()
+        let is_here = if c.direction == .Forward { at < count && p.compare_with_entry(key, number, count - 1, c.tree)? != .Greater } else { at > 0 && p.compare_with_entry(key, number, 0, c.tree)? != .Less }
+        if is_here { c.way.steps[last - 1].at = c.tree.search(mut p, number, key, side, if c.direction == .Forward { at } else { 0 })?; return }
+    }
+    let path = c.tree.path_to(mut p, key, side)?
+    c.levels = path.len()
+    c.way = Way.new(mut p, move path)?
+}
+
+/// Goes to the next entry. Returns false after the last one.
+fn WordCursor.next(mut c: WordCursor, mut p: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let backward = c.direction == .Backward
+    while !c.way.steps.is_empty() {
+        let last = c.way.steps.len() - 1
+        let leaf = c.way.pages[last].is_leaf()
+        if leaf && last + 1 != c.levels { fail damaged("the leaf pages of an index are not all on one level") }
+        let at = c.way.steps[last].at
+        if at == if backward { 0 } else { c.way.pages[last].len() } {
+            c.way.go_up()
+            continue
+        }
+        let i = if backward { at - 1 } else { at }
+        c.way.steps[last].at = if backward { i } else { i + 1 }
+        c.page = last
+        if leaf && short_entry(c.way.pages[last], i) is .Some(entry) {
+            c.entry = entry
+            if !c.long.is_empty() { c.long.clear() }
+            return true
+        }
+        let cell = c.way.pages[last].cell(i)?
+        if cell.is_whole() {
+            c.long.clear()
+            c.entry = word_entry(c.way.pages[last].bytes.view_range(0, cell.record_end), cell.record)?
+        } else {
+            c.long = p.whole_record(c.way.pages[last], cell)?
+            c.entry = word_entry(c.long, 0)?
+        }
+        if !leaf { c.way.go_down(mut p, c.direction)? }
+        return true
+    }
+    false
+}
+
+/// Entry number `i` of a leaf page, if it is as almost all are: each number before its values takes one byte. Reading these at once makes
+/// a search in long lists twice as fast. `None` for all others, also for damaged ones, and then `word_entry` looks closer.
+fn short_entry(page: Page, i: u64) -> Option<WordEntry> {
+    let from = std.bytes.load_u16_be(page.bytes, page.position_at(i)).to_u64()
+    if from + 5 > page.end { return .None }
+    let bytes = page.bytes.view_range(from, page.end)
+    let (size, word, doc, places) = (bytes[0].to_u64(), bytes[2].to_u64(), bytes[3].to_u64(), bytes[4].to_u64())
+    if bytes[1] != 4 || size >= 0x80 || word >= 0x80 || places >= 0x80 || word < 12 || word % 2 == 0 || places < 12 || places % 2 == 1 { return .None }
+    if doc == 0 || doc == 7 || doc > 9 { return .None }
+    let word_end = 5 + (word - 12) / 2
+    let doc_end = word_end + SIZES[doc]
+    let places_end = doc_end + (places - 12) / 2
+    if places_end != size + 1 || places_end > bytes.len() { return .None }
+    let rowid = if doc >= 8 { (doc - 8).cast_signed() } else { signed_integer(bytes[word_end..doc_end]) }
+    .Some(WordEntry { doc: rowid, word: from + 5, word_end: from + word_end, places: from + doc_end, places_end: from + places_end })
+}
+
+/// Finds the parts of the record that goes from `start` to the end of the bytes.
+fn word_entry(bytes: [u8], start: u64) -> WordEntry fails { Refused } {
+    let record = bytes[start..]
+    let header = header_of(record)?
+    let codes = record[..header.value]
+    let word = read_varint(codes, header.next)?
+    let doc = read_varint(codes, word.next)?
+    let places = read_varint(codes, doc.next)?
+    if places.next != header.value || word.value < 12 || word.value % 2 == 0 { fail no_places() }
+    if doc.value == 0 || doc.value == 7 || doc.value > 9 { fail no_rowid() }
+    if places.value < 12 || places.value % 2 == 1 { fail no_places() }
+    let word_end = header.value + size_of(word.value, record.len() - header.value)?
+    let doc_end = word_end + size_of(doc.value, record.len() - word_end)?
+    let places_end = doc_end + size_of(places.value, record.len() - doc_end)?
+    let .Integer(rowid) = decode_value(doc.value, record[word_end..doc_end])? else { fail no_rowid() }
+    WordEntry { doc: rowid, word: start + header.value, word_end: start + word_end, places: start + doc_end, places_end: start + places_end }
+}
+
+fn WordCursor.bytes(c: WordCursor, from: u64, to: u64) -> [u8] { if c.long.is_empty() { c.way.pages[c.page].bytes.view_range(from, to) } else { c.long.view_range(from, to) } }
+
+fn WordCursor.word(c: WordCursor) -> [u8] { c.bytes(c.entry.word, c.entry.word_end) }
+
+fn WordCursor.places(c: WordCursor) -> [u8] { c.bytes(c.entry.places, c.entry.places_end) }
+
+// --- The rows of one word ---
+
+/// Gives the rows that have a word, in the order of their rowids, or backward.
+struct WordList {
+    cursor: WordCursor,
+    word: Vec<u8>,
+    /// The word as a value, and the rowid that the last jump looked for.
+    key: Vec<Value>,
+    /// The row where the cursor stands.
+    doc: Option<i64>,
+    ended: bool,
+}
+
+fn WordList.new(tree: IndexTree, word: str, direction: Direction) -> WordList { WordList { cursor: WordCursor.new(tree, direction), word: std.bytes.of_str(word), key: [.Text(word.clone()), .Null], doc: .None, ended: false } }
+
+/// After this many entries a list jumps. A jump takes about as long as 20 steps.
+const STEPS_TO_JUMP: u64 = 4
+
+/// Whether `a` comes before `b`.
+fn Direction.is_before(direction: Direction, a: i64, b: i64) -> bool { if direction == .Forward { a < b } else { a > b } }
+
+/// The first row with the word that is not before `from`. The caller never goes back.
+fn WordList.find(mut list: WordList, mut p: Pager, from: i64) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let direction = list.cursor.direction
+    // Mostly one of the next entries is the right one. If not, the rows between them and `from` are not read.
+    for _ in 0..STEPS_TO_JUMP {
+        let .Some(doc) = list.doc else { break }
+        if !direction.is_before(doc, from) { return .Some(doc) }
+        let start = if p.concurrent { list.place(doc, false) } else { NOWHERE }
+        list.step(mut p, start)?
+        if list.doc is .Some(next) && !direction.is_before(doc, next) { fail not_in_order() }
+    }
+    if list.ended { return .None }
+    if list.doc is .Some(doc) && !direction.is_before(doc, from) { return .Some(doc) }
+    list.key[1] = .Integer(from)
+    list.cursor.jump(mut p, list.key)?
+    let start = if p.concurrent { list.place(from, true) } else { NOWHERE }
+    list.step(mut p, start)?
+    if list.doc is .Some(doc) && direction.is_before(doc, from) { fail not_in_order() }
+    list.doc
+}
+
+fn not_in_order() -> Refused { damaged("the entries of an index are not in order") }
+
+const NOWHERE: Place = Place { key: [], side: .Before }
+
+/// Goes to the next entry. A concurrent transaction read everything from `start` up to there.
+fn WordList.step(mut list: WordList, mut p: Pager, move start: Place) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    list.doc = .None
+    if list.cursor.next(mut p)? {
+        let order = std.bytes.cmp(list.cursor.word(), list.word)
+        if order == .Equal { list.doc = .Some(list.cursor.entry.doc) } else if order == if list.cursor.direction == .Forward { .Less } else { .Greater } { fail not_in_order() }
+    }
+    list.ended = list.doc.is_none()
+    if !p.concurrent { return }
+    let end = if list.doc is .Some(doc) { list.place(doc, false) } else { Place { key: [list.key[0].clone()], side: if list.cursor.direction == .Forward { .After } else { .Before } } }
+    if list.cursor.direction == .Forward { p.reads.add(list.cursor.tree, move start, move end) } else { p.reads.add(list.cursor.tree, move end, move start) }
+}
+
+/// The place next to the entry of a row, before it or behind it in the direction of the list.
+fn WordList.place(list: WordList, doc: i64, before: bool) -> Place { Place { key: [list.key[0].clone(), .Integer(doc)], side: if before == (list.cursor.direction == .Forward) { .Before } else { .After } } }

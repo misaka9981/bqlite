@@ -183,14 +183,16 @@ fn without_value(record: [u8], at: u64) -> Option<std.bytes.Bytes> fails { Refus
     .Some(record_of(codes, body))
 }
 
+fn signed_integer(bytes: [u8]) -> i64 {
+    // The first bit is the sign. A negative number has only 1 bits above it.
+    let bits: u64 = if bytes[0] < 0x80 { 0 } else { std.u64.MAX }
+    for b in bytes { bits = bits << 8 | b.to_u64() }
+    bits.cast_signed()
+}
+
 fn decode_value(code: u64, bytes: [u8]) -> Value fails { Refused } {
     if code == 0 { return .Null }
-    if code < 7 {
-        // The first bit is the sign. A negative number has only 1 bits above it.
-        let bits: u64 = if bytes[0] < 0x80 { 0 } else { std.u64.MAX }
-        for b in bytes { bits = bits << 8 | b.to_u64() }
-        return .Integer(bits.cast_signed())
-    }
+    if code < 7 { return .Integer(signed_integer(bytes)) }
     if code == 7 { return .Real(std.f64.from_bits(std.bytes.load_u64_be(bytes, 0))) }
     if code < 10 { return .Integer((code - 8).cast_signed()) }
     if code % 2 == 0 { return .Blob(bytes.to_vec()) }

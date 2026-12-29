@@ -24,17 +24,13 @@ struct RankedWord { rank: u64, number: u64 }
 @derive(Copy)
 struct WordGroup { from: u64, to: u64 }
 
-/// Cuts the values of the indexed columns. As in FTS5, NULL has no words, a number has those of its text, and a blob is read as a text.
+/// Cuts the values of the indexed columns.
 fn FullText.words_of(index: FullText, values: [Value]) -> RowWords {
     let words = Words.new()
     let sizes = std.bytes.Bytes.new()
     for column in 0..index.at.len() {
         let before = words.list.len()
-        match values[index.at[column]] {
-            .Text(text) => words.cut(text, column),
-            .Blob(blob) => words.cut(blob, column),
-            number => words.cut(bytes_of(number), column),
-        }
+        words.cut_value(values[index.at[column]], column)
         push_varint(mut sizes, words.list.len() - before)
     }
     let sorted: Vec<RankedWord> = [RankedWord { rank: first_bytes(words.text(words.list[i])), number: i } for i in 0..words.list.len()]
@@ -44,6 +40,11 @@ fn FullText.words_of(index: FullText, values: [Value]) -> RowWords {
         if found == .Equal { a.number.cmp(b.number) } else { found }
     }
     RowWords { words, sorted, sizes }
+}
+
+/// As in FTS5, NULL has no words, a number has those of its text, and a blob is read as a text.
+fn Words.cut_value(mut words: Words, v: Value, column: u64) {
+    match v { .Text(text) => words.cut(text, column), .Blob(blob) => words.cut(blob, column), number => words.cut(bytes_of(number), column) }
 }
 
 fn RowWords.none() -> RowWords { RowWords { words: Words.new(), sorted: [], sizes: std.bytes.Bytes.new() } }

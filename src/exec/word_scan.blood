@@ -1,0 +1,154 @@
+namespace bqlite
+
+// Reads a table through its full-text index, for conditions such as `posts MATCH 'rain'`. rows.blood finds the rows.
+//
+// The index gives exactly the rows that `Match.value` finds, so nobody checks them again. They come in the order of the rowid.
+
+/// How an access uses a full-text index.
+struct WordSearch {
+    index: str,
+    words: IndexTree,
+    /// How many columns the index has.
+    width: u64,
+    /// The conditions. A row must fulfil all of them.
+    parts: Vec<WordCondition>,
+}
+
+struct WordCondition {
+    search: Match,
+    /// See `SearchedIndex.texts`.
+    texts: Vec<(u64, u64)>,
+    /// The column that is searched, for EXPLAIN. `None` if these are all columns.
+    column: Option<str>,
+    /// Whether the query comes from a row of another table.
+    from_left: bool,
+}
+
+/// The search is on its way through the lists.
+struct WordScan { rows: FoundRows, next: Option<i64>, last: i64 }
+
+// --- Whether an index can help ---
+
+/// The part of the rows that a search finds, if nobody knows more. People search for words that few texts have. Common words are a hundred
+/// times as frequent, but then the texts must be read anyway.
+const FOUND_WORDS: f64 = 0.01
+/// What it costs to cut the texts of a row into words, in visits of a page.
+const CUT_COST: f64 = 1.0
+
+/// The texts of the condition as columns of the index. `None` if the index does not have all of them, or if the query is not known
+/// before the scan.
+fn FullText.texts_of(index: FullText, search: Match, schema: Schema, first: u64) -> Option<Vec<(u64, u64)>> {
+    let rowid = first + schema.columns.len()
+    if !search.query.avoids(first, rowid + 1, true) { return .None }
+    let texts: Vec<(u64, u64)> = []
+    for text in search.texts {
+        let .Column(at) = text.value else { return .None }
+        let .Some(column) = index.at.find_index { i => (if schema.rowid_column == .Some(i) { rowid } else { first + i }) == at } else { return .None }
+        texts.push((text.column, column))
+    }
+    .Some(texts)
+}
+
+/// The ways through the full-text indexes of the table. `used` has a position as often as something uses it.
+fn TableSource.word_accesses(source: TableSource, first: u64, conditions: Vec<Condition>, limits: Vec<ColumnLimit>, used: Vec<u64>, order: RowOrder) -> Vec<Access> {
+    let schema = source.table.schema
+    let rowid = first + schema.columns.len()
+    let found: Vec<Access> = []
+    for index in source.table.fulltexts {
+        if !source.may_use(index.name) || index.rules != CUT_RULES { continue }
+        let parts: Vec<WordCondition> = []
+        let rest = used.clone()
+        for condition in conditions {
+            let .Match(search) = condition.formula else { continue }
+            let .Some(texts) = index.texts_of(search, schema, first) else { continue }
+            let column: Option<str> = if texts.len() == index.columns.len() && search.names == index.columns { .None } else { .Some(index.columns[texts[0].1].clone()) }
+            parts.push(WordCondition { search: search.clone(), texts, column, from_left: !condition.is_alone(first, rowid + 1) })
+            // The scan needs the texts only if something else uses them too.
+            for at in condition.uses { if (rest.find_index { other => other == at }) is .Some(i) { rest[i] = rest[rest.len() - 1]; rest.truncate(rest.len() - 1) } }
+        }
+        if parts.is_empty() { continue }
+        // The rowid can have a range too. If it has one value, the table finds the row faster.
+        let ranges = [limit.clone() for limit in limits if limit.at == rowid && !limit.is_one_value() && !limit.is_list()]
+        let access = access_by(.None, [KeyColumn { at: rowid, part: KeyPart { collation: .Binary, descending: false } }], schema, first, ranges, order)
+        access.uses = [at - first for at in first..rowid + 1 if rest.contains(at)]
+        access.covers = access.uses.view_of().all { at => at == schema.columns.len() }
+        access.words = [WordSearch { index: index.name.clone(), words: index.words(), width: index.columns.len(), parts }]
+        found.push(access)
+    }
+    found
+}
+
+/// Whether INDEXED BY and NOT INDEXED allow the index with this name.
+fn TableSource.may_use(source: TableSource, index: str) -> bool { source.uses_words && (if source.forced is .Some(name) { std.text.eq_ignore_ascii_case(name, index) } else { true }) }
+
+fn WordSearch.has(words: WordSearch, condition: Condition) -> bool { condition.formula is .Match(search) && words.parts.view_of().any { part => part.search == search } }
+
+/// How many of the conditions must cut texts if the table is read in this way.
+fn Access.cuts(access: Access, conditions: Vec<Condition>) -> f64 {
+    let count = 0.0
+    for condition in conditions { if !condition.formula.has_no_match() && !(access.words.view_of().any { words => words.has(condition) }) { count += 1.0 } }
+    count
+}
+
+/// Why bqlite does not use this index for a search. `None` if it does.
+fn FullText.why_unused(index: FullText) -> Option<str> {
+    let again = "REINDEX ${sql_name(index.name)}"
+    if index.broken is .Some(reason) { return .Some("it is not whole: $reason. DROP INDEX ${sql_name(index.name)} removes the rest of it, and then CREATE FULLTEXT INDEX makes a new one") }
+    if index.old { return .Some("sqlite3 changed the table, and that makes it old. $again makes it right again") }
+    if index.rules != CUT_RULES { return .Some("its words come from another version of bqlite. $again makes it new") }
+    .None
+}
+
+/// What EXPLAIN says if a condition could use an index that is there but not right.
+fn TableSource.missed_index(source: TableSource, first: u64, conditions: Vec<Condition>) -> str {
+    for (index, reason) in source.unused {
+        if !source.may_use(index.name) { continue }
+        let fits = conditions.view_of().any { condition => condition.formula is .Match(search) && (index.broken.is_some() || index.texts_of(search, source.table.schema, first).is_some()) }
+        if fits { return ". The full-text index ${index.name} is not used, because $reason" }
+    }
+    ""
+}
+
+// --- Reading ---
+
+fn WordSearch.scan(words: WordSearch, access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> WordScan needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let range = access.rowid_range(false, outer, mut pager, mut queries)?
+    let nothing = WordScan { rows: FoundRows.new(.Nothing, .Forward, []), next: .None, last: 0 }
+    let inputs: Vec<FoundRows> = []
+    for part in words.parts {
+        let .Some(query) = part.query(outer, mut pager, mut queries)? else { return nothing }
+        inputs.push(query.rows(SearchedIndex { words: words.words.clone(), width: words.width, texts: part.texts.clone() }, access.direction, mut pager)?)
+    }
+    let (start, last) = if access.direction == .Forward { (range.from, range.to) } else { (range.to, range.from) }
+    WordScan { rows: if inputs.len() == 1 { inputs[0].clone() } else { FoundRows.new(.All, access.direction, move inputs) }, next: .Some(start), last }
+}
+
+/// The query for these outer rows. `None` if it is NULL.
+fn WordCondition.query(part: WordCondition, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Option<WordQuery> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if part.search.ready is .Some(query) { return .Some(query.clone()) }
+    let v = part.search.query.value(Here { outer, row: [] }, mut pager, mut queries)?
+    if v is .Null { return .None }
+    let known = pager.facts.word_query(bytes_of(v), part.search.names)?
+    .Some(pager.facts.word_queries[known].query.clone())
+}
+
+fn WordScan.next(mut scan: WordScan, mut pager: Pager) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let from = scan.next ?? return .None
+    let found = scan.rows.find(mut pager, from)?
+    if found is .Some(doc) && scan.rows.direction.is_before(scan.last, doc) { found = .None }
+    scan.next = if found is .Some(doc) { scan.rows.direction.behind(doc) } else { .None }
+    found
+}
+
+// --- EXPLAIN ---
+
+fn WordSearch.description(words: WordSearch, mut pager: Pager, mut queries: Vec<Subquery>) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let texts: Vec<str> = []
+    for part in words.parts {
+        let what = if part.search.query.is_constant() {
+            if part.query([], mut pager, mut queries)? is .Some(query) { query.shown(part.search.names) } else { "nothing" }
+        } else { "a query that comes from another row or query" }
+        texts.push(if part.column is .Some(column) { "$what in $column" } else { what })
+    }
+    "the full-text index ${words.index}, looking for ${std.text.join(texts, ", and for ")}"
+}

@@ -1,0 +1,251 @@
+namespace bqlite
+
+// Finds the rows of a search in a full-text index.
+//
+// The index has a list of rowids for each word, in order. So the rows of a query come from lists that are read side by side, each
+// only as far as needed:
+//
+//   weather   2  5  9  ...  7000               weather AND rain: rain says 9, so weather jumps to 9. Then weather says 14, and so on.
+//   rain      9  7000                          The short list decides how much of the long one is read.
+//
+// Every part of a query answers one question: which is your first row that is not before this one? The parts ask each other, so the
+// rows come out in order too, and nobody keeps them.
+
+struct FoundRows {
+    kind: FoundKind,
+    direction: Direction,
+    inputs: Vec<FoundRows>,
+    /// One list, or nothing.
+    lists: Vec<WordList>,
+    few: FewRows,
+    /// The last answer.
+    doc: Option<i64>,
+    ended: bool,
+    /// For a phrase: where the words that were compared so far stand, and where the next one stands.
+    places: Vec<u64>,
+    others: Vec<u64>,
+}
+
+enum FoundKind {
+    Nothing,
+    /// The rows of `lists[0]`, or of `few`.
+    List,
+    Few,
+    All,
+    Any,
+    /// The rows of the first input that the second one does not have.
+    Without,
+    /// The rows of all inputs where the words stand together: each one this many words after the first one, in one of these columns.
+    Phrase { offsets: Vec<u64>, columns: Option<Vec<u64>> },
+}
+
+/// Rows of many rare words. A search for `s*` can meet a thousand words, and a list for each would copy a thousand pages.
+struct FewRows { rows: Vec<FewRow>, places: std.bytes.Bytes, at: u64 }
+
+/// The bytes `from` to `to` of `FewRows.places` say where the word stands in this row.
+@derive(Copy)
+struct FewRow { doc: i64, from: u64, to: u64 }
+
+/// A word with this many rows gets a list of its own.
+const MANY_ROWS: u64 = 1000
+
+/// What a query searches: the words of an index with this many columns. `texts` has the number of each searched text in the names of the
+/// query, and in the columns of the index.
+struct SearchedIndex { words: IndexTree, width: u64, texts: Vec<(u64, u64)> }
+
+fn FoundRows.new(move kind: FoundKind, direction: Direction, move inputs: Vec<FoundRows>) -> FoundRows {
+    FoundRows { kind, direction, inputs, lists: [], few: FewRows { rows: [], places: std.bytes.Bytes.new(), at: 0 }, doc: .None, ended: false, places: [], others: [] }
+}
+
+fn WordQuery.rows(query: WordQuery, index: SearchedIndex, direction: Direction, mut p: Pager) -> FoundRows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match query {
+        .Phrase(phrase) => phrase.rows(index, direction, mut p)?,
+        .All(parts) => FoundRows.new(.All, direction, [part.rows(index, direction, mut p)? for part in parts]),
+        .Any(parts) => FoundRows.new(.Any, direction, [part.rows(index, direction, mut p)? for part in parts]),
+        .Without { wanted, unwanted } => FoundRows.new(.Without, direction, [wanted.rows(index, direction, mut p)?, unwanted.rows(index, direction, mut p)?]),
+    }
+}
+
+fn Phrase.rows(phrase: Phrase, index: SearchedIndex, direction: Direction, mut p: Pager) -> FoundRows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let columns: Vec<u64> = []
+    for (name, column) in index.texts { if !(phrase.columns is .Some(some) && !some.contains(name)) { columns.push(column) } }
+    if phrase.words.is_empty() || columns.is_empty() { return FoundRows.new(.Nothing, direction, []) }
+    let everywhere = columns.len() == index.width
+    // One word, no matter where: then its places do not matter.
+    let alone = phrase.words.len() == 1 && everywhere
+    let inputs: Vec<FoundRows> = []
+    for word in phrase.words { inputs.push(if word.is_start { rows_of_start(word.letters, index.words, !alone, direction, mut p)? } else { rows_of_word(word.letters, index.words, direction) }) }
+    if alone { return inputs[0].clone() }
+    let kind = FoundKind.Phrase { offsets: [word.offset for word in phrase.words], columns: if everywhere { .None } else { .Some(columns) } }
+    FoundRows.new(kind, direction, move inputs)
+}
+
+fn rows_of_word(word: str, tree: IndexTree, direction: Direction) -> FoundRows { FoundRows { lists: [WordList.new(tree, word, direction)], ..FoundRows.new(.List, direction, []) } }
+
+/// The rows of all words that start with these letters.
+fn rows_of_start(letters: str, tree: IndexTree, wants_places: bool, direction: Direction, mut p: Pager) -> FoundRows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let few = FewRows { rows: [], places: std.bytes.Bytes.new(), at: 0 }
+    let lists: Vec<FoundRows> = []
+    // The word that is read now, its last row, and its first number in `few.rows`.
+    let word: Vec<u8> = []
+    let doc: Option<i64> = .None
+    let first: u64 = 0
+    let start = std.bytes.of_str(letters)
+    let cursor = WordCursor.new(tree, .Forward)
+    cursor.jump(mut p, [.Text(letters.clone())])?
+    while cursor.next(mut p)? {
+        let order = std.bytes.cmp(cursor.word(), word)
+        if order == .Less || order == .Equal && doc is .Some(before) && before >= cursor.entry.doc { fail not_in_order() }
+        if !cursor.word().starts_with(start) { break }
+        if order != .Equal { word = cursor.word().to_vec(); first = few.rows.len() }
+        doc = .Some(cursor.entry.doc)
+        let from = few.places.len()
+        if wants_places { few.places.push_bytes(cursor.places()) }
+        few.rows.push(FewRow { doc: cursor.entry.doc, from, to: few.places.len() })
+        if few.rows.len() - first < MANY_ROWS { continue }
+        few.places.truncate(few.rows[first].from)
+        few.rows.truncate(first)
+        let text = std.text.from_utf8_lossy(word)
+        lists.push(rows_of_word(text, tree, direction))
+        // The next word is not before this one with one more byte.
+        cursor.jump(mut p, [.Text("$text\0")])?
+    }
+    // No character is larger than this one, so all words with this start are before it.
+    if p.concurrent { p.reads.add(tree, Place { key: [.Text(letters.clone())], side: .Before }, Place { key: [.Text("$letters\u{10FFFF}")], side: .Before }) }
+    few.rows.sort_by { a, b => if direction == .Forward { a.doc.cmp(b.doc) } else { b.doc.cmp(a.doc) } }
+    let rows = FoundRows { few, ..FoundRows.new(.Few, direction, []) }
+    if lists.is_empty() { return rows }
+    lists.push(rows)
+    FoundRows.new(.Any, direction, move lists)
+}
+
+/// The first row that is not before `from`, in the direction of the search. The caller never goes back.
+fn FoundRows.find(mut found: FoundRows, mut p: Pager, from: i64) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if found.doc is .Some(doc) && !found.direction.is_before(doc, from) { return .Some(doc) }
+    if found.ended { return .None }
+    let doc = found.look(mut p, from)?
+    found.ended = doc.is_none()
+    found.doc = doc
+    doc
+}
+
+fn FoundRows.look(mut found: FoundRows, mut p: Pager, from: i64) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    match found.kind {
+        .Nothing => .None,
+        .List => found.lists[0].find(mut p, from)?,
+        .Few => {
+            while found.few.at < found.few.rows.len() && found.direction.is_before(found.few.rows[found.few.at].doc, from) { found.few.at += 1 }
+            if found.few.at < found.few.rows.len() { .Some(found.few.rows[found.few.at].doc) } else { .None }
+        }
+        .Any => {
+            let first: Option<i64> = .None
+            for input in mut found.inputs {
+                if input.find(mut p, from)? is .Some(doc) && !(first is .Some(other) && !found.direction.is_before(doc, other)) { first = .Some(doc) }
+            }
+            first
+        }
+        .All => first_common(mut found.inputs, mut p, from)?,
+        .Without => {
+            let next = from
+            loop {
+                let doc = found.inputs[0].find(mut p, next)? ?? return .None
+                if found.inputs[1].find(mut p, doc)? != .Some(doc) { return .Some(doc) }
+                next = found.direction.behind(doc) ?? return .None
+            }
+        }
+        .Phrase { offsets, columns } => {
+            let next = from
+            loop {
+                let doc = first_common(mut found.inputs, mut p, next)? ?? return .None
+                found.places.clear()
+                found.inputs[0].push_places(columns, mut found.places)?
+                for i in 1..offsets.len() {
+                    if found.places.is_empty() { break }
+                    found.others.clear()
+                    found.inputs[i].push_places(columns, mut found.others)?
+                    keep_followed(mut found.places, found.others, offsets[i])
+                }
+                if !found.places.is_empty() { return .Some(doc) }
+                next = found.direction.behind(doc) ?? return .None
+            }
+        }
+    }
+}
+
+/// The first row that all inputs have.
+fn first_common(mut inputs: Vec<FoundRows>, mut p: Pager, from: i64) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let wanted = from
+    let (i, agree): (u64, u64) = (0, 0)
+    while agree < inputs.len() {
+        let doc = inputs[i].find(mut p, wanted)? ?? return .None
+        agree = if doc == wanted { agree + 1 } else { 1 }
+        wanted = doc
+        i = (i + 1) % inputs.len()
+    }
+    .Some(wanted)
+}
+
+/// The next rowid after this one. `None` if there is none.
+fn Direction.behind(direction: Direction, doc: i64) -> Option<i64> {
+    if direction == .Forward { if doc == std.i64.MAX { .None } else { .Some(doc + 1) } } else if doc == std.i64.MIN { .None } else { .Some(doc - 1) }
+}
+
+// --- Places ---
+
+/// A place is one number: the column, and then the number of the word in 40 bits. So places in two columns are never neighbors.
+const PLACE_BITS: u32 = 40
+const MOST_PLACES: u64 = 1u64 << 40
+
+/// Keeps the places that have one of the others this far behind them. Both lists are in order.
+fn keep_followed(mut places: Vec<u64>, others: Vec<u64>, distance: u64) {
+    let (kept, k): (u64, u64) = (0, 0)
+    for i in 0..places.len() {
+        while k < others.len() && others[k] < places[i] + distance { k += 1 }
+        if k == others.len() { break }
+        if others[k] == places[i] + distance { places[kept] = places[i]; kept += 1 }
+    }
+    places.truncate(kept)
+}
+
+/// Adds where the words of this input stand in the row that it found last, in order.
+fn FoundRows.push_places(found: FoundRows, columns: Option<Vec<u64>>, mut places: Vec<u64>) fails { Refused } {
+    match found.kind {
+        .List => read_places(found.lists[0].cursor.places(), columns, mut places)?,
+        .Few => {
+            for i in found.few.at..found.few.rows.len() {
+                let row = found.few.rows[i]
+                if found.doc != .Some(row.doc) { break }
+                read_places(found.few.places.view_range(row.from, row.to), columns, mut places)?
+            }
+            places.sort()
+        }
+        _ => {
+            for input in found.inputs { if input.doc == found.doc { input.push_places(columns, mut places)? } }
+            places.sort()
+        }
+    }
+}
+
+/// Reads what `RowWords.push_places` wrote.
+fn read_places(blob: [u8], columns: Option<Vec<u64>>, mut places: Vec<u64>) fails { Refused } {
+    let (at, column, last): (u64, u64, u64) = (0, 0, 0)
+    while at < blob.len() {
+        let count = read_varint(blob, at)?
+        at = count.next
+        last = count.value
+        let wanted = !(columns is .Some(some) && !some.contains(column))
+        let place: u64 = 0
+        for i in 0..count.value {
+            let distance = read_varint(blob, at)?
+            at = distance.next
+            if i > 0 && distance.value == 0 || distance.value >= MOST_PLACES || place + distance.value >= MOST_PLACES { fail wrong_places() }
+            place += distance.value
+            if wanted { places.push(column << PLACE_BITS | place) }
+        }
+        column += 1
+    }
+    // A word stands somewhere, and the last column that is written has it.
+    if last == 0 { fail wrong_places() }
+}
+
+fn wrong_places() -> Refused { damaged("a full-text index has wrong places for a word") }

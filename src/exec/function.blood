@@ -4,7 +4,7 @@ namespace bqlite
 @derive(Copy, Eq)
 pub enum Function {
     Abs, Changes, Char, Coalesce, Concat, ConcatWs, Format, Glob, Hex, Hint, Instr, LastInsertRowid, Length, Like, Lower, Ltrim, Max, Min,
-    Nullif, OctetLength, Quote, Random, RandomBlob, Replace, Round, Rtrim, Sign, Substr, TotalChanges, Trim, Typeof, Unhex, Unicode, Unistr,
+    Nullif, OctetLength, Quote, Random, RandomBlob, Replace, Round, Rtrim, SearchWords, Sign, Substr, TotalChanges, Trim, Typeof, Unhex, Unicode, Unistr,
     UnistrQuote, Upper, Version, Zeroblob,
     /// See date.blood.
     Date(DateFunction),
@@ -32,7 +32,7 @@ struct Signature { name: str, function: Function, least: u64, most: u64, steady:
 
 const MANY: u64 = 1000
 
-const FUNCTIONS: [Signature; 79] = [
+const FUNCTIONS: [Signature; 80] = [
     Signature { name: "abs", function: .Abs, least: 1, most: 1 },
     Signature { name: "acos", function: .Math(.Acos), least: 1, most: 1 },
     Signature { name: "acosh", function: .Math(.Acosh), least: 1, most: 1 },
@@ -90,6 +90,8 @@ const FUNCTIONS: [Signature; 79] = [
     Signature { name: "replace", function: .Replace, least: 3, most: 3 },
     Signature { name: "round", function: .Round, least: 1, most: 2 },
     Signature { name: "rtrim", function: .Rtrim, least: 1, most: 2 },
+    // Not in SQLite.
+    Signature { name: "search_words", function: .SearchWords, least: 1, most: 1 },
     Signature { name: "sign", function: .Sign, least: 1, most: 1 },
     Signature { name: "sin", function: .Math(.Sin), least: 1, most: 1 },
     Signature { name: "sinh", function: .Math(.Sinh), least: 1, most: 1 },
@@ -230,6 +232,7 @@ fn call(function: Function, args: Vec<Value>, collation: Collation, mut session:
             if args[2] is .Null { .Null } else { .Text(text.replace(old, text_of(args[2])?)) }
         }
         .Round => .Real(round_real(real_of(args[0]), if args.len() == 2 { integer_of(args[1]) } else { 0 })),
+        .SearchWords => .Text(query_of_words(bytes_of(args[0]))),
         .Sign => {
             // A text that is not a number has no sign.
             let v = number_if_whole(args[0].clone())
@@ -278,9 +281,11 @@ pub struct SessionFacts {
     /// How many rows the running statement changed so far. `None` if it is not one of the three. The functions do not see it yet.
     running: Option<u64>,
     random: std.rand.Rng,
+    /// See `Match.value`.
+    word_queries: Vec<KnownWordQuery>,
 }
 
-pub fn SessionFacts.new(seed: u64) -> SessionFacts { SessionFacts { changes: 0, total_changes: 0, last_rowid: 0, running: .None, random: std.rand.seeded(seed) } }
+pub fn SessionFacts.new(seed: u64) -> SessionFacts { SessionFacts { changes: 0, total_changes: 0, last_rowid: 0, running: .None, random: std.rand.seeded(seed), word_queries: [] } }
 
 /// An INSERT, UPDATE, or DELETE begins, or a DROP TABLE that deletes the rows first.
 fn SessionFacts.start_counting(mut session: SessionFacts) { session.running = .Some(0) }

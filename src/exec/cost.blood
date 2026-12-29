@@ -74,6 +74,7 @@ fn Condition.guess(condition: Condition) -> f64 {
     match condition.formula {
         .Compare { op: .Equal, left: .Constant(_) | .Given(_), .. } | .Compare { op: .Equal, right: .Constant(_) | .Given(_), .. } => SAME_VALUE,
         .Compare { op: .Equal, .. } => SAME_COLUMNS,
+        .Match(_) => FOUND_WORDS,
         _ => OTHER_CONDITION,
     }
 }
@@ -189,6 +190,15 @@ fn TableSource.estimate(source: TableSource, access: Access) -> Estimate {
     let size = source.table.size ?? UNKNOWN_SIZE
     // To find one row by its rowid. A long row goes on in overflow pages.
     let fetch = size.levels + size.overflow
+    if !access.words.is_empty() {
+        let words = access.words[0]
+        // Each condition reads its lists of words, and they are about as long as what it finds.
+        let rows = size.rows * (if constant_range(access.range) is .Some(range) { rows_in(range, size) / size.rows } else { range_guess(access.range) })
+        let listed = rows * FOUND_WORDS * words.parts.len().to_f64()
+        for _ in words.parts { rows = rows * FOUND_WORDS }
+        rows = at_least_one(rows)
+        return Estimate.new(rows, size.levels + listed * ROW_COST + rows * (if access.covers { ROW_COST } else { fetch + ROW_COST }))
+    }
     let searches = 1.0
     for limit in access.equal { searches = searches * limit.searches() }
     let .Some(index) = access.index else {
@@ -218,7 +228,7 @@ fn TableSource.priced(source: TableSource, first: u64, conditions: Vec<Condition
     let left = at_least_one(source.rows_with(first, conditions))
     let ways = source.accesses(first, conditions, used, order)
     for access in mut ways {
-        access.estimate = source.estimate(access)
+        access.estimate = source.estimate(access).with_work(access.cuts(conditions) * CUT_COST)
         access.left = std.f64.min(left, access.estimate.rows)
     }
     ways
@@ -260,5 +270,7 @@ fn TableSource.cheapest(source: TableSource, first: u64, conditions: Vec<Conditi
 }
 
 fn TableSource.unusable(source: TableSource) -> Refused {
+    for (index, reason) in source.unused { if source.may_use(index.name) { return Refused { reason: "the full-text index ${index.name} cannot be used, because $reason" } } }
+    if (source.table.fulltexts.view_of().any { index => source.may_use(index.name) }) { return Refused { reason: "the full-text index ${source.forced ?? ""} finds only words, so this query needs a MATCH that it can answer, between the ANDs of WHERE or ON" } }
     Refused { reason: "the index ${source.forced ?? ""} cannot be used for this query, because it does not have all rows that the query needs" }
 }

@@ -1,0 +1,120 @@
+namespace bqlite
+
+/// A file with 3,000 rows. `all` is in each of them, `third` in each third one, `long` has many places in row 300, and `rare` is in two rows.
+priv fn make_texts(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)")?
+    let _ = run(mut db, "CREATE FULLTEXT INDEX s ON t(a)")?
+    let _ = run(mut db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO t SELECT i * 10, 'all x' || i || CASE WHEN i % 3 = 0 THEN ' third' ELSE '' END || CASE WHEN i IN (7, 2900) THEN ' rare' ELSE '' END FROM n")?
+    let _ = run(mut db, "UPDATE t SET a = a || replace(hex(zeroblob(3000)), '00', ' long') WHERE id = 300")?
+}
+
+priv fn word_tree(mut db: Pager) -> IndexTree needs { std.sys.Fs } fails { std.sys.IoError, Refused } { read_catalog(mut db)?.fulltexts[0].words() }
+
+test "a list of rows goes both ways and jumps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.begin()?
+        make_texts(mut db)?
+        let tree = word_tree(mut db)?
+        for (step, word) in [(10i64, "all"), (30, "third")] {
+            for jump in [1i64, 10, 11, 70, 9999] {
+                for direction in [Direction.Forward, .Backward] {
+                    let list = WordList.new(tree, word, direction)
+                    let from: i64 = if direction == .Forward { -5 } else { 30005 }
+                    while from >= -5 && from <= 30005 {
+                        // The next row in this direction is a number that can be divided by `step`.
+                        let wanted = if direction == .Forward { std.num.max((from + step - 1) / step * step, step) } else { from / step * step }
+                        let found = list.find(mut db, from)?
+                        assert found == if wanted < step || wanted > 30000 { .None } else { .Some(wanted) }
+                        from = if direction == .Forward { from + jump } else { from - jump }
+                    }
+                }
+            }
+        }
+        let long = WordList.new(tree, "long", .Forward)
+        assert long.find(mut db, 0)? == .Some(300)
+        // The places do not fit in the page of the entry.
+        let places: Vec<u64> = []
+        read_places(long.cursor.places(), .None, mut places)?
+        assert places == [n for n in 3u64..3003]
+        assert long.find(mut db, 301)? == .None
+        let start = WordList.new(tree, "al", .Forward)
+        assert start.find(mut db, 0)? == .None
+        db.rollback()
+    }
+}
+
+test "a rare word and a common one read few pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.begin()?
+        make_texts(mut db)?
+        for sql in ["SELECT id FROM t WHERE t MATCH 'all AND rare'", "SELECT id FROM t WHERE t MATCH 'rare all'", "SELECT id FROM t WHERE t MATCH 'rare NOT third'"] {
+            let before = db.pages_used
+            assert run(mut db, sql)? == ["70", "29000"]
+            assert db.pages_used - before < 14
+        }
+        let before = db.pages_used
+        assert run(mut db, "SELECT id FROM t WHERE t MATCH 'all' ORDER BY id DESC LIMIT 2")? == ["30000", "29990"]
+        assert db.pages_used - before < 20
+        db.rollback()
+    }
+}
+
+test "a search writes down what it read, also the places where nothing is" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.use_log(true)?
+        db.begin()?
+        make_texts(mut db)?
+        db.commit()?
+        let root = word_tree(mut db)?.root
+        // A query, the entries that it must have read, and those that it must not.
+        let cases: Vec<(str, Vec<(str, i64)>, Vec<(str, i64)>)> = [
+            ("nobody", [("nobody", 5), ("nobody", 99999)], [("nobodx", 5), ("nobodyy", 5), ("all", 10)]),
+            ("rare", [("rare", 1), ("rare", 70), ("rare", 500), ("rare", 29000), ("rare", 31000)], [("rarer", 70), ("all", 70)]),
+            ("rar*", [("rar", 1), ("rare", 500), ("rarz", 7)], [("raq", 7), ("ras", 7)]),
+            ("rare AND third", [("rare", 1), ("rare", 71), ("third", 70), ("third", 29000)], [("all", 70)]),
+            ("nobody AND all", [("nobody", 1)], [("all", 70)]),
+        ]
+        for direction in ["", " DESC"] {
+            for (query, read, unread) in cases {
+                db.begin_concurrent()?
+                let _ = run(mut db, "SELECT id FROM t WHERE t MATCH '$query' ORDER BY id$direction")?
+                let .Some(at) = db.reads.trees.find_index { of => of.tree.root == root } else { assert false; return }
+                db.reads.trees[at].merge()
+                for (word, doc) in read { assert db.reads.trees[at].span_of([.Text(word.clone()), .Integer(doc)]) is .Some(_) }
+                for (word, doc) in unread { assert db.reads.trees[at].span_of([.Text(word.clone()), .Integer(doc)]) is .None }
+                db.rollback()
+            }
+        }
+        // A LIMIT reads only up to the last row that it gives.
+        db.begin_concurrent()?
+        assert run(mut db, "SELECT id FROM t WHERE t MATCH 'all' AND id > 50 LIMIT 2")? == ["60", "70"]
+        let at = db.reads.trees.find_index { of => of.tree.root == root } ?? 0
+        db.reads.trees[at].merge()
+        let reads = db.reads.trees[at]
+        assert reads.span_of([.Text("all"), .Integer(65)]) is .Some(_)
+        assert reads.span_of([.Text("all"), .Integer(50)]) is .None
+        assert reads.span_of([.Text("all"), .Integer(80)]) is .None
+        db.rollback()
+        // The other end of a range of rowids ends the search too.
+        for (sql, unread) in [("id < 50", 65i64), ("id > 29950 ORDER BY id DESC", 29935)] {
+            db.begin_concurrent()?
+            assert run(mut db, "SELECT id FROM t WHERE t MATCH 'all' AND $sql")?.len() < 6
+            let at = db.reads.trees.find_index { of => of.tree.root == root } ?? 0
+            db.reads.trees[at].merge()
+            assert db.reads.trees[at].span_of([.Text("all"), .Integer(unread)]) is .None
+            db.rollback()
+        }
+    }
+}

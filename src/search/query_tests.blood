@@ -1,0 +1,58 @@
+namespace bqlite
+
+/// How bqlite understands a query for the columns title and body.
+priv fn read_shown(text: str) -> str fails { Refused } { read_word_query(std.bytes.of_str(text), ["title", "body"])?.shown(["title", "body"]) }
+
+/// Whether the query finds a row with this title and body.
+priv fn is_found(query: str, title: str, body: str) -> bool fails { Refused } {
+    let words = Words.new()
+    words.cut(std.bytes.of_str(title), 0)
+    words.cut(std.bytes.of_str(body), 1)
+    read_word_query(std.bytes.of_str(query), ["title", "body"])?.finds(words)
+}
+
+test "NOT binds tighter than AND, and AND tighter than OR" {
+    assert read_shown("a b")? == "a AND b"
+    assert read_shown("a OR b AND c NOT d")? == "a OR (b AND (c NOT d))"
+    assert read_shown("(a OR b) AND c")? == "(a OR b) AND c"
+    assert read_shown("a NOT b NOT c")? == "a NOT (b OR c)"
+    assert read_shown("a b NOT c d OR e")? == "((a AND b) NOT (c AND d)) OR e"
+    assert read_shown("a and not or")? == "a AND and AND not AND or"
+}
+
+test "a piece with several words is a phrase, and a star belongs to its last word" {
+    assert read_shown("\"Heavy, rain\"*")? == "\"heavy rain*\""
+    assert read_shown("a + \"b c\" + d* + e")? == "\"a b c d* e\""
+    assert read_shown("\"he said \"\"no\"\"\"")? == "\"he said no\""
+    assert read_shown("\"\"")? == "nothing"
+    assert read_shown("a \"!\" b")? == "a AND b"
+}
+
+test "a run of a script without spaces is looked up by its pairs" {
+    assert read_shown("北京天气")? == "\"北京 京天 天气\""
+    assert read_shown("天")? == "天*"
+    // 爱 alone is a word only at the end of a run. But it takes a place in the text, so iphone stands two behind 我爱.
+    assert read_shown("我爱")? == "我爱"
+    assert read_shown("\"我爱 iPhone 手机\"")? == "\"我爱 ? iphone 手机\""
+    assert is_found("\"我爱 iphone\"", "我爱 iPhone", "")?
+    assert !is_found("\"我爱 iphone\"", "我爱你 iPhone", "")?
+    assert is_found("我爱", "我爱你", "")?
+    assert is_found("气", "天气", "")?
+}
+
+test "column filters inside each other can only leave less" {
+    assert read_shown("title : a b")? == "title : a AND b"
+    assert read_shown("title : (a OR - title : b)")? == "title : a OR {} : b"
+    assert read_shown("- {title} : a")? == "body : a"
+    assert !is_found("title : (body : a)", "a", "a")?
+    // A phrase does not go from one column to the next.
+    assert !is_found("\"a b\"", "a", "b")?
+}
+
+test "what a person typed is a query without mistakes" {
+    for text in ["", " ", "\"", "\"\"\"", "a OR", "NOT (", "C++ \"x", "-title:", "^", "a\0b", "NEAR(a b)", "天气 *"] {
+        let query = query_of_words(std.bytes.of_str(text))
+        let _ = read_word_query(std.bytes.of_str(query), [])?
+    }
+    assert query_of_words(std.bytes.of_str(" a\tb\"c  天气")) == "\"a\" \"b\"\"c\" \"天气\""
+}
