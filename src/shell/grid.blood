@@ -1,0 +1,156 @@
+namespace bqlite
+
+// The modes `box`, `table`, `column`, and `markdown`. Their columns are as wide as the widest value, so they keep all rows until the end.
+//
+//   mode box                        mode table           mode column     mode markdown
+//
+//   ╭─────┬─────╮   top             +-----+-----+        name  age       | name | age |
+//   │ name│ age │   names           | name| age |        ----  ---       |------|-----|
+//   ╞═════╪═════╡   below names     +-----+-----+        Ann    30       | Ann  |  30 |
+//   │ Ann │  30 │                   | Ann |  30 |        Bob    25       | Bob  |  25 |
+//   │ Bob │  25 │                   | Bob |  25 |
+//   ╰─────┴─────╯   bottom          +-----+-----+
+
+/// A value as it will be shown. Its bytes are in `Printer.text`, because a small string of its own for each value would take much more memory.
+@derive(Copy)
+struct GridCell { from: u64, to: u64, width: u64, is_number: bool, has_lines: bool }
+
+/// A column of the grid. A `fixed` width cuts longer values into lines.
+@derive(Copy)
+struct GridColumn { width: u64, to_the_right: bool }
+
+/// The parts of a horizontal line.
+struct Bar { left: str, dash: str, cross: str, right: str }
+
+/// What a mode draws. `None` means no line there.
+struct Lines { left: str, between: str, right: str, top: Option<Bar>, below_names: Option<Bar>, between_rows: Option<Bar>, bottom: Option<Bar> }
+
+fn Mode.lines(mode: Mode) -> Lines {
+    let plain = Bar { left: "+", dash: "-", cross: "+", right: "+" }
+    match mode {
+        .Box => Lines {
+            left: "│ ", between: " │ ", right: " │\n",
+            top: .Some(Bar { left: "╭", dash: "─", cross: "┬", right: "╮" }),
+            below_names: .Some(Bar { left: "╞", dash: "═", cross: "╪", right: "╡" }),
+            between_rows: .Some(Bar { left: "├", dash: "─", cross: "┼", right: "┤" }),
+            bottom: .Some(Bar { left: "╰", dash: "─", cross: "┴", right: "╯" }),
+        },
+        .Table => Lines { left: "| ", between: " | ", right: " |\n", top: .Some(plain.clone()), below_names: .Some(plain.clone()), between_rows: .Some(plain.clone()), bottom: .Some(plain) },
+        .Markdown => Lines { left: "| ", between: " | ", right: " |\n", top: .None, below_names: .Some(Bar { left: "|", dash: "-", cross: "|", right: "|" }), between_rows: .None, bottom: .None },
+        // See `push_rule` for the lines of this mode.
+        _ => Lines { left: "", between: "  ", right: "\n", top: .None, below_names: .Some(Bar { left: "", dash: "-", cross: "  ", right: "" }), between_rows: .Some(Bar { left: "", dash: "", cross: "", right: "" }), bottom: .None },
+    }
+}
+
+/// The text of the printer from here on is one cell.
+fn Printer.end_cell(mut printer: Printer, from: u64, is_number: bool) {
+    let (width, has_lines) = width_of(printer.text.view_of()[from..])
+    printer.cells.push(GridCell { from, to: printer.text.len(), width, is_number, has_lines })
+}
+
+/// Keeps a row, and the names before the first one.
+fn Printer.keep(mut printer: Printer, first: bool, row: Vec<Value>) {
+    if first && printer.format.shows_names() {
+        for name in printer.names {
+            let from = printer.text.len()
+            push_shown(mut printer.text, std.bytes.of_str(name))
+            printer.end_cell(from, false)
+        }
+    }
+    for value in row {
+        let from = printer.text.len()
+        printer.format.push_value(mut printer.text, value)
+        printer.end_cell(from, value is .Integer(_) | .Real(_))
+    }
+}
+
+fn Printer.push_grid(printer: Printer, mut out: std.bytes.Bytes) {
+    let cells = printer.cells.view_of()
+    let names = printer.format.shows_names()
+    let count = printer.names.len()
+    let columns = printer.grid_columns()
+    // With a cell of several lines, nobody could see where a row ends. So then there is a line after each row.
+    let has_lines = false
+    for i in 0..cells.len() { has_lines = has_lines || cells[i].has_lines || columns[i % count].width < cells[i].width }
+    let mode = printer.format.mode
+    let lines = mode.lines()
+    if lines.top is .Some(rule) { mode.push_rule(mut out, rule, columns) }
+    let at: u64 = 0
+    while at < cells.len() {
+        let is_names = names && at == 0
+        mode.push_cells(mut out, lines, printer.text.view_of(), cells[at..at + count], columns, is_names)
+        at += count
+        if at == cells.len() { break }
+        if is_names { if lines.below_names is .Some(rule) { mode.push_rule(mut out, rule, columns) } } else if has_lines { if lines.between_rows is .Some(rule) { mode.push_rule(mut out, rule, columns) } }
+    }
+    if lines.bottom is .Some(rule) { mode.push_rule(mut out, rule, columns) }
+}
+
+/// Each column gets the width that `.width` says, or that of its widest cell.
+fn Printer.grid_columns(printer: Printer) -> Vec<GridColumn> {
+    let count = printer.names.len()
+    let columns: Vec<GridColumn> = []
+    for i in 0..count {
+        let widest: u64 = 0
+        let at = i
+        while at < printer.cells.len() { widest = std.num.max(widest, printer.cells[at].width); at += count }
+        let wanted = if i < printer.format.widths.len() { printer.format.widths[i] } else { 0 }
+        // A Chinese character does not fit in one column.
+        let fixed = if wanted.unsigned_abs() == 1 && widest > 1 { 2 } else { wanted.unsigned_abs() }
+        columns.push(GridColumn { width: if fixed == 0 { widest } else { fixed }, to_the_right: wanted < 0 })
+    }
+    columns
+}
+
+fn Mode.push_rule(mode: Mode, mut out: std.bytes.Bytes, rule: Bar, columns: Vec<GridColumn>) {
+    // The borders have a space on both sides of a value, and the mode `column` has no borders.
+    let margin: u64 = if mode == .Column { 0 } else { 2 }
+    out.push_str(rule.left)
+    for i in 0..columns.len() {
+        if i > 0 { out.push_str(rule.cross) }
+        for _ in 0..columns[i].width + margin { out.push_str(rule.dash) }
+    }
+    out.push_str(rule.right)
+    if mode == .Column { trim_spaces(mut out) }
+    out.push_byte('\n')
+}
+
+/// Prints one row, which needs as many lines as its longest cell.
+fn Mode.push_cells(mode: Mode, mut out: std.bytes.Bytes, lines: Lines, text: [u8], cells: [GridCell], columns: Vec<GridColumn>, is_names: bool) {
+    let done: Vec<u64> = Vec.filled<u64>(cells.len(), 0)
+    loop {
+        out.push_str(lines.left)
+        let more = false
+        for i in 0..cells.len() {
+            if i > 0 { out.push_str(lines.between) }
+            let rest = text[cells[i].from + done[i]..cells[i].to]
+            let part = first_line(rest, columns[i].width)
+            let free = columns[i].width - part.width
+            let before = if is_names { free / 2 } else if columns[i].to_the_right || cells[i].is_number { free } else { 0 }
+            push_spaces(mut out, before)
+            push_without_tabs(mut out, rest[..part.shown])
+            push_spaces(mut out, free - before)
+            done[i] += part.next
+            more = more || cells[i].from + done[i] < cells[i].to
+        }
+        if mode == .Column { trim_spaces(mut out) }
+        out.push_str(lines.right)
+        if !more { return }
+    }
+}
+
+/// A tab in a table would move everything after it, so it becomes spaces.
+fn push_without_tabs(mut out: std.bytes.Bytes, line: [u8]) {
+    let (width, at): (u64, u64) = (0, 0)
+    while at < line.len() {
+        let (c, size) = character_at(line, at)
+        let columns = if c == '\t' { 8 - width % 8 } else { char_width(c) }
+        if c == '\t' { push_spaces(mut out, columns) } else { out.push_bytes(line[at..at + size]) }
+        width += columns
+        at += size
+    }
+}
+
+fn trim_spaces(mut out: std.bytes.Bytes) {
+    while !out.is_empty() && out.byte(out.len() - 1) == ' ' { out.truncate(out.len() - 1) }
+}

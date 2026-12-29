@@ -1,0 +1,47 @@
+namespace bqlite
+
+// `bqlite parallel PATH FILE...`: several people work with one database at the same time.
+
+/// What one of the files of `parallel` printed, and whether something in it failed.
+struct FileAnswer { text: std.bytes.Bytes, failed: bool }
+
+/// Each session of `parallel` has a thread, so it can wait for the others. In `shell`, all sessions share one thread. There, nobody
+/// could end the transaction that a session waits for, so the time is 0 as in sqlite3.
+const PARALLEL_BUSY_TIMEOUT: u64 = 5000
+
+/// Runs each file with SQL at the same time, in a session and a thread of its own. Then it prints what each one answered, in
+/// the order of the files, with the errors where they came. Returns the exit status: 1 if something failed.
+fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let database = open_database(path)
+    defer database.close()
+    database.busy_timeout = PARALLEL_BUSY_TIMEOUT
+    let answers: Vec<FileAnswer> = []
+    let joins = TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS"))
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<FileAnswer, std.tasks.NoError>>()
+        for i in 0..files.len() { tasks.push_linear(fork { run_file(database.share(), i + 1, files[i], joins) }) }
+        Vec.drain_with(move tasks) { move task => answers.push(task.join_ok()) }
+    }
+    for i in 0..files.len() {
+        std.sys.Stdio.write_out("--- ${files[i]}\n")?
+        std.sys.Stdio.write_out(answers[i].text)?
+    }
+    if (answers.any { answer => answer.failed }) { 1 } else { 0 }
+}
+
+/// Runs a file with SQL as `shell PATH < FILE` does, in the session with this number.
+fn run_file(move database: Database, session: u64, file: str, joins: TestJoins) -> FileAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let path = database.path.clone()
+    let shell = try { Shell.open(move database, session, joins)? } catch {
+        std.sys.IoError { kind, .. } => return FileAnswer { text: std.bytes.Bytes.from_vec(std.bytes.of_str("cannot read $path: $kind\n")), failed: true },
+    }
+    defer shell.close()
+    shell.parallel = true
+    let sql = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => { shell.report("cannot read $file: $kind"); "" }
+        std.Malformed { .. } => { shell.report("the text is not UTF-8"); "" }
+    }
+    shell.run_text(sql)
+    shell.say_what_is_open()
+    FileAnswer { text: shell.kept.clone(), failed: shell.errors > 0 }
+}

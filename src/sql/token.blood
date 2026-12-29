@@ -33,8 +33,11 @@ pub enum TokenKind {
 
 // The parser asks for each token several times which word it is, so all of this works on the bytes of the text and makes no strings.
 
-/// Whether the token is this keyword or symbol. Upper and lower case mean the same.
-pub fn Token.reads(token: Token, sql: [u8], word: str) -> bool {
+/// Whether the token is this keyword or symbol. Upper and lower case mean the same. Most words have another length, and that is quick to see.
+@inline
+pub fn Token.reads(token: Token, sql: [u8], word: str) -> bool { token.to - token.from == word.len() && token.has_letters(sql, word) }
+
+fn Token.has_letters(token: Token, sql: [u8], word: str) -> bool {
     (token.kind == .Word || token.kind == .Symbol) && std.bytes.eq_ignore_ascii_case(sql, token.from, token.to, word)
 }
 
@@ -179,6 +182,9 @@ fn skip_spaces(sql: [u8], start: u64) -> u64 {
             at = std.num.min(std.bytes.find(sql, at + 2, sql.len(), "*/") + 2, sql.len())
         } else if std.text.is_ascii_space(first) {
             at += 1
+        } else if first == 0xEF && second == 0xBB && byte_at(sql, at + 2) == 0xBF {
+            // Some programs write these three bytes at the start of a file with UTF-8.
+            at += 3
         } else {
             return at
         }

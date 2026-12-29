@@ -1,0 +1,28 @@
+namespace bqlite
+
+// Parts of the shell with many small cases. tests/compare_shell.py asks sqlite3 about the rest.
+
+test "a mark stands under the place of an error" {
+    let cases = [
+        ("SELECT 1 +;", "line 1, column 11: x", "  SELECT 1 +;\n            ^--- error here"),
+        // A Chinese character is two columns wide, and a tab is shown as a space.
+        ("SELECT '中文',\t);", "line 1, column 14: x", "  SELECT '中文', );\n                 ^--- error here"),
+        ("SELECT\n  1,\n\n", "line 4, column 1: x", "    1,\n      ^--- error here"),
+        ("SELECT a,\n     123456789012345678901234567890 b c;", "line 2, column 39: x", "       123456789012345678901234567890 b c;\n                          error here ---^"),
+    ]
+    for (sql, reason, wanted) in cases { assert marked_line(sql, reason) == .Some(wanted.clone()) }
+    for reason in ["there is no column x", "line 9, column 1: x", "line x, column 1: y", "line 1"] { assert marked_line("SELECT x;", reason).is_none() }
+}
+
+test "names that appear twice get their position" {
+    assert different_names(["a", "b"]) == ["a", "b"]
+    assert different_names(["a", "b", "A"]) == ["a_1", "b", "A_3"]
+    assert different_names(["a", "a", "a_1"]) == ["a_01", "a_02", "a_1"]
+}
+
+test "a command with quotes has the same words as in sqlite3" {
+    assert split_arguments(".print a  'b c' \"d\\te\" ;") == [".print", "a", "b c", "d\te"]
+    assert split_arguments(".mode insert \"my table\"") == [".mode", "insert", "my table"]
+    assert split_arguments(".nullvalue ''") == [".nullvalue", ""]
+    assert split_arguments(".print 'no end") == [".print", "no end"]
+}

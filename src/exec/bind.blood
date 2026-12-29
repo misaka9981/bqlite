@@ -13,7 +13,7 @@ pub struct Bound {
     declared: Option<Collation>,
     /// The enum, if the value is the number of one of its labels. See enums.blood.
     labels: Option<EnumType>,
-    /// The position in the SQL text, if this is a text in quotes. It can still become a label.
+    /// The position in the SQL text, if this is a literal. A text in quotes can still become a label.
     literal: Option<u64>,
     /// Whether a column stands here. Its formula can be more than a position, because the query behind the name can compute it.
     named: bool,

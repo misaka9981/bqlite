@@ -131,11 +131,13 @@ pub struct Catalog {
     statistics: Statistics,
     /// The rows of the table with the types of the user. See types.blood.
     types: Vec<Vec<Value>>,
+    /// False after PRAGMA foreign_keys = OFF.
+    foreign_keys_count: bool,
     /// Only tests change this.
     joins: TestJoins,
 }
 
-pub fn Catalog.empty() -> Catalog { Catalog { list: [], page_count: 0, format: 0, statistics: Statistics.new(), types: [], joins: .Cheapest } }
+pub fn Catalog.empty() -> Catalog { Catalog { list: [], page_count: 0, format: 0, statistics: Statistics.new(), types: [], foreign_keys_count: true, joins: .Cheapest } }
 
 /// Uses the catalog for one more statement, because nothing changed it since `read_catalog`. See `Known`.
 /// The answer of the statement still depends on the list and the types. So for the transaction, this is the same as reading them.
@@ -152,13 +154,13 @@ fn Catalog.use_again(mut catalog: Catalog, mut pager: Pager) {
 }
 
 /// The catalog as it will be with this list.
-fn Catalog.with_list(catalog: Catalog, move list: Vec<Listed>) -> Catalog { Catalog { list, page_count: catalog.page_count, format: catalog.format, statistics: Statistics.new(), types: catalog.types.clone(), joins: catalog.joins } }
+fn Catalog.with_list(catalog: Catalog, move list: Vec<Listed>) -> Catalog { Catalog { list, page_count: catalog.page_count, format: catalog.format, statistics: Statistics.new(), types: catalog.types.clone(), foreign_keys_count: catalog.foreign_keys_count, joins: catalog.joins } }
 
 /// Reads the list of tables and checks that bqlite understands the file.
 pub fn read_catalog(mut pager: Pager) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let first = pager.read_page(1)?
     if std.bytes.load_u32_be(first, 56) > 1 { fail Refused { reason: "the file stores text as UTF-16, and bqlite reads only UTF-8" } }
-    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44), statistics: Statistics.new(), types: [], joins: .Cheapest }
+    let catalog = Catalog { list: [], page_count: pager.header.page_count.to_i64(), format: std.bytes.load_u32_be(first, 44), statistics: Statistics.new(), types: [], foreign_keys_count: true, joins: .Cheapest }
     let cursor = LIST.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     while cursor.next(mut pager)? is .Some(raw) {
         let row = decode_record(raw.record)?
@@ -221,6 +223,7 @@ pub fn Catalog.taken_by(catalog: Catalog, name: str) -> Option<str> fails { Refu
 /// The foreign keys of all tables, the oldest first. `wanted` is a table that will change, so every key from or to it must be known.
 pub fn Catalog.foreign_keys(catalog: Catalog, wanted: str) -> Vec<KeyRule> fails { Refused } {
     let rules: Vec<KeyRule> = []
+    if !catalog.foreign_keys_count { return rules }
     for listed in catalog.list {
         let sql = std.text.ascii_lower_str(listed.sql)
         if listed.kind != "table" || !sql.contains("references") { continue }

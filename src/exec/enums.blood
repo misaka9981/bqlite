@@ -26,6 +26,10 @@ fn Planner.given(mut p: Planner, move value: Bound, wanted: EnumType) -> Bound f
         p.numbers.push((at, number))
         return Bound { labels: .Some(wanted.clone()), ..plain(.Constant(.Integer(number)), []) }
     }
+    if p.finds_labels && value.literal is .Some(at) && value.formula is .Constant(.Integer(number)) && wanted.has(.Integer(number)) {
+        p.labels.push((at, wanted.labels[number.to_u64() - 1].clone()))
+        return Bound { labels: .Some(wanted.clone()), ..value }
+    }
     value
 }
 

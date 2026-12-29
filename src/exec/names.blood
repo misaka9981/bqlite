@@ -162,12 +162,14 @@ fn rename(mut columns: Vec<ScopeColumn>, given: Vec<Name>, words: str) fails { R
 fn Planner.view_as(mut p: Planner, view: CreateView, move name: str, can_miss: bool) -> JoinStep fails { Refused } {
     if p.views.contains(view.name.text) { fail Refused { reason: "view ${view.name.text} is circularly defined" } }
     p.views.push(view.name.text.clone())
-    let names = std.mem.take(mut p.names)
+    let (names, base) = (std.mem.take(mut p.names), p.base)
+    p.base = p.scopes.len()
     let hidden = [scope.hidden for scope in p.scopes]
     for scope in mut p.scopes { scope.hidden = true }
     let step = p.query_as(view.select, move name, view.columns, "expected {given} columns for '${view.name.text}' but got {found}", can_miss)?
     for i in 0..hidden.len() { p.scopes[i].hidden = hidden[i] }
     p.names = names
+    p.base = base
     p.views.truncate(p.views.len() - 1)
     step
 }

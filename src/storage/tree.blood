@@ -170,7 +170,9 @@ fn Tree.path_near_last(t: Tree, mut p: Pager, rowid: i64) -> Vec<Step> needs { s
     let leaf = path[path.len() - 1]
     path.truncate(path.len() - 1)
     leaf = open_page(mut p, path, leaf, false)?
-    leaf.at = p.tree_page(leaf.number)?.search(rowid)?
+    let page = p.tree_page(leaf.number)?
+    // Most new rows go behind the last one. So this looks there before it searches.
+    leaf.at = if page.len() > 0 && page.cell(page.len() - 1)?.rowid < rowid { page.len() } else { page.search(rowid)? }
     path.push(leaf)
     path
 }

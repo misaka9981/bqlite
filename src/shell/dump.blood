@@ -1,0 +1,185 @@
+namespace bqlite
+
+// `.dump` writes the database as SQL. Whoever runs this text gets the same database again:
+//
+//   PRAGMA foreign_keys=OFF;                      the rows come in the order of the tables, so a parent can come later
+//   BEGIN TRANSACTION;
+//   CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT);
+//   INSERT INTO people VALUES(1,'Ann');
+//   CREATE VIEW ...; CREATE TRIGGER ...; CREATE INDEX ...;      after all rows, so that no trigger runs and the indexes are made at once
+//   COMMIT;
+//
+// The text is byte for byte that of sqlite3, with three exceptions where that one loses data: an infinite number, a text with
+// a zero byte, and a view or an index whose text ends inside a comment.
+// If something cannot be read, the text ends with ROLLBACK, so nobody can take it for the whole database.
+
+struct DumpOptions { rowids: bool, only_rows: bool, no_system: bool, patterns: Vec<str> }
+
+fn DumpOptions.read(command: Command, arguments: [str]) -> DumpOptions fails { Refused } {
+    let options = DumpOptions { rowids: false, only_rows: false, no_system: false, patterns: [] }
+    for argument in arguments {
+        match argument {
+            "--preserve-rowids" => options.rowids = true,
+            "--data-only" => options.only_rows = true,
+            "--nosys" => options.no_system = true,
+            _ => { if argument.starts_with("-") { fail command.usage() }; options.patterns.push(argument.clone()) }
+        }
+    }
+    options
+}
+
+/// Whether the name fits one of the patterns, or there are none. A `\` before `_` or `%` takes away their meaning.
+fn DumpOptions.wants(options: DumpOptions, name: str) -> bool { options.patterns.is_empty() || options.patterns.view_of().any { pattern => is_like(name, pattern, "\\") } }
+
+/// The text so far. It goes out in large pieces, so that a long table does not fill the memory.
+struct Dump { options: DumpOptions, out: std.bytes.Bytes, errors: Vec<str> }
+
+fn Shell.run_dump(mut shell: Shell, options: DumpOptions) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    // Everything comes from one snapshot, whatever others write meanwhile.
+    let alone = !shell.session.pager.in_transaction()
+    if alone { shell.session.pager.begin()? }
+    defer { if alone { shell.session.pager.rollback() } }
+    let dump = Dump { options: options.clone(), out: std.bytes.Bytes.new(), errors: [] }
+    try { shell.dump_all(mut dump)? } catch {
+        Refused { reason } => dump.note_error(reason),
+        // The answer cannot be printed, or the file cannot be read any more.
+        std.sys.IoError { kind, .. } => dump.note_error("$kind"),
+    }
+    if !options.only_rows { dump.out.push_str(if dump.errors.is_empty() { "COMMIT;\n" } else { ";\nROLLBACK; -- due to errors\n" }) }
+    shell.print(dump.out.view_of())?
+    if !dump.errors.is_empty() { fail Refused { reason: "the dump is not complete: ${dump.errors[0]}" } }
+}
+
+/// Writes the reason into the text too, because that is what somebody finds later.
+fn Dump.note_error(mut dump: Dump, reason: str) {
+    dump.out.push_str("/****** ERROR: ${reason.replace("*/", "* /")} *******/\n")
+    dump.errors.push(reason.clone())
+}
+
+fn Shell.dump_all(mut shell: Shell, mut dump: Dump) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let start = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n"
+    let catalog = try { read_catalog(mut shell.session.pager)? } catch { e => { if !dump.options.only_rows { dump.out.push_str(start) }; fail e } }
+    if !dump.options.only_rows {
+        let types = catalog.types_as_sql(dump.options)?
+        if !types.is_empty() { dump.out.push_str("-- Only bqlite can run this, because sqlite3 has no CREATE TYPE and no CREATE DOMAIN.\n") }
+        dump.out.push_str(start)
+        for sql in types { dump.out.push_str("$sql;\n") }
+    }
+    let wanted = [listed.clone() for listed in catalog.list if dump.options.wants(listed.name) && !listed.sql.is_empty() && !std.text.eq_ignore_ascii_case(listed.name, TYPES)]
+    for listed in wanted { if listed.kind == "table" && listed.name != "sqlite_sequence" { shell.dump_table(mut dump, catalog, listed)? } }
+    let has_sequence = false
+    for listed in wanted { if listed.kind == "table" && listed.name == "sqlite_sequence" && !dump.options.no_system { has_sequence = shell.dump_sequence(mut dump, catalog, listed)? } }
+    if !dump.options.only_rows {
+        for kind in ["view", "trigger", "index"] {
+            for listed in wanted {
+                if listed.kind != kind { continue }
+                let sql = catalog.sql_with_labels(listed)?
+                // For these, sqlite3 only looks for `--`, wherever that is.
+                let end = end_of(sql)
+                dump.out.push_str("$sql${if end == ";\n" && sql.contains("--") { "\n;\n" } else { end }}")
+            }
+        }
+    }
+    if has_sequence { dump.out.push_str("PRAGMA writable_schema=OFF;\n") }
+}
+
+/// The CREATE statements of the types: all of them, or those that the wanted tables use.
+fn Catalog.types_as_sql(catalog: Catalog, options: DumpOptions) -> Vec<str> fails { Refused } {
+    let names: Vec<str> = []
+    for row in catalog.types { if row[0] is .Text(name) && !names.contains(name) { names.push(name.clone()) } }
+    let statements: Vec<str> = []
+    for name in names {
+        let .Some(found) = catalog.find_type(name)? else { continue }
+        if !options.patterns.is_empty() && !(catalog.list.view_of().any { listed => options.wants(listed.name) && catalog.mentions(listed, name) }) { continue }
+        statements.push(match found {
+            .Enum(labels) => "CREATE TYPE ${labels.name} AS ENUM (${std.text.join([quoted(label, "'") for label in labels.labels], ", ")})",
+            .Domain(domain) => domain.sql.clone(),
+        })
+    }
+    statements
+}
+
+/// Writes a table and its rows. If a row cannot be read, the rows before it stay, and the next tables follow.
+fn Shell.dump_table(mut shell: Shell, mut dump: Dump, catalog: Catalog, listed: Listed) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let is_statistic = listed.name.starts_with("sqlite_stat")
+    if listed.name.starts_with("sqlite_") && (!is_statistic || dump.options.no_system) { return }
+    try {
+        if is_statistic {
+            if !dump.options.only_rows { dump.out.push_str("ANALYZE sqlite_schema;\n") }
+        } else if !dump.options.only_rows {
+            let sql = catalog.sql_with_labels(listed)?
+            // sqlite3 does this for a name in quotes, because a table of its extensions can exist already.
+            let has_quotes = sql.starts_with("CREATE TABLE \"") || sql.starts_with("CREATE TABLE '")
+            dump.out.push_str(if has_quotes { "CREATE TABLE IF NOT EXISTS ${sql[13..]}${end_of(sql)}" } else { "$sql${end_of(sql)}" })
+        }
+        shell.dump_rows(mut dump, catalog.open(listed.name)?)?
+    } catch {
+        Refused { reason } => dump.note_error("${listed.name}: $reason"),
+        _ => ?
+    }
+}
+
+/// The `;` after a CREATE TABLE. A comment at the end of the text would hide it, so it goes to the next line, or behind the end of the comment.
+fn end_of(sql: str) -> str {
+    for end in [";\n", "\n;\n"] { if (split_statements("$sql$end").view_of().all { statement => statement.complete }) { return end.clone() } }
+    "*/;\n"
+}
+
+/// The table where sqlite3 keeps the numbers of AUTOINCREMENT. Only sqlite3 can run this part. Returns false if it is empty.
+fn Shell.dump_sequence(mut shell: Shell, mut dump: Dump, catalog: Catalog, listed: Listed) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let table = catalog.open(listed.name)?
+    let rows = table.rows(mut shell.session.pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    if rows.next(mut shell.session.pager, table.schema)?.is_none() { return false }
+    dump.out.push_str("PRAGMA writable_schema=ON;\nCREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);\nDELETE FROM sqlite_sequence;\n")
+    shell.dump_rows(mut dump, table)?
+    true
+}
+
+fn Shell.dump_rows(mut shell: Shell, mut dump: Dump, table: Table) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let schema = table.schema
+    let format = Format.new(.Insert)
+    let rowid_name: Option<str> = if dump.options.rowids && schema.rowid_column.is_none() { schema.rowid_name() } else { .None }
+    let names: Vec<str> = if rowid_name is .Some(name) { [name.clone()] } else { [] }
+    if dump.options.rowids { for column in schema.columns { names.push(column.name.clone()) } }
+    let start = std.bytes.Bytes.new()
+    push_insert(mut start, schema.name, names)
+    let labels = if schema.types.is_empty() { [] } else { [schema.enum_of(i) for i in 0..schema.columns.len()] }
+
+    let rows = table.rows(mut shell.session.pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    while rows.next(mut shell.session.pager, schema)? is .Some(row) {
+        // A label that cannot be found must not leave half a row in the text.
+        for i in 0..labels.len() { if labels[i] is .Some(found) { row.values[i] = found.label_of(row.values[i], mut shell.session.pager)? } }
+        dump.out.push_bytes(start.view_of())
+        if rowid_name.is_some() { dump.out.push_i64(row.rowid); dump.out.push_byte(',') }
+        for i in 0..row.values.len() {
+            if i > 0 { dump.out.push_byte(',') }
+            // CREATE TABLE and INSERT know a label only in quotes, and not as the unistr(...) of a text with a line break.
+            if i < labels.len() && labels[i].is_some() && row.values[i] is .Text(label) { dump.out.push_str(quoted(label, "'")) } else { format.push_dumped(mut dump.out, row.values[i]) }
+        }
+        dump.out.push_str(");\n")
+        if dump.out.len() > 65536 {
+            shell.print(dump.out.view_of())?
+            dump.out = std.bytes.Bytes.new()
+        }
+    }
+}
+
+/// The value as SQL that gives exactly this value again.
+fn Format.push_dumped(format: Format, mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        // `Inf` would be the name of a column.
+        .Real(r) if r > std.f64.MAX || r < -std.f64.MAX => out.push_str(if r > 0.0 { "1e999" } else { "-1e999" }),
+        .Text(text) if text.contains("\0") => {
+            out.push_str("CAST(")
+            push_blob(mut out, text)
+            out.push_str(" AS TEXT)")
+        }
+        _ => format.push_value(mut out, value),
+    }
+}
+
+/// A name for the rowid that no column has.
+fn Schema.rowid_name(schema: Schema) -> Option<str> {
+    for name in ["rowid", "_rowid_", "oid"] { if schema.find_column(name).is_none() { return .Some(name.clone()) } }
+    .None
+}

@@ -1,0 +1,127 @@
+namespace bqlite
+
+// How much room a text takes on a screen. A Chinese character is two columns wide, and an accent that joins the letter before it has no
+// width. Terminals differ, so nobody can be sure. bqlite counts as sqlite3 does, so that the tables of both have the same lines.
+
+/// From each of these characters on, all have this width, up to the next one here. The first characters are one column wide.
+const WIDTHS: [(u32, u8); 303] = [
+    (0x300, 0), (0x370, 1), (0x483, 0), (0x487, 1), (0x488, 0), (0x48A, 1), (0x591, 0), (0x5BE, 1), (0x5BF, 0), (0x5C0, 1), (0x5C1, 0), (0x5C3, 1),
+    (0x5C4, 0), (0x5C6, 1), (0x5C7, 0), (0x5C8, 1), (0x600, 0), (0x604, 1), (0x610, 0), (0x616, 1), (0x64B, 0), (0x65F, 1), (0x670, 0), (0x671, 1),
+    (0x6D6, 0), (0x6E5, 1), (0x6E7, 0), (0x6E9, 1), (0x6EA, 0), (0x6EE, 1), (0x70F, 0), (0x710, 1), (0x711, 0), (0x712, 1), (0x730, 0), (0x74B, 1),
+    (0x7A6, 0), (0x7B1, 1), (0x7EB, 0), (0x7F4, 1), (0x901, 0), (0x903, 1), (0x93C, 0), (0x93D, 1), (0x941, 0), (0x949, 1), (0x94D, 0), (0x94E, 1),
+    (0x951, 0), (0x955, 1), (0x962, 0), (0x964, 1), (0x981, 0), (0x982, 1), (0x9BC, 0), (0x9BD, 1), (0x9C1, 0), (0x9C5, 1), (0x9CD, 0), (0x9CE, 1),
+    (0x9E2, 0), (0x9E4, 1), (0xA01, 0), (0xA03, 1), (0xA3C, 0), (0xA3D, 1), (0xA41, 0), (0xA43, 1), (0xA47, 0), (0xA49, 1), (0xA4B, 0), (0xA4E, 1),
+    (0xA70, 0), (0xA72, 1), (0xA81, 0), (0xA83, 1), (0xABC, 0), (0xABD, 1), (0xAC1, 0), (0xAC6, 1), (0xAC7, 0), (0xAC9, 1), (0xACD, 0), (0xACE, 1),
+    (0xAE2, 0), (0xAE4, 1), (0xB01, 0), (0xB02, 1), (0xB3C, 0), (0xB3D, 1), (0xB3F, 0), (0xB40, 1), (0xB41, 0), (0xB44, 1), (0xB4D, 0), (0xB4E, 1),
+    (0xB56, 0), (0xB57, 1), (0xB82, 0), (0xB83, 1), (0xBC0, 0), (0xBC1, 1), (0xBCD, 0), (0xBCE, 1), (0xC3E, 0), (0xC41, 1), (0xC46, 0), (0xC49, 1),
+    (0xC4A, 0), (0xC4E, 1), (0xC55, 0), (0xC57, 1), (0xCBC, 0), (0xCBD, 1), (0xCBF, 0), (0xCC0, 1), (0xCC6, 0), (0xCC7, 1), (0xCCC, 0), (0xCCE, 1),
+    (0xCE2, 0), (0xCE4, 1), (0xD41, 0), (0xD44, 1), (0xD4D, 0), (0xD4E, 1), (0xDCA, 0), (0xDCB, 1), (0xDD2, 0), (0xDD5, 1), (0xDD6, 0), (0xDD7, 1),
+    (0xE31, 0), (0xE32, 1), (0xE34, 0), (0xE3B, 1), (0xE47, 0), (0xE4F, 1), (0xEB1, 0), (0xEB2, 1), (0xEB4, 0), (0xEBA, 1), (0xEBB, 0), (0xEBD, 1),
+    (0xEC8, 0), (0xECE, 1), (0xF18, 0), (0xF1A, 1), (0xF35, 0), (0xF36, 1), (0xF37, 0), (0xF38, 1), (0xF39, 0), (0xF3A, 1), (0xF71, 0), (0xF7F, 1),
+    (0xF80, 0), (0xF85, 1), (0xF86, 0), (0xF88, 1), (0xF90, 0), (0xF98, 1), (0xF99, 0), (0xFBD, 1), (0xFC6, 0), (0xFC7, 1), (0x102D, 0), (0x1031, 1),
+    (0x1032, 0), (0x1033, 1), (0x1036, 0), (0x103B, 1), (0x1058, 0), (0x105A, 1), (0x1100, 2), (0x1160, 0), (0x1200, 1), (0x135F, 0), (0x1360, 1),
+    (0x1712, 0), (0x1715, 1), (0x1732, 0), (0x1735, 1), (0x1752, 0), (0x1754, 1), (0x1772, 0), (0x1774, 1), (0x17B4, 0), (0x17B6, 1), (0x17B7, 0),
+    (0x17BE, 1), (0x17C6, 0), (0x17C7, 1), (0x17C9, 0), (0x17D4, 1), (0x17DD, 0), (0x17DE, 1), (0x180B, 0), (0x180E, 1), (0x18A9, 0), (0x18AA, 1),
+    (0x1920, 0), (0x1923, 1), (0x1927, 0), (0x1929, 1), (0x1932, 0), (0x1933, 1), (0x1939, 0), (0x193C, 1), (0x1A17, 0), (0x1A19, 1), (0x1B00, 0),
+    (0x1B04, 1), (0x1B34, 0), (0x1B35, 1), (0x1B36, 0), (0x1B3B, 1), (0x1B3C, 0), (0x1B3D, 1), (0x1B42, 0), (0x1B43, 1), (0x1B6B, 0), (0x1B74, 1),
+    (0x1DC0, 0), (0x1DCB, 1), (0x1DFE, 0), (0x1E00, 1), (0x200B, 0), (0x2010, 1), (0x202A, 0), (0x202F, 1), (0x2060, 0), (0x2064, 1), (0x206A, 0),
+    (0x2070, 1), (0x20D0, 0), (0x20F0, 1), (0x2329, 2), (0x232B, 1), (0x2E80, 2), (0x302A, 0), (0x3030, 2), (0x303F, 1), (0x3040, 2), (0x3099, 0),
+    (0x309B, 2), (0xA4D0, 1), (0xA806, 0), (0xA807, 1), (0xA80B, 0), (0xA80C, 1), (0xA825, 0), (0xA827, 1), (0xAC00, 2), (0xD7A4, 1), (0xF900, 2),
+    (0xFB00, 1), (0xFB1E, 0), (0xFB1F, 1), (0xFE00, 0), (0xFE10, 2), (0xFE1A, 1), (0xFE20, 0), (0xFE24, 1), (0xFE30, 2), (0xFE70, 1), (0xFEFF, 0),
+    (0xFF00, 2), (0xFF61, 1), (0xFFE0, 2), (0xFFE7, 1), (0xFFF9, 0), (0xFFFC, 1), (0x10A01, 0), (0x10A04, 1), (0x10A05, 0), (0x10A07, 1),
+    (0x10A0C, 0), (0x10A10, 1), (0x10A38, 0), (0x10A3B, 1), (0x10A3F, 0), (0x10A40, 1), (0x1D167, 0), (0x1D16A, 1), (0x1D173, 0), (0x1D183, 1),
+    (0x1D185, 0), (0x1D18C, 1), (0x1D1AA, 0), (0x1D1AE, 1), (0x1D242, 0), (0x1D245, 1), (0x20000, 2), (0x2FFFE, 1), (0x30000, 2), (0x3FFFE, 1),
+    (0xE0001, 0), (0xE0002, 1), (0xE0020, 0), (0xE0080, 1), (0xE0100, 0), (0xE01F0, 1),
+]
+
+/// How many columns the character takes: 0, 1, or 2.
+fn char_width(c: u32) -> u64 {
+    if c < 0x300 { return 1 }
+    let (first, last): (u64, u64) = (0, WIDTHS.len() - 1)
+    while first + 1 < last {
+        let middle = (first + last) / 2
+        let start = WIDTHS[middle].0
+        if start == c { return WIDTHS[middle].1.to_u64() }
+        // For a few characters, this finds the span before the right one, but sqlite3 does the same.
+        if start < c { first = middle } else { last = middle - 1 }
+    }
+    WIDTHS[if WIDTHS[last].0 > c { first } else { last }].1.to_u64()
+}
+
+/// The character at this position, and how many bytes it has. A blob can have bytes that are no character. Each of them counts as one.
+fn character_at(text: [u8], at: u64) -> (u32, u64) {
+    let first = text[at].to_u32()
+    if first < 0x80 { return (first, 1) }
+    let size: u64 = if first & 0xE0 == 0xC0 { 2 } else if first & 0xF0 == 0xE0 { 3 } else if first & 0xF8 == 0xF0 { 4 } else { 1 }
+    let c = first & (0x7F >> size.to_u32())
+    for i in at + 1..at + size {
+        let b = byte_at(text, i).to_u32()
+        if b & 0xC0 != 0x80 { return (0xFFFD, 1) }
+        c = c << 6 | b & 0x3F
+    }
+    // In a blob, two bytes can also spell a small number, but that is no control character.
+    if size == 1 { (0xFFFD, 1) } else { (std.num.max(c, 0x80), size) }
+}
+
+/// The width of the longest line of a text, and whether the text has more than one line. A tab goes to the next multiple of 8.
+fn width_of(text: [u8]) -> (u64, bool) {
+    let (widest, width, at): (u64, u64, u64) = (0, 0, 0)
+    let has_lines = false
+    while at < text.len() {
+        let (c, size) = character_at(text, at)
+        at += size
+        if c == '\n' || c == '\r' {
+            has_lines = true
+            widest = std.num.max(widest, width)
+            width = 0
+        } else if c == '\t' { width = width / 8 * 8 + 8 } else if c >= 32 { width += char_width(c) }
+    }
+    (std.num.max(widest, width), has_lines)
+}
+
+/// One line of a cell: how many bytes of the text it shows, how wide they are, and where the next line begins.
+@derive(Copy)
+struct LinePart { shown: u64, width: u64, next: u64 }
+
+/// Finds the first line of a text for a column of this width. The line ends at a line break, or between two words, or where the column is
+/// full.
+fn first_line(text: [u8], limit: u64) -> LinePart {
+    let (width, at): (u64, u64) = (0, 0)
+    while at < text.len() {
+        let b = text[at]
+        if b == '\n' { return LinePart { shown: at, width, next: at + 1 } }
+        if b == '\r' && byte_at(text, at + 1) == '\n' { return LinePart { shown: at, width, next: at + 2 } }
+        let (c, size) = character_at(text, at)
+        let more = if b == '\t' { 8 - width % 8 } else { char_width(c) }
+        if width + more > limit { break }
+        width += more
+        at += size
+    }
+    if at < text.len() && !is_blank(text[at]) {
+        at = end_of_word(text, at)
+        width = width_of(text[..at]).0
+    }
+    let next = at
+    while next < text.len() && (text[next] == ' ' || text[next] == '\t' || text[next] == '\r') { next += 1 }
+    LinePart { shown: at, width, next }
+}
+
+fn is_letter(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+fn is_blank(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// The column is full at `full`, in the middle of something. Looks in the second half of the line for a better end: the last space, or else
+/// the last change between letters and other signs.
+fn end_of_word(text: [u8], full: u64) -> u64 {
+    let at = full
+    while at > full / 2 {
+        at -= 1
+        if is_blank(text[at]) { return at }
+    }
+    at = full
+    while at > 0 && at >= full / 2 {
+        if is_letter(text[at - 1]) != is_letter(text[at]) && text[at] & 0xC0 != 0x80 { return at }
+        at -= 1
+    }
+    full
+}

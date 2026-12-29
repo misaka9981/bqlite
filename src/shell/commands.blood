@@ -1,0 +1,241 @@
+namespace bqlite
+
+// The dot commands. `COMMANDS` has all of them, and `.help` prints that table, so it cannot forget one.
+
+/// What a command does. `Shell.run_command` has one case for each.
+@derive(Copy, Eq)
+enum Dot { Bail, Changes, Dump, Echo, Exit, Headers, Help, Import, Indexes, Mode, Nullvalue, Once, Output, Print, Read, Schema, Separator, Session, Sessions, Stats, Tables, Timer, Width }
+
+struct Command {
+    name: str,
+    does: Dot,
+    arguments: str,
+    /// The line in the list of `.help`.
+    help: str,
+    /// What `.help NAME` says below it.
+    more: str,
+}
+
+const COMMANDS: [Command; 24] = [
+    Command { name: ".bail", does: .Bail, arguments: "on|off", help: "stop after the first error", more: "" },
+    Command { name: ".changes", does: .Changes, arguments: "on|off", help: "show how many rows each statement changed", more: "" },
+    Command { name: ".dump", does: .Dump, arguments: "?OPTIONS? ?TABLE...?", help: "print SQL that makes this database again", more: """
+    TABLE is a name or a pattern such as a%. Options:
+      --preserve-rowids   write the rowids too, also where no column has them
+      --data-only         write only the rows
+      --nosys             leave out the numbers of ANALYZE
+    A database with types from CREATE TYPE or CREATE DOMAIN gives SQL for bqlite only.
+    """ },
+    Command { name: ".echo", does: .Echo, arguments: "on|off", help: "print each statement before it runs", more: "" },
+    Command { name: ".exit", does: .Exit, arguments: "", help: "leave the shell, or the file that .read reads", more: "" },
+    Command { name: ".headers", does: .Headers, arguments: "on|off", help: "print the names of the columns or not", more: "" },
+    Command { name: ".help", does: .Help, arguments: "?NAME?", help: "show this list, or more about one command", more: "" },
+    Command { name: ".import", does: .Import, arguments: "?OPTIONS? FILE TABLE", help: "add the rows of a CSV file to a table", more: """
+    If there is no such table, the first line has the names of its columns. Everything happens in one transaction. A line that
+    breaks a rule of the table is reported and left out. The values stand between the separator of .mode, or a comma. Options:
+      --csv       a comma, whatever .mode says
+      --skip N    leave out the first N lines
+    """ },
+    Command { name: ".indexes", does: .Indexes, arguments: "?TABLE?", help: "show the names of the indexes", more: "" },
+    Command { name: ".mode", does: .Mode, arguments: "?MODE?", help: "choose how rows look: box, column, csv, insert, json, line, list, markdown, quote, table, or tabs", more: """
+      box, table, column, markdown   a table. These keep all rows in memory until the last one, to find out how wide the columns are
+      list, csv, tabs                one line for each row
+      line                           one line for each value
+      json                           a list of objects
+      quote                          the values as SQL
+      insert TABLE                   INSERT statements for this table
+    """ },
+    Command { name: ".nullvalue", does: .Nullvalue, arguments: "TEXT", help: "print TEXT for NULL", more: "" },
+    Command { name: ".once", does: .Once, arguments: "FILE", help: "write the next answer into this file", more: "" },
+    Command { name: ".output", does: .Output, arguments: "?FILE?", help: "write the answers into this file from now on, or show them again", more: "" },
+    Command { name: ".print", does: .Print, arguments: "TEXT...", help: "print this text", more: "" },
+    Command { name: ".quit", does: .Exit, arguments: "", help: "the same as .exit", more: "" },
+    Command { name: ".read", does: .Read, arguments: "FILE", help: "run a file with SQL and dot commands", more: "" },
+    Command { name: ".schema", does: .Schema, arguments: "?TABLE?", help: "show the CREATE statements that made this database, or a table", more: "" },
+    Command { name: ".separator", does: .Separator, arguments: "COLUMN ?ROW?", help: "print COLUMN between two values, and ROW after a row", more: "" },
+    Command { name: ".session", does: .Session, arguments: "N", help: "go on as session N, which is like another person with the same file", more: "" },
+    Command { name: ".sessions", does: .Sessions, arguments: "", help: "show all sessions, what their transactions see, and what the last ones did", more: "" },
+    Command { name: ".stats", does: .Stats, arguments: "", help: "show how many pages were used since the last .stats", more: "" },
+    Command { name: ".tables", does: .Tables, arguments: "?PATTERN?", help: "show the names of the tables and views", more: "" },
+    Command { name: ".timer", does: .Timer, arguments: "on|off", help: "show how long the statements take", more: "" },
+    Command { name: ".width", does: .Width, arguments: "N...", help: "set the widths of the columns of a table. 0 is as wide as needed, and -N puts text to the right", more: "" },
+]
+
+/// Runs a line that starts with a dot. Returns false for `.exit`.
+fn Shell.run_command(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let words = split_arguments(line)
+    let command = find_command(words[0])?
+    let arguments = words.view_of()[1..]
+    shell.look_for_file()?
+    match command.does {
+        .Bail => shell.bail = command.switch(arguments)?,
+        .Changes => shell.changes = command.switch(arguments)?,
+        .Dump => shell.run_dump(DumpOptions.read(command, arguments)?)?,
+        .Echo => shell.echo = command.switch(arguments)?,
+        .Exit => { command.check_count(arguments, 0, 0)?; return false }
+        .Headers => shell.format.headers = .Some(command.switch(arguments)?),
+        .Help => { command.check_count(arguments, 0, 1)?; shell.print(help(arguments)?)? }
+        .Import => shell.run_import(command, arguments)?,
+        .Indexes => { command.check_count(arguments, 0, 1)?; shell.print_listed(command.does, arguments)? }
+        .Mode => shell.run_mode(command, arguments)?,
+        .Nullvalue => { command.check_count(arguments, 1, 1)?; shell.format.null_text = arguments[0].clone() }
+        .Once | .Output => {
+            command.check_count(arguments, if command.does == .Once { 1 } else { 0 }, 1)?
+            let file: Option<std.os.Fd> = if arguments.is_empty() { .None } else { .Some(open_answers(arguments[0])?) }
+            shell.answer_into(move file)
+            if command.does == .Once { shell.ends_until_shown = 2 }
+        }
+        .Print => shell.print("${std.text.join(arguments.to_vec(), " ")}\n")?,
+        .Read => { command.check_count(arguments, 1, 1)?; shell.read_file(arguments[0])? }
+        .Schema => { command.check_count(arguments, 0, 1)?; shell.print_listed(command.does, arguments)? }
+        .Separator => {
+            command.check_count(arguments, 1, 2)?
+            shell.format.between = arguments[0].clone()
+            if arguments.len() == 2 { shell.format.after = arguments[1].clone() }
+        }
+        .Session => {
+            let number = if arguments.len() == 1 { std.num.parse_u64(arguments[0]) ?? 0 } else { 0 }
+            if number == 0 { fail Refused { reason: "a session has a number from 1 on, as in: .session 2" } }
+            if shell.parallel { fail Refused { reason: "with parallel, each file is one session. Put the statements of another session into another file." } }
+            if shell.missing { fail Refused { reason: "${shell.path} does not exist yet, so there is nothing that two sessions could share. Make a table first." } }
+            shell.go_to_session(number)?
+        }
+        .Sessions => { command.check_count(arguments, 0, 0)?; shell.print(shell.describe_sessions())? }
+        .Stats => {
+            command.check_count(arguments, 0, 0)?
+            shell.print("pages used: ${shell.session.pager.pages_used}, read from the file: ${shell.session.pager.pages_read}\n")?
+            shell.session.pager.pages_used = 0
+            shell.session.pager.pages_read = 0
+        }
+        .Tables => { command.check_count(arguments, 0, 1)?; shell.print_listed(command.does, arguments)? }
+        .Timer => shell.timer = command.switch(arguments)?,
+        .Width => {
+            let widths: Vec<i64> = []
+            for argument in arguments { widths.push(std.num.parse_i64(argument) ?? fail command.usage()) }
+            if (widths.any { width => width < -WIDEST_COLUMN || width > WIDEST_COLUMN }) { fail Refused { reason: "a column can have a width from -$WIDEST_COLUMN to $WIDEST_COLUMN" } }
+            shell.format.widths = widths
+        }
+    }
+    true
+}
+
+const WIDEST_COLUMN: i64 = 30000
+
+fn open_answers(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.open(path, .Truncate)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "cannot write into $path: $kind" } }
+}
+
+// --- Words ---
+
+/// The command and its arguments. As in sqlite3, 'an argument' or "another one" can have spaces, and between double quotes, `\n` is a
+/// line break. A `;` at the end means nothing.
+fn split_arguments(line: str) -> Vec<str> {
+    let text = std.text.trim_end(line)
+    if text.ends_with(";") { text = std.text.trim_end(text[..text.len() - 1]) }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let first = text.byte(at)
+        if first <= ' ' { at += 1; continue }
+        let is_quoted = first == '\'' || first == '"'
+        let from = if is_quoted { at + 1 } else { at }
+        let to = from
+        while to < text.len() && !(if is_quoted { text.byte(to) == first } else { text.byte(to) <= ' ' }) { to += if first == '"' && text.byte(to) == '\\' && to + 1 < text.len() { 2 } else { 1 } }
+        words.push(if first == '"' { without_backslashes(text[from..to]) } else { text[from..to].clone() })
+        at = if is_quoted { to + 1 } else { to }
+    }
+    words
+}
+
+fn without_backslashes(text: str) -> str {
+    let result = ""
+    let from: u64 = 0
+    while std.bytes.find_byte_opt(text[from..], '\\') is .Some(found) && from + found + 1 < text.len() {
+        result.push(text[from..from + found])
+        let (letter, size) = character_at(text, from + found + 1)
+        std.text.push_scalar(mut result, if letter == 'n' { '\n' } else if letter == 't' { '\t' } else if letter == 'r' { '\r' } else { letter })
+        from += found + 1 + size
+    }
+    "$result${text[from..]}"
+}
+
+fn find_command(name: str) -> Command fails { Refused } {
+    for command in COMMANDS { if command.name == name { return command.clone() } }
+    let nearest = if nearest_command(name) is .Some(near) { " Did you mean $near?" } else { "" }
+    fail Refused { reason: "there is no command $name.$nearest To see all commands, run: .help" }
+}
+
+/// The only command that begins with these letters, or else one that differs in at most two letters.
+fn nearest_command(name: str) -> Option<str> {
+    let longer = [command.name.clone() for command in COMMANDS if name.len() > 1 && command.name.starts_with(name)]
+    if longer.len() == 1 { return .Some(longer[0].clone()) }
+    let best: Option<(u64, str)> = .None
+    for command in COMMANDS {
+        // In a short name, two other letters make another word.
+        let most = if name.len() > 4 { 2 } else { 1 }
+        let .Some(distance) = std.text.damerau_levenshtein(name, command.name, most) else { continue }
+        if best is .Some((known, _)) && known <= distance { continue }
+        best = .Some((distance, command.name.clone()))
+    }
+    if best is .Some((_, near)) { .Some(near) } else { .None }
+}
+
+fn Command.usage(command: Command) -> Refused { Refused { reason: "usage: ${command.name} ${command.arguments}" } }
+
+fn Command.check_count(command: Command, arguments: [str], least: u64, most: u64) fails { Refused } { if arguments.len() < least || arguments.len() > most { fail command.usage() } }
+
+/// The argument `on` or `off`. sqlite3 takes the other words too.
+fn Command.switch(command: Command, arguments: [str]) -> bool fails { Refused } {
+    command.check_count(arguments, 1, 1)?
+    match std.text.ascii_lower_str(arguments[0]) { "on" | "yes" | "true" | "1" => true, "off" | "no" | "false" | "0" => false, _ => fail command.usage() }
+}
+
+fn Command.start(command: Command) -> str { std.text.trim_end("${command.name} ${command.arguments}") }
+
+fn padded(text: str, width: u64) -> str { "$text${std.text.repeat(" ", if text.len() < width { width - text.len() } else { 0 })}" }
+
+fn help(arguments: [str]) -> str fails { Refused } {
+    if !arguments.is_empty() {
+        let name = arguments[0]
+        let command = find_command(if name.starts_with(".") { name.clone() } else { ".$name" })?
+        let more = if command.more.is_empty() { "" } else { "${command.more}\n" }
+        return "${command.start()}   ${std.text.trim_end(command.help)}\n$more"
+    }
+    let text = "Type SQL, and end each statement with ; as in: SELECT * FROM people;\nA line that starts with a dot is a command of this shell:\n"
+    for command in COMMANDS { text.push("  ${padded(command.start(), 30)} ${std.text.trim_end(command.help)}\n") }
+    text.push("To see the steps of a query, put EXPLAIN before it. EXPLAIN ANALYZE also runs it, and shows what each step really did.\n")
+    text.push("ANALYZE counts the rows and values, so that bqlite can choose better steps.\n")
+    text
+}
+
+// --- Commands with more to do ---
+
+fn Shell.run_mode(mut shell: Shell, command: Command, arguments: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let format = shell.format
+    if arguments.is_empty() { return shell.print(".mode ${format.mode.info().name}${if format.mode == .Insert { " ${sql_name(format.table)}" } else { "" }}\n")? }
+    let .Some(at) = MODES.find_index({ info => info.name == arguments[0] }) else {
+        fail Refused { reason: "there is no mode ${arguments[0]}. The modes are ${std.text.join([info.name.clone() for info in MODES], ", ")}" }
+    }
+    let mode = MODES[at].mode
+    command.check_count(arguments, 1, if mode == .Insert { 2 } else { 1 })?
+    if arguments.len() == 2 { shell.format.table = if arguments[1].is_empty() { "tab" } else { arguments[1].clone() } }
+    shell.format.set_mode(mode)
+}
+
+/// Prints names or CREATE statements from the list of tables. The argument is a pattern as for LIKE.
+fn Shell.print_listed(mut shell: Shell, what: Dot, arguments: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let alone = !shell.session.pager.in_transaction()
+    if alone { shell.session.pager.begin()? }
+    defer { if alone { shell.session.pager.rollback() } }
+    let answer = ""
+    for listed in read_catalog(mut shell.session.pager)?.list {
+        // The indexes of a table belong to its schema.
+        if !arguments.is_empty() && !is_like(if what == .Tables { listed.name } else { listed.table }, arguments[0], "") { continue }
+        match what {
+            .Schema => if !listed.sql.is_empty() { answer.push("${listed.sql};\n") },
+            .Indexes => if listed.kind == "index" { answer.push("${listed.name}\n") },
+            _ => if listed.kind == "table" || listed.kind == "view" { answer.push("${listed.name}\n") },
+        }
+    }
+    shell.print(answer)?
+}

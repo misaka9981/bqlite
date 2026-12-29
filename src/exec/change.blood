@@ -166,13 +166,13 @@ fn Planner.change(move p: Planner, statement: Statement) -> ChangePlan fails { R
             let rows = p.rows_to_change(update.table, update.alias, update.indexing, update.where)?
             let set = [p.assignment(schema, assignment)? for assignment in update.set]
             let returning = p.returning(schema, update.returning)?
-            ChangePlan { label: "update ${schema.name}", returning, source: p.finish(rows, []), writer, chosen: update.on_conflict, kind: .Update(set) }
+            ChangePlan { label: "update ${schema.name}", returning, source: p.finish(rows, [], []), writer, chosen: update.on_conflict, kind: .Update(set) }
         }
         .Delete(delete) => {
             let writer = p.writer(delete.table.text, false)?
             let rows = p.rows_to_change(delete.table, delete.alias, delete.indexing, delete.where)?
             let returning = p.returning(writer.tables[0].table.schema, delete.returning)?
-            ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", returning, source: p.finish(rows, []), writer, chosen: .None, kind: .Delete }
+            ChangePlan { label: "delete from ${writer.tables[0].table.schema.name}", returning, source: p.finish(rows, [], []), writer, chosen: .None, kind: .Delete }
         }
         .CreateTable(create) => {
             // If the name is taken, `create_table` says so.
@@ -228,7 +228,7 @@ fn Planner.change(move p: Planner, statement: Statement) -> ChangePlan fails { R
     }
 }
 
-fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values(0, []), queries: [], shown: [], literals: [], used_clock: false }, returning: [], writer: Writer.new(), chosen: .None, kind } }
+fn without_rows(move label: str, move kind: ChangeKind) -> ChangePlan { ChangePlan { label, source: Plan { top: Operator.values(0, []), queries: [], names: [], shown: [], literals: [], used_clock: false }, returning: [], writer: Writer.new(), chosen: .None, kind } }
 
 fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } {
     let writer = p.writer(insert.table.text, false)?
@@ -256,7 +256,7 @@ fn plan_insert(move p: Planner, insert: Insert) -> ChangePlan fails { Refused } 
     let parents_first = insert.names_one_row() && insert.returning.is_empty() && writer.looks_for_parents_first(targets, insert.on_conflict)
     writer.upsert = p.upsert(writer.tables[0], insert.conflicts, insert.on_conflict)?
     let returning = p.returning(schema, insert.returning)?
-    ChangePlan { label: "insert into $name", returning, source: p.finish(rows, shown), writer, chosen: insert.on_conflict, row_by_row, parents_first, kind: .Insert(targets) }
+    ChangePlan { label: "insert into $name", returning, source: p.finish(rows, [], shown), writer, chosen: insert.on_conflict, row_by_row, parents_first, kind: .Insert(targets) }
 }
 
 fn Insert.names_one_row(insert: Insert) -> bool { insert.rows is .None || insert.rows is .Some(select) && select.first is .Values(rows) && rows.len() == 1 && select.rest.is_empty() }
@@ -338,6 +338,7 @@ fn Planner.returning(mut p: Planner, schema: Schema, columns: Vec<ResultColumn>)
     scope.add_table(schema.name, schema)
     let items = expand(columns, scope.tables)?
     let end = scope.end
+    let names = [item.declared_name(scope.tables)? for item in items]
     let scopes = std.mem.replace(mut p.scopes, [scope])
     let queries = std.mem.take(mut p.queries)
     // What the names of WITH keep belongs to the plan of the rows, so they are planned again here.
@@ -350,7 +351,7 @@ fn Planner.returning(mut p: Planner, schema: Schema, columns: Vec<ResultColumn>)
     p.scopes = scopes
     let top = Operator.values(end, [formulas_of(bounds)])
     top.label = std.text.join([item.text.clone() for item in items], ", ")
-    [Plan { top, queries, shown: [bound.labels.clone() for bound in bounds], literals: [], used_clock: p.used_clock }]
+    [Plan { top, queries, names, shown: [bound.labels.clone() for bound in bounds], literals: [], used_clock: p.used_clock }]
 }
 
 fn Operator.reads(op: Operator, table: str) -> bool { op.kind is .Scan { table: scanned, .. } && scanned.schema.name == table || op.inputs.view_of().any { input => input.reads(table) } }

@@ -426,7 +426,7 @@ test "if the rows of RETURNING cannot be printed, the change is not made again" 
             let shell = Shell.open(Database.new(SCHOOL), 1, .Cheapest)?
             defer shell.close()
             let _ = shell.run_line("INSERT INTO visits(session) VALUES (5) RETURNING *;")
-            assert shell.failed
+            assert shell.errors > 0
         }
         assert typed_lines(SCHOOL, ["SELECT count(*) FROM visits;"]) == "1\n"
     }

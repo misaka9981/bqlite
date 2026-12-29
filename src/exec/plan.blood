@@ -8,6 +8,8 @@ pub struct Plan {
     top: Operator,
     /// The queries inside the expressions of the plan.
     queries: Vec<Subquery>,
+    /// The names of the result columns, as sqlite3 prints them.
+    pub names: Vec<str>,
     /// For each column of the result, the enum whose labels stand for its numbers. Empty if there is none.
     shown: Vec<Option<EnumType>>,
     /// The literals of the statement, if the plan is for all statements of a shape. See known.blood.
@@ -19,7 +21,7 @@ pub struct Plan {
 pub fn plan_select(catalog: Catalog, select: Select, now: std.time.Timestamp) -> Plan fails { Refused } {
     let p = Planner.new(catalog, now)
     let query = p.query(select)?
-    p.finish(query.plan, [column.labels.clone() for column in query.parts[0]])
+    p.finish(query.plan, query.names, [column.labels.clone() for column in query.parts[0]])
 }
 
 /// Puts the next row into `row`. Returns false after the last one. See `Operator.next`.
@@ -85,10 +87,16 @@ pub struct Planner {
     pub as_sqlite3: bool,
     /// Each label in the SQL text that became a number: its position and the number.
     pub numbers: Vec<(u64, i64)>,
+    /// The other way around: whether a number next to an enum stands for a label, and the position and label of each one. See
+    /// `Catalog.sql_with_labels`.
+    finds_labels: bool,
+    labels: Vec<(u64, str)>,
     /// The tables of WITH that can be read here, the innermost last. See names.blood.
     names: Vec<NamedQuery>,
     /// The views whose queries are being planned, one inside the other.
     views: Vec<str>,
+    /// How many scopes were open when the statement, or the innermost view, began. See `Planner.bind_query`.
+    base: u64,
     /// Whether a table of WITH may keep its rows for the whole statement. Not in RETURNING, which sees the changes so far.
     keeps_rows: bool,
     /// How many calls of `bind_other` are open, one inside the other.
@@ -97,10 +105,10 @@ pub struct Planner {
     search: Search,
 }
 
-pub fn Planner.new(catalog: Catalog, now: std.time.Timestamp) -> Planner { Planner { catalog, scopes: [], queries: [], now, spot: .Statement, used_clock: false, chances: 0, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true, binds: 0, search: Search.off() } }
+pub fn Planner.new(catalog: Catalog, now: std.time.Timestamp) -> Planner { Planner { catalog, scopes: [], queries: [], now, spot: .Statement, used_clock: false, chances: 0, as_sqlite3: false, numbers: [], finds_labels: false, labels: [], names: [], views: [], base: 0, keeps_rows: true, binds: 0, search: Search.off() } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
-pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
+pub fn Planner.finish(move p: Planner, move top: Operator, move names: Vec<str>, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, names, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
 
 /// The position after the last value of all scopes.
 fn Planner.end(p: Planner) -> u64 { if p.scopes.is_empty() { 0 } else { p.scopes[p.scopes.len() - 1].end } }
@@ -327,7 +335,7 @@ fn Planner.bind_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, al
     let used_by_rows = p.scopes[top].used.len()
     let results = expand(query.columns, p.scopes[top].tables)?
     // As in SQLite, a query around this one knows the column `a COLLATE nocase` as `a`.
-    if top > 0 { for result in mut results { if result.alias.is_none() && inner_name(result.value) is .Some(name) { result.name = name } } }
+    if top > p.base { for result in mut results { if result.alias.is_none() && inner_name(result.value) is .Some(name) { result.name = name } } }
     if p.search.is_on { p.note_stars(query.columns) }
 
     let calls: Vec<Expr> = []
@@ -355,7 +363,8 @@ fn Planner.bind_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, al
     }
     columns = p.given_all(columns, wanted)?
     p.scopes[top].aliases = aliases
-    let names = [result.name.clone() for result in results]
+    // As in SQLite, only a whole statement or a view calls the column `NAME` as its table does, such as `name`.
+    let names = [if top == p.base { result.declared_name(p.scopes[top].tables)? } else { result.name.clone() } for result in results]
     let formulas = formulas_of(columns)
     let width = columns.len()
     let collations = [column.collation() for column in columns]
@@ -631,6 +640,23 @@ fn expand(columns: Vec<ResultColumn>, tables: Vec<ScopeTable>) -> Vec<ResultItem
         if !found { fail Refused { reason: if wanted is .Some(name) { "there is no table ${name.text} in this query" } else { "* needs a table, as in SELECT * FROM people" } } }
     }
     results
+}
+
+/// The name of the result column if the query stands alone. A column has the name from its table, and the rowid that of INTEGER PRIMARY KEY.
+fn ResultItem.declared_name(item: ResultItem, tables: [ScopeTable]) -> str fails { Refused } {
+    if item.alias.is_some() { return item.name.clone() }
+    let .Column { table, name } = item.value else { return item.name.clone() }
+    let found = find_columns(tables, table, name.text)?
+    // A name in double quotes that no table has is a text.
+    if found.is_empty() { return item.text.clone() }
+    if found[0].value is .At(at) {
+        for one in tables {
+            if one.rowid != .Some(at) { continue }
+            for column in one.columns { if column.value is .At(place) && place == at { return column.name.clone() } }
+            return "rowid"
+        }
+    }
+    found[0].name.clone()
 }
 
 fn inner_name(expr: Expr) -> Option<str> {

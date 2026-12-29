@@ -211,7 +211,11 @@ fn Pager.begin_in_turn(mut p: Pager, want: Want) needs { std.sys.Fs } fails { st
             } else if p.begin_if_free()? {
                 // The first transaction of a session finds out whether there is a log.
                 let shares = want == .Statement && p.wal.is_open()
-                if !shares && p.lock_to_write()? { return p.begin_operation() }
+                if !shares {
+                    // Without the permission to write, no transaction may stay open that nobody began.
+                    errdefer p.end_transaction()
+                    if p.lock_to_write()? { return p.begin_operation() }
+                }
                 p.end_transaction()
                 if shares { continue }
             }

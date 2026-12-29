@@ -33,6 +33,8 @@ pub enum Statement {
     Checkpoint(CheckpointMode),
     /// `PRAGMA busy_timeout`, with a new number of milliseconds or without.
     BusyTimeout(Option<u64>),
+    /// PRAGMA foreign_keys. `None` asks whether the session follows them.
+    ForeignKeys(Option<bool>),
     /// `ANALYZE`, with the name of a table or an index, or without one for everything.
     Analyze(Option<Name>),
     /// `EXPLAIN` and `EXPLAIN QUERY PLAN` both ask for the plan of a statement.
@@ -72,7 +74,7 @@ pub enum Quotes {
 
 /// Something with a value.
 pub enum Expr {
-    /// `at` is its position in the SQL text, if a text in quotes stands there.
+    /// `at` is its position in the SQL text, if it stands there as one token.
     Literal { value: Value, at: Option<u64> },
     /// The literal with this number, in a statement that is planned for all literals. The parser never makes this. See shape.blood.
     Given(u64),
@@ -580,6 +582,7 @@ impl Show for Statement {
                 .Restart => "PRAGMA wal_checkpoint(RESTART)",
                 .Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
             },
+            .ForeignKeys(on) => "PRAGMA foreign_keys${if on is .Some(yes) { if yes { " = ON" } else { " = OFF" } } else { "" }}",
             .BusyTimeout(milliseconds) => "PRAGMA busy_timeout${if milliseconds is .Some(n) { " = $n" } else { "" }}",
             .Analyze(name) => "ANALYZE${after(" ", name)}",
             .Explain(statement) => "EXPLAIN QUERY PLAN $statement",

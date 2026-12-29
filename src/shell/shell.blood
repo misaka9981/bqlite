@@ -1,0 +1,317 @@
+namespace bqlite
+
+// The shell: it reads lines from a person, a file, or the arguments, and gives them to SQL or to a dot command.
+//
+//   run_input, run_text, run_argument   where the lines come from
+//   run_line                            a line is a dot command, or a part of a statement
+//   run_group                           the statements up to a line with `;`: see statement.blood
+//   run_dot                             a dot command: see commands.blood
+//   print, report                       every answer and every error goes through these
+
+/// What the shell remembers between two lines.
+struct Shell {
+    database: Database,
+    /// The session that the next statement belongs to.
+    session: Session,
+    others: Vec<Session>,
+    path: str,
+    /// There is no file at `path`, and no statement needed one so far. See `Shell.make_file`.
+    missing: bool,
+    /// Whether a person types the lines. A program gets no greeting, no prompt, and plain lines instead of a table.
+    typing: bool,
+    /// The lines of a statement that has no `;` yet, and the number of the first one.
+    waiting: str,
+    first_line: u64,
+    /// The files that `.read` is in, the outer one first.
+    reading: Vec<str>,
+    /// Whether the statement is an argument of the command line. It has no line number that could help.
+    from_argument: bool,
+    /// The statement that runs, to show a person the place of an error. Empty for a program.
+    statement: str,
+    /// How the rows look. This belongs to the shell, so all sessions print in the same way.
+    format: Format,
+    /// The file that gets the answers, after `.output FILE` or `.once FILE`.
+    file: Option<std.os.Fd>,
+    /// After `.once`: how many commands and groups of statements may end before the answers are shown again. The first is `.once` itself.
+    ends_until_shown: u64,
+    echo: bool,
+    timer: bool,
+    changes: bool,
+    /// Whether the first error ends everything, and whether that happened.
+    bail: bool,
+    stopped: bool,
+    errors: u64,
+    /// Whether this is one of several shells of `parallel`. Then answers and errors are kept together in `kept`.
+    parallel: bool,
+    kept: std.bytes.Bytes,
+    /// Only tests change this.
+    joins: TestJoins,
+}
+
+/// Opens the file and runs what the arguments say, or else what comes from the standard input until `.exit` or its end.
+/// Returns the exit status. `may_make_it` says whether the file may be missing.
+fn run_shell(path: str, may_make_it: bool, arguments: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let missing = may_make_it && (is_missing(path) ?? false)
+    let folder = std.path.parent(path) ?? ""
+    let has_folder = folder.is_empty() || (std.sys.Fs.exists(folder) ?? false)
+    if missing && !has_folder {
+        std.sys.Stdio.eprintln("cannot create $path, because there is no folder $folder")
+        return 1
+    }
+    let typing = arguments.is_empty() && std.sys.Stdio.is_tty(0)
+    // A file that is no database is refused before anything runs.
+    if !missing && (may_make_it || typing) && why_no_database(path) is .Some(reason) {
+        std.sys.Stdio.eprintln(reason)
+        return 1
+    }
+    let (database, joins) = (open_database(path), TestJoins.of(std.sys.Env.var("BQLITE_TEST_JOINS")))
+    let shell = try { if missing { Shell.without_file(move database, joins)? } else { Shell.open(move database, 1, joins)? } } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot read $path: $kind")
+            return 1
+        },
+    }
+    defer shell.close()
+    if typing {
+        shell.typing = true
+        shell.format = Format.for_person()
+        let state = if missing { "$path does not exist yet. The first statement that writes makes it." } else { "The file is $path." }
+        std.sys.Stdio.write_out("bqlite $VERSION. $state\nFor help, type .help\n")?
+    }
+    if arguments.is_empty() { shell.run_input()? } else {
+        shell.from_argument = true
+        for argument in arguments { if !shell.run_argument(argument) || shell.errors > 0 { break } }
+    }
+    shell.say_what_is_open()
+    // A person saw the errors already.
+    if shell.errors > 0 && !typing { 1 } else { 0 }
+}
+
+fn Shell.open(move database: Database, session: u64, joins: TestJoins) -> Shell needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    errdefer database.close()
+    let pager = database.open_session(session)?
+    Shell.new(move database, Session.new(session, move pager), joins)
+}
+
+fn Shell.new(move database: Database, move session: Session, joins: TestJoins) -> Shell {
+    let path = database.path.clone()
+    Shell {
+        database: move database,
+        session: move session,
+        others: Vec.new_linear<Session>(),
+        path,
+        missing: false,
+        typing: false,
+        waiting: "",
+        first_line: 1,
+        reading: [],
+        from_argument: false,
+        statement: "",
+        format: Format.new(.List),
+        file: .None,
+        ends_until_shown: 0,
+        echo: false,
+        timer: false,
+        changes: false,
+        bail: false,
+        stopped: false,
+        errors: 0,
+        parallel: false,
+        kept: std.bytes.Bytes.new(),
+        joins,
+    }
+}
+
+fn Shell.close(move shell: Shell) needs { std.sys.Fs } {
+    let Shell { database, session, others, file, .. } = move shell
+    close_files(move file, .None)
+    others.push_linear(move session)
+    Vec.drain_with(move others) { move other => other.close() }
+    database.close()
+}
+
+// --- Where the lines come from ---
+
+/// Runs the lines that a person types, or those of a file that is the standard input.
+fn Shell.run_input(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    // Room for the longest row, with each byte as two hex digits.
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(2 * LONGEST_RECORD + 1000000))
+    let number: u64 = 0
+    loop {
+        number += 1
+        if shell.waiting.is_empty() { shell.first_line = number }
+        if shell.typing { std.sys.Stdio.write_out(if shell.waiting.is_empty() { "bqlite> " } else { "   ...> " })? }
+        try {
+            let .Some(line) = input.next_line()? else {
+                // What the terminal prints next must not stand behind the prompt.
+                if shell.typing { std.sys.Stdio.write_out("\n")? }
+                return shell.run_rest()
+            }
+            if !shell.run_line(line) { return }
+        } catch {
+            std.sys.IoError { kind, .. } => return shell.report("cannot read the next line: $kind. The shell stops here."),
+            // Without the bad line, the rest of its statement could mean something else.
+            std.Malformed { .. } => return shell.report("the text is not UTF-8. The shell stops here."),
+            std.io.TooLong { max } => return shell.report("a line can have at most $max bytes. The shell stops here."),
+        }
+    }
+}
+
+/// Runs the lines of a file, up to its end or to `.exit`.
+fn Shell.run_text(mut shell: Shell, text: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let number: u64 = 0
+    for line in std.text.lines_views(text) {
+        number += 1
+        if shell.waiting.is_empty() { shell.first_line = number }
+        if !shell.run_line(line) { return }
+    }
+    shell.run_rest()
+}
+
+/// How deep files may read other files. A file that reads itself ends here.
+const DEEPEST_READ: u64 = 25
+
+/// Runs a file with SQL and dot commands, as if its lines stood here.
+fn Shell.read_file(mut shell: Shell, name: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Refused } {
+    if shell.reading.len() == DEEPEST_READ { fail Refused { reason: "$DEEPEST_READ files read each other already, so $name was not read. Look for a file that reads itself." } }
+    let text = try { std.sys.Fs.read_text(name)? } catch {
+        std.sys.IoError { kind, .. } => fail Refused { reason: "cannot read $name: $kind" },
+        std.Malformed { .. } => fail Refused { reason: "cannot read $name: it is not UTF-8 text" },
+    }
+    let (session, follows) = (shell.session.number, shell.session.known.foreign_keys)
+    shell.reading.push(name.clone())
+    shell.run_text(text)
+    shell.reading.truncate(shell.reading.len() - 1)
+    // A dump turns the foreign keys off. That must not surprise the statements after it.
+    let changed = shell.session.number == session && shell.session.known.foreign_keys != follows
+    if changed && !shell.session.in_transaction() { shell.session.known.follow_foreign_keys(follows) }
+}
+
+/// Runs an argument of the command line: a dot command, or statements. Returns false if nothing may run after it.
+fn Shell.run_argument(mut shell: Shell, text: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if text.starts_with(".") { return shell.run_line(text) }
+    shell.run_group(text, split_statements(text))
+    !shell.stopped
+}
+
+// --- One line ---
+
+/// Returns false if nothing may run after it.
+fn Shell.run_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if shell.waiting.is_empty() {
+        if line.starts_with(".") {
+            let goes_on = shell.run_dot(line)
+            return goes_on && !shell.stopped
+        }
+        // A comment between two statements does not start a new one.
+        if next_token(line, 0).kind == .End {
+            shell.print_echo(line)
+            return true
+        }
+        // Most lines of a dump are whole statements. They need no copy.
+        if line.contains(";") {
+            let statements = split_statements(line)
+            if (statements.all { statement => statement.complete }) {
+                shell.run_group(line, statements)
+                return !shell.stopped
+            }
+        }
+    }
+    shell.waiting.push(line)
+    shell.waiting.push("\n")
+    // Only a line with a `;` can end a statement. Without this check, a long text would be read again for each line.
+    if line.contains(";") {
+        let statements = split_statements(shell.waiting)
+        if (statements.all { statement => statement.complete }) { shell.run_group(std.mem.replace(mut shell.waiting, ""), statements) }
+    }
+    !shell.stopped
+}
+
+/// As in sqlite3, the last statement does not need a `;`.
+fn Shell.run_rest(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if shell.waiting.is_empty() { return }
+    let sql = std.mem.replace(mut shell.waiting, "")
+    shell.run_group(sql, split_statements(sql))
+}
+
+/// Runs the statements that end on the same line, and prints what `.echo`, `.timer`, and `.changes` want to know about them.
+fn Shell.run_group(mut shell: Shell, sql: str, move statements: Vec<StatementTokens>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    shell.print_echo(sql)
+    let start = if shell.timer { std.perf.now_ns() } else { 0 }
+    let errors = shell.errors
+    try { shell.run_statements(sql, move statements)? } catch {
+        std.sys.IoError { kind, .. } => shell.report("cannot use ${shell.path}: $kind"),
+        Refused { reason } => shell.report(reason),
+    }
+    shell.statement = ""
+    if shell.timer { shell.say("Run Time: real ${seconds(std.perf.now_ns() - start)}\n") }
+    let facts = shell.session.pager.facts
+    if shell.changes && shell.errors == errors { shell.say("changes: ${facts.changes}   total_changes: ${facts.total_changes}\n") }
+    shell.end_of_command()
+}
+
+/// Nanoseconds as seconds with 6 digits.
+fn seconds(ns: u64) -> str { "${ns / 1000000000}.${"${1000000 + ns / 1000 % 1000000}"[1..]}" }
+
+/// Runs a dot command. Returns false for `.exit`.
+fn Shell.run_dot(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    shell.print_echo(line)
+    let waits: u64 = 0
+    let goes_on = true
+    loop {
+        try { goes_on = shell.run_command(line)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                try { wait_a_moment(mut waits, shell.session.pager.busy_timeout)?; continue } catch { Refused { reason } => shell.report(reason) }
+            }
+            std.sys.IoError { kind, .. } => shell.report("cannot use ${shell.path}: $kind"),
+            Refused { reason } => shell.report(reason),
+        }
+        break
+    }
+    shell.end_of_command()
+    goes_on
+}
+
+/// A command or a group of statements is over. The answers after `.once FILE` and one more are shown again.
+fn Shell.end_of_command(mut shell: Shell) needs { std.sys.Fs } {
+    if shell.ends_until_shown == 0 { return }
+    shell.ends_until_shown -= 1
+    if shell.ends_until_shown == 0 { shell.answer_into(.None) }
+}
+
+/// From now on, the answers go into this file. `None` shows them.
+fn Shell.answer_into(mut shell: Shell, move file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    close_files(std.mem.replace(mut shell.file, move file), .None)
+    shell.ends_until_shown = 0
+}
+
+// --- Answers and errors ---
+
+/// Prints an answer: at once, into the file of `.output`, or after all files of `parallel` are done.
+fn Shell.print(mut shell: Shell, text: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if text.is_empty() { return }
+    if shell.file is .Some(file) { std.sys.Fs.write_all(file, text)? } else if shell.parallel { shell.kept.push_bytes(text) } else { std.sys.Stdio.write_out(text)? }
+}
+
+/// Prints something that is no answer. If that is not possible, the next answer says so.
+fn Shell.say(mut shell: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio } { shell.print(text) ?? () }
+
+fn Shell.print_echo(mut shell: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio } { if shell.echo { shell.say("${text[..if text.ends_with("\n") { text.len() - 1 } else { text.len() }]}\n") } }
+
+fn Shell.print_error(mut shell: Shell, text: str) needs { std.sys.Fs, std.sys.Stdio } { if shell.parallel { shell.say("$text\n") } else { std.sys.Stdio.eprintln(text) } }
+
+fn Shell.report(mut shell: Shell, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
+    shell.errors += 1
+    // An error in an argument ends the program, but the rest of a file that it reads still runs.
+    shell.stopped = shell.bail || (shell.from_argument && shell.reading.is_empty())
+    // Somebody who sees the statement needs no number for its line.
+    let place = if !shell.reading.is_empty() { " in ${shell.reading[shell.reading.len() - 1]} near line ${shell.first_line}" } else if shell.typing || shell.from_argument { "" } else { " near line ${shell.first_line}" }
+    shell.print_error("error$place: $reason")
+    if marked_line(shell.statement, reason) is .Some(mark) { shell.print_error(mark) }
+}
+
+fn Shell.say_what_is_open(mut shell: Shell) needs { std.sys.Fs, std.sys.Stdio } {
+    if shell.session.in_transaction() || (shell.others.view_linear().any { other => other.in_transaction() }) {
+        shell.print_error("the open transaction was rolled back. To keep its changes, run COMMIT; before you leave.")
+    }
+}

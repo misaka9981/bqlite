@@ -1,0 +1,245 @@
+namespace bqlite
+
+// `.import FILE TABLE` adds the rows of a CSV file to a table:
+//
+//   name,town
+//   Ann,"Kyoto, Japan"        a value in quotes can have the separator,
+//   "Bob ""B"" Ray","two      a quote written twice, and a line break in it
+//   lines"
+//
+// The values are texts, and the types of the columns make numbers from them. An empty field is an empty text. This reads a file as sqlite3
+// does, with the same messages about lines that are not as they should be.
+
+/// What stands behind a field.
+@derive(Copy, Eq)
+enum FieldEnd { Separator, Line, File }
+
+/// Reads the fields of a file one by one.
+struct CsvReader {
+    file: str,
+    text: str,
+    separator: u8,
+    line_end: u8,
+    at: u64,
+    line: u64,
+    /// What stood behind the last field.
+    end: FieldEnd,
+    /// What was strange in the text.
+    messages: Vec<str>,
+}
+
+fn CsvReader.new(file: str, move text: str, separator: u8, line_end: u8) -> CsvReader {
+    // Some programs write these three bytes at the start of a file with UTF-8.
+    let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    CsvReader { file: file.clone(), text, separator, line_end, at, line: 1, end: .Line, messages: [] }
+}
+
+/// The next field, or `None` at the end of the file.
+fn CsvReader.next(mut r: CsvReader) -> Option<str> {
+    if r.at >= r.text.len() { r.end = .File; return .None }
+    if r.text.byte(r.at) == '"' { return .Some(r.quoted_field()) }
+    let from = r.at
+    while r.at < r.text.len() && r.text.byte(r.at) != r.separator && r.text.byte(r.at) != r.line_end { r.at += 1 }
+    let to = r.at
+    r.end = r.end_at(to)
+    if r.end == .Line {
+        r.line += 1
+        if to > from && r.text.byte(to - 1) == '\r' { to -= 1 }
+    }
+    r.at += 1
+    .Some(r.text[from..to].clone())
+}
+
+fn CsvReader.end_at(r: CsvReader, at: u64) -> FieldEnd { if at >= r.text.len() { .File } else if r.text.byte(at) == r.separator { .Separator } else { .Line } }
+
+/// A field in quotes. After a quote that is not the end, the text goes on, with a message.
+fn CsvReader.quoted_field(mut r: CsvReader) -> str {
+    let first_line = r.line
+    let field = ""
+    let from = r.at + 1
+    loop {
+        let quote = r.text.len()
+        if std.bytes.find_byte_opt(r.text[from..], '"') is .Some(found) { quote = from + found }
+        field.push(r.text[from..quote])
+        r.line += std.bytes.count_byte(r.text[from..quote], r.line_end)
+        if quote == r.text.len() {
+            r.messages.push("${r.file}:$first_line: unterminated \"-quoted field")
+            r.at = quote
+            r.end = .File
+            return field
+        }
+        // What comes behind the quote says what it means. A `\r` before the end of the line is a part of that end.
+        let next = quote + 1
+        if next < r.text.len() && r.text.byte(next) == '"' { field.push("\""); from = next + 1; continue }
+        let is_long_end = r.line_end == '\n' && next + 1 < r.text.len() && r.text.byte(next) == '\r' && r.text.byte(next + 1) == '\n'
+        let end = if is_long_end { next + 1 } else { next }
+        if end >= r.text.len() || r.text.byte(end) == r.separator || r.text.byte(end) == r.line_end {
+            r.end = r.end_at(end)
+            if r.end == .Line { r.line += 1 }
+            r.at = end + 1
+            return field
+        }
+        // sqlite3 says nothing about a `\r` there.
+        if r.text.byte(next) != '\r' { r.messages.push("${r.file}:${r.line}: unescaped \" character") }
+        field.push("\"")
+        from = next
+    }
+}
+
+/// Steps over the rest of a line. Returns how many fields it had. After a separator, the end of the file is an empty field too.
+fn CsvReader.skip_line(mut r: CsvReader) -> u64 {
+    let count: u64 = 1
+    while r.next().is_some() && r.end == .Separator { count += 1 }
+    count
+}
+
+/// What `.import` was asked to do.
+struct ImportOptions { file: str, table: str, skip: u64, separator: u8, line_end: u8 }
+
+fn Format.import_options(format: Format, command: Command, arguments: [str]) -> ImportOptions fails { Refused } {
+    let options = ImportOptions { file: "", table: "", skip: 0, separator: ',', line_end: '\n' }
+    // A mode without a separator reads commas. The `\r` before a line break is never part of a value.
+    if !format.between.is_empty() { options.separator = format.between.byte(0) }
+    if !format.after.is_empty() && format.after.byte(0) != '\r' { options.line_end = format.after.byte(0) }
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < arguments.len() {
+        let argument = arguments[i]
+        if argument == "--csv" { options.separator = ','; options.line_end = '\n' } else if argument == "--skip" && i + 1 < arguments.len() {
+            i += 1
+            options.skip = std.num.parse_u64(arguments[i]) ?? fail command.usage()
+        } else if argument.starts_with("-") { fail command.usage() } else { names.push(argument.clone()) }
+        i += 1
+    }
+    if names.len() != 2 { fail command.usage() }
+    if options.separator >= 128 || options.line_end >= 128 { fail Refused { reason: "a separator for .import must be an ASCII character" } }
+    ImportOptions { file: names[0].clone(), table: names[1].clone(), ..options }
+}
+
+/// Everything is one transaction, or a part of the one that is open. So a program that stops in the middle leaves nothing behind, and there
+/// is only one sync. A line that breaks a rule of the table is left out, as in sqlite3.
+fn Shell.run_import(mut shell: Shell, command: Command, arguments: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let options = shell.format.import_options(command, arguments)?
+    let text = try { std.sys.Fs.read_text(options.file)? } catch {
+        std.sys.IoError { kind, .. } => fail Refused { reason: "cannot read ${options.file}: $kind" },
+        std.Malformed { .. } => fail Refused { reason: "cannot read ${options.file}: it is not UTF-8 text" },
+    }
+    let reader = CsvReader.new(options.file, text, options.separator, options.line_end)
+    for _ in 0..options.skip { let _ = reader.skip_line() }
+    if shell.missing {
+        if reader.at >= reader.text.len() { fail Refused { reason: "${options.file}: empty file" } }
+        shell.make_file()?
+    }
+    let alone = !shell.session.in_transaction()
+    if !shell.session.pager.in_transaction() { shell.start(true)? }
+    errdefer { if alone { shell.session.pager.rollback() } }
+    let left_out = shell.import_rows(mut reader, options.table)?
+    if alone && shell.session.pager.in_transaction() { shell.session.pager.commit()? }
+    if left_out > 0 { fail Refused { reason: "$left_out ${if left_out == 1 { "line" } else { "lines" }} of ${options.file} could not be added to ${options.table}" } }
+}
+
+/// Returns how many lines broke a rule of the table.
+fn Shell.import_rows(mut shell: Shell, mut reader: CsvReader, table: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let now = std.sys.Clock.wall()
+    shell.session.known.refresh(mut shell.session.pager)?
+    if shell.session.known.catalog.find_listed("table", table).is_none() && shell.session.known.catalog.find_listed("view", table).is_none() {
+        let sql = shell.table_for(mut reader, table)?
+        let tokens = split_statements(sql)[0].tokens.clone()
+        let typed = Typed.new(sql, tokens)
+        typed.statement = parse(typed.sql)?
+        let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, now, shell.joins)?
+        if move work is .Change(change) { let _ = run_change(mut shell.session.pager, mut change, mut [])? }
+    }
+    let ready = shell.session.ready_to_insert(table, now)?
+    let schema = ready.writer.tables[0].table.schema.clone()
+    let labels = if schema.types.is_empty() { [] } else { [schema.enum_of(i) for i in 0..schema.columns.len()] }
+    let left_out: u64 = 0
+    loop {
+        let line = reader.line
+        let row = reader.next_row(schema.columns.len())
+        for message in std.mem.take(mut reader.messages) { shell.print_error(message) }
+        if row is .Some(values) {
+            shell.session.pager.facts.start_counting()
+            let problem = try {
+                for i in 0..labels.len() { if labels[i] is .Some(found) && values[i] is .Text(label) { values[i] = .Integer(found.number_of(label)?) } }
+                ready.run(mut shell.session.pager, [values], .None)?
+            } catch { Refused { reason } => .Some(reason), _ => ? }
+            shell.session.pager.facts.finish_counting(problem.is_none())
+            if problem is .Some(reason) {
+                left_out += 1
+                shell.print_error("${reader.file}:$line: INSERT failed: $reason")
+                // ON CONFLICT ROLLBACK in the table ended the transaction.
+                if shell.bail || !shell.session.pager.in_transaction() { return left_out }
+                ready = shell.session.ready_to_insert(table, now)?
+            }
+        }
+        if reader.end == .File { break }
+    }
+    left_out
+}
+
+fn Session.ready_to_insert(mut session: Session, table: str, now: std.time.Timestamp) -> ReadyInsert needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    session.known.refresh(mut session.pager)?
+    let p = Planner.new(session.known.catalog, now)
+    let writer = p.writer(table, false)?
+    let targets = insert_targets(writer.tables[0].table.schema, [])?
+    ReadyInsert { table: table.clone(), columns: [], targets, writer }
+}
+
+/// The values of a line, or `None` if the file ends here. Missing ones become NULL, and those that are too many are left out.
+fn CsvReader.next_row(mut r: CsvReader, count: u64) -> Option<Vec<Value>> {
+    let line = r.line
+    let values: Vec<Value> = Vec.with_capacity(count)
+    while values.len() < count {
+        let field = r.next()
+        if field is .Some(text) { values.push(.Text(text)) } else {
+            if values.is_empty() { return .None }
+            // The last field of the file can be empty.
+            values.push(if values.len() == count - 1 { .Text("") } else { .Null })
+        }
+        if r.end == .Separator || values.len() == count { continue }
+        // With another end of the line, the file can still have a line break as its last byte.
+        if values.len() == 1 && (values[0] == .Text("\n") || values[0] == .Text("\r\n")) { return .None }
+        r.messages.push("${r.file}:$line: expected $count columns but found ${values.len()} - filling the rest with NULL")
+        for _ in values.len()..count { values.push(.Null) }
+    }
+    if r.end == .Separator { r.messages.push("${r.file}:$line: expected $count columns but found ${count + r.skip_line()} - extras ignored") }
+    .Some(values)
+}
+
+// --- A new table ---
+
+/// The CREATE TABLE with the names in the next line of the file.
+fn Shell.table_for(mut shell: Shell, mut reader: CsvReader, table: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    let names: Vec<str> = []
+    while reader.next() is .Some(name) {
+        names.push(if name.is_empty() { "?" } else { name })
+        if reader.end != .Separator { break }
+    }
+    for message in std.mem.take(mut reader.messages) { shell.print_error(message) }
+    if names.is_empty() { fail Refused { reason: "${reader.file}: empty file" } }
+    let different = different_names(names)
+    let renamed: Vec<str> = [("${quoted(names[i], "\"")} to ${quoted(different[i], "\"")}") for i in 0..names.len() if names[i] != different[i]]
+    if !renamed.is_empty() { shell.print_error("Columns renamed during .import ${reader.file} due to duplicates:\n${std.text.join(renamed, ",\n")}") }
+    let columns = ""
+    for i in 0..different.len() { columns.push("${if i == 0 { "" } else if i % 4 == 0 { ",\n " } else { ", " }}${quoted(different[i], "\"")} ANY") }
+    "CREATE TABLE ${quoted(table, "\"")}(\n$columns)"
+}
+
+/// A name that appears more than once gets its position: a, b, a becomes a_1, b, a_3. If that gives the name of another column, it gets as
+/// many zeros before the position as needed.
+fn different_names(names: Vec<str>) -> Vec<str> {
+    let zeros = ""
+    loop {
+        let result: Vec<str> = []
+        for i in 0..names.len() { result.push(if count_name(names, names[i]) > 1 { "${names[i]}_$zeros${i + 1}" } else { names[i].clone() }) }
+        if (result.view_of().all { name => count_name(result, name) == 1 }) { return result }
+        zeros.push("0")
+    }
+}
+
+fn count_name(names: Vec<str>, wanted: str) -> u64 {
+    let count: u64 = 0
+    for name in names { if std.text.eq_ignore_ascii_case(name, wanted) { count += 1 } }
+    count
+}

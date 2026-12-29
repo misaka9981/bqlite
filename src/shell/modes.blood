@@ -1,0 +1,288 @@
+namespace bqlite
+
+// How the shell prints the rows of a query. A `Printer` gets the names of the columns once, then each row, then the end. All modes print the
+// same bytes as sqlite3, because people and scripts read them. The modes that draw a table are in grid.blood.
+
+@derive(Copy, Eq)
+pub enum Mode { Box, Column, Csv, Insert, Json, Line, List, Markdown, Quote, Table, Tabs }
+
+struct ModeInfo { name: str, mode: Mode, between: str, after: str, null_text: str }
+
+/// What each mode puts between two values and after a row, and what it prints for NULL. The modes with "" for the first two have no use for them.
+const MODES: [ModeInfo; 11] = [
+    ModeInfo { name: "box", mode: .Box, between: "", after: "", null_text: "" },
+    ModeInfo { name: "column", mode: .Column, between: "", after: "", null_text: "" },
+    ModeInfo { name: "csv", mode: .Csv, between: ",", after: "\r\n", null_text: "" },
+    ModeInfo { name: "insert", mode: .Insert, between: "", after: "", null_text: "" },
+    ModeInfo { name: "json", mode: .Json, between: "", after: "", null_text: "" },
+    ModeInfo { name: "line", mode: .Line, between: ": ", after: "\n", null_text: "" },
+    ModeInfo { name: "list", mode: .List, between: "|", after: "\n", null_text: "" },
+    ModeInfo { name: "markdown", mode: .Markdown, between: "", after: "", null_text: "" },
+    ModeInfo { name: "quote", mode: .Quote, between: ",", after: "\n", null_text: "NULL" },
+    ModeInfo { name: "table", mode: .Table, between: "", after: "", null_text: "" },
+    ModeInfo { name: "tabs", mode: .Tabs, between: "\t", after: "\n", null_text: "" },
+]
+
+/// Whether the mode draws a table. It must know every row before it can print the first one.
+fn Mode.is_grid(mode: Mode) -> bool { mode is .Box | .Column | .Markdown | .Table }
+
+/// Whether the values are SQL, such as 'text' and x'00ff'.
+fn Mode.is_sql(mode: Mode) -> bool { mode is .Insert | .Quote }
+
+fn Mode.info(mode: Mode) -> ModeInfo {
+    for info in MODES { if info.mode == mode { return info.clone() } }
+    MODES[0].clone()
+}
+
+/// What `.mode`, `.headers`, `.nullvalue`, `.separator`, and `.width` say.
+struct Format {
+    mode: Mode,
+    /// What `.headers` said. Until then, the mode decides.
+    headers: Option<bool>,
+    between: str,
+    after: str,
+    null_text: str,
+    /// The table that the mode `insert` names.
+    table: str,
+    /// What the modes that draw a table begin with for NULL. A person must see that it is not an empty text.
+    null_in_grid: str,
+    /// The width of the first columns of a table. A negative one puts the text to the right, and 0 means as wide as needed.
+    widths: Vec<i64>,
+}
+
+fn Format.new(mode: Mode) -> Format {
+    let format = Format { mode, headers: .None, between: "|", after: "\n", null_text: "", table: "tab", null_in_grid: "", widths: [] }
+    format.set_mode(mode)
+    format
+}
+
+/// How the rows look for a person, until `.mode` says something else.
+fn Format.for_person() -> Format {
+    let format = Format { null_in_grid: "NULL", ..Format.new(.List) }
+    format.set_mode(.Box)
+    format
+}
+
+/// Another mode begins with its own separators and its own text for NULL. The rest stays.
+fn Format.set_mode(mut format: Format, mode: Mode) {
+    let info = mode.info()
+    format.mode = mode
+    format.between = info.between
+    format.after = info.after
+    format.null_text = if mode.is_grid() { format.null_in_grid.clone() } else { info.null_text }
+}
+
+fn Format.shows_names(format: Format) -> bool { format.headers ?? format.mode.is_grid() }
+
+/// Turns the rows of one result into text. Without a row there is no text at all, as in sqlite3.
+struct Printer {
+    format: Format,
+    names: Vec<str>,
+    rows: u64,
+    /// The rows so far, if the mode draws a table.
+    cells: Vec<GridCell>,
+    text: std.bytes.Bytes,
+    /// How wide the longest name is, for the mode `line`.
+    widest_name: u64,
+}
+
+fn Printer.new(format: Format, names: Vec<str>) -> Printer {
+    let printer = Printer { format: format.clone(), names: [], rows: 0, cells: [], text: std.bytes.Bytes.new(), widest_name: 0 }
+    // The mode `list` runs for each short query of a script, so it does not copy names that nobody will see.
+    if format.mode != .List || format.shows_names() { printer.names = names.clone() }
+    if format.mode == .Line { for name in names { printer.widest_name = std.num.max(printer.widest_name, name_width(name, 0)) } }
+    printer
+}
+
+fn Printer.row(mut printer: Printer, mut out: std.bytes.Bytes, row: Vec<Value>) {
+    let first = printer.rows == 0
+    printer.rows += 1
+    if printer.format.mode.is_grid() { return printer.keep(first, row) }
+    let format = printer.format
+    if first && format.shows_names() && format.mode is .Csv | .List | .Quote | .Tabs { format.push_names(mut out, printer.names) }
+    match format.mode {
+        .Json => {
+            out.push_str(if first { "[{" } else { "},\n{" })
+            for i in 0..row.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json(mut out, printer.names[i])
+                out.push_byte(':')
+                format.push_value(mut out, row[i])
+            }
+        }
+        .Line => {
+            if !first { out.push_byte('\n') }
+            for i in 0..row.len() { printer.push_named(mut out, printer.names[i], row[i]) }
+        }
+        _ => {
+            if format.mode == .Insert { push_insert(mut out, format.table, if format.shows_names() { printer.names } else { [] }) }
+            for i in 0..row.len() {
+                if i > 0 { out.push_str(if format.mode == .Insert { "," } else { format.between }) }
+                format.push_value(mut out, row[i])
+            }
+            out.push_str(if format.mode == .Insert { ");\n" } else { format.after })
+        }
+    }
+}
+
+fn Printer.end(mut printer: Printer, mut out: std.bytes.Bytes) {
+    if printer.rows == 0 { return }
+    if printer.format.mode == .Json { out.push_str("}]\n") }
+    if printer.format.mode.is_grid() { printer.push_grid(mut out) }
+}
+
+fn Format.push_names(format: Format, mut out: std.bytes.Bytes, names: Vec<str>) {
+    for i in 0..names.len() {
+        if i > 0 { out.push_str(format.between) }
+        format.push_text(mut out, names[i])
+    }
+    out.push_str(format.after)
+}
+
+/// `name: value`. The next lines of a long value begin below its first one.
+fn Printer.push_named(printer: Printer, mut out: std.bytes.Bytes, name: str, value: Value) {
+    let width = name_width(name, 1)
+    if width < printer.widest_name { push_spaces(mut out, printer.widest_name - width) }
+    out.push_str(name)
+    out.push_str(printer.format.between)
+    let text = std.bytes.Bytes.new()
+    printer.format.push_value(mut text, value)
+    let at: u64 = 0
+    loop {
+        let part = first_line(text.view_of()[at..], std.u64.MAX)
+        if at > 0 { push_spaces(mut out, printer.widest_name + printer.format.between.len()) }
+        // The line break can have a `\r` before it, and that is printed.
+        let shown = if part.shown < part.next && text.byte(at + part.shown) == '\r' { part.shown + 1 } else { part.shown }
+        out.push_bytes(text.view_of()[at..at + shown])
+        out.push_byte('\n')
+        at += part.next
+        if at >= text.len() { return }
+    }
+}
+
+/// sqlite3 counts a control character in a name as nothing when it looks for the longest name, and as 1 when it prints it.
+fn name_width(name: str, of_control: u64) -> u64 {
+    let width: u64 = 0
+    for c in name.chars() { width += if c < 32 { of_control } else { char_width(c + 0) } }
+    width
+}
+
+fn push_spaces(mut out: std.bytes.Bytes, count: u64) { for _ in 0..count { out.push_byte(' ') } }
+
+// --- Values ---
+
+fn Format.push_value(format: Format, mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        // These two must stay JSON and SQL, whatever `.nullvalue` says.
+        .Null => out.push_str(match format.mode { .Json => "null", .Insert => "NULL", _ => format.null_text }),
+        .Integer(n) => out.push_i64(n),
+        .Real(r) => out.push_str(real_text(r)),
+        .Text(text) => format.push_text(mut out, text),
+        .Blob(bytes) if format.mode.is_sql() => push_blob(mut out, bytes),
+        .Blob(bytes) if format.mode == .Json => {
+            out.push_byte('"')
+            for b in bytes { out.push_str("\\u00"); out.push_hex(b.to_u64(), 2, .Lower) }
+            out.push_byte('"')
+        }
+        .Blob(bytes) => push_shown(mut out, bytes),
+        .Unread => assert false,
+    }
+}
+
+/// sqlite3 ends a text at a zero byte, except in SQL, where that would lose data.
+fn Format.push_text(format: Format, mut out: std.bytes.Bytes, text: str) {
+    let shown = up_to_zero(text)
+    let bytes = std.bytes.of_str(shown)
+    match format.mode {
+        .Insert | .Quote => push_sql_text(mut out, shown),
+        .Json => push_json(mut out, shown),
+        .Csv | .Tabs => {
+            if !bytes.is_empty() && !(bytes.any { b => b <= ' ' || b == '"' || b == '\'' || b >= 127 }) && !shown.contains(format.between) { return out.push_bytes(bytes) }
+            let doubled = std.bytes.Bytes.new()
+            for b in bytes { doubled.push_byte(b); if b == '"' { doubled.push_byte(b) } }
+            out.push_byte('"')
+            push_shown(mut out, doubled.view_of())
+            out.push_byte('"')
+        }
+        _ => push_shown(mut out, bytes),
+    }
+}
+
+/// A control character could change the terminal, so it is shown as ^A. Tabs and line breaks stay.
+fn push_shown(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 || b == '\t' || b == '\n' || b == '\r' && byte_at(bytes, i + 1) == '\n' { continue }
+        out.push_bytes(bytes[from..i])
+        out.push_byte('^')
+        out.push_byte(b + 64)
+        from = i + 1
+    }
+    out.push_bytes(bytes[from..])
+}
+
+fn push_blob(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str("x'")
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.push_byte('\'')
+}
+
+/// 'it''s', or with a control character in it, unistr('two\u000alines'). So every text is SQL on one line.
+fn push_sql_text(mut out: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let escapes = bytes.any { b => b < 32 }
+    if !escapes && !text.contains("'") {
+        out.push_byte('\'')
+        out.push_bytes(bytes)
+        return out.push_byte('\'')
+    }
+    out.push_str(if escapes { "unistr('" } else { "'" })
+    for b in bytes {
+        if b < 32 { out.push_str("\\u00"); out.push_hex(b.to_u64(), 2, .Lower); continue }
+        out.push_byte(b)
+        if b == '\'' || escapes && b == '\\' { out.push_byte(b) }
+    }
+    out.push_str(if escapes { "')" } else { "'" })
+}
+
+fn push_json(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(text) {
+        let short: Option<u8> = match b { 8 => .Some('b'), 9 => .Some('t'), 10 => .Some('n'), 12 => .Some('f'), 13 => .Some('r'), '"' | '\\' => .Some(b), _ => .None }
+        if short is .Some(c) { out.push_byte('\\'); out.push_byte(c) } else if b < 32 { out.push_str("\\u00"); out.push_hex(b.to_u64(), 2, .Lower) } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+/// The start of an INSERT, up to the first value.
+fn push_insert(mut out: std.bytes.Bytes, table: str, names: Vec<str>) {
+    out.push_str("INSERT INTO ")
+    out.push_str(sql_name(table))
+    for i in 0..names.len() {
+        out.push_byte(if i == 0 { '(' } else { ',' })
+        out.push_str(sql_name(names[i]))
+    }
+    out.push_str(if names.is_empty() { " VALUES(" } else { ") VALUES(" })
+}
+
+/// The name as SQL. It gets quotes unless it is a plain word with no other meaning. sqlite3 is as careful, so both write the same.
+fn sql_name(name: str) -> str {
+    let is_word = !name.is_empty() && !std.text.is_ascii_digit(name.byte(0)) && (std.bytes.of_str(name).all { b => std.text.is_ascii_alnum(b) || b == '_' })
+    if is_word && !(KEYWORDS.any { word => std.text.eq_ignore_ascii_case(word, name) }) { name.clone() } else { quoted(name, "\"") }
+}
+
+/// Every word that SQLite ever gives a meaning.
+const KEYWORDS: [str; 147] = [
+    "ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "AS", "ASC", "ATTACH", "AUTOINCREMENT", "BEFORE", "BEGIN",
+    "BETWEEN", "BY", "CASCADE", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE", "CROSS", "CURRENT",
+    "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE", "DEFAULT", "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DETACH", "DISTINCT",
+    "DO", "DROP", "EACH", "ELSE", "END", "ESCAPE", "EXCEPT", "EXCLUDE", "EXCLUSIVE", "EXISTS", "EXPLAIN", "FAIL", "FILTER", "FIRST", "FOLLOWING",
+    "FOR", "FOREIGN", "FROM", "FULL", "GENERATED", "GLOB", "GROUP", "GROUPS", "HAVING", "IF", "IGNORE", "IMMEDIATE", "IN", "INDEX", "INDEXED",
+    "INITIALLY", "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "KEY", "LAST", "LEFT", "LIKE", "LIMIT", "MATCH",
+    "MATERIALIZED", "NATURAL", "NO", "NOT", "NOTHING", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON", "OR", "ORDER", "OTHERS", "OUTER", "OVER",
+    "PARTITION", "PLAN", "PRAGMA", "PRECEDING", "PRIMARY", "QUERY", "RAISE", "RANGE", "RECURSIVE", "REFERENCES", "REGEXP", "REINDEX", "RELEASE",
+    "RENAME", "REPLACE", "RESTRICT", "RETURNING", "RIGHT", "ROLLBACK", "ROW", "ROWS", "SAVEPOINT", "SELECT", "SET", "TABLE", "TEMP", "TEMPORARY",
+    "THEN", "TIES", "TO", "TRANSACTION", "TRIGGER", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN",
+    "WHERE", "WINDOW", "WITH", "WITHOUT",
+]

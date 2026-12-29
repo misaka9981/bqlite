@@ -21,12 +21,13 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/catalog/` | Which tables exist, and the operations on them |
 | `src/sql/`, `src/exec/` | Block 5: SQL text into a syntax tree, and the operators that run a query |
 | `src/txn/` | Block 9: transactions that write at the same time |
+| `src/shell/` | Block 14e: the shell, how rows look, `.dump`, and `.import`. `src/main.blood` reads the arguments |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
 | `tools/` | The pinned Blood release, and `test-all`, which runs every check |
 
 ## Blocks
 
-Done: blocks 1 to 13, and 14a to 14d.
+Done: blocks 1 to 14.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -255,7 +256,7 @@ Question: how does a database keep wrong data out?
 - **`NOT NULL`, `DEFAULT`, `CHECK`, `STRICT`, `INTEGER PRIMARY KEY`, and foreign keys.** `UNIQUE` and other primary keys need an index to be checked fast, so they come in block 7. Until then a table that has them stays read-only.
 - **`STRICT` tables** accept only values of the declared type, by SQLite's rules. A normal table keeps SQLite's loose rules.
 - **When a row is not allowed,** the statement ends as `ABORT`, `FAIL`, `IGNORE`, `REPLACE`, or `ROLLBACK` say. Without a word it is `ABORT`: the statement changes nothing, and the transaction stays open.
-- **Foreign keys are always checked.** sqlite3 checks them only after `PRAGMA foreign_keys = ON`, to protect old programs. bqlite has no old programs.
+- **Foreign keys are checked unless somebody turns them off.** sqlite3 checks them only after `PRAGMA foreign_keys = ON`, to protect old programs. bqlite has no old programs. A dump turns them off, because its rows come in the order of the tables.
 - **A foreign key** may point to an `INTEGER PRIMARY KEY` now, and to unique columns after block 7. The actions `CASCADE`, `SET NULL`, `SET DEFAULT`, `RESTRICT`, and `NO ACTION` follow SQLite. A `DEFERRED` key is checked at the commit, and a commit that breaks one is refused while the transaction stays open.
 - **Without an index on the child column,** each change of a parent scans the child table. Symptom: deletes get slow. Block 7 uses an index if there is one.
 - **Broken references are counted, not refused at once.** `UPDATE people SET id = id + 10` breaks references for a moment. The count must be 0 at the end of the statement, or at the commit for a deferred key.
@@ -714,7 +715,7 @@ Question: what do people write every day that bqlite still refuses?
 | 14b | `WITH`, also recursive, and views |
 | 14c | `ALTER TABLE` |
 | 14d | Functions for dates, text, and numbers |
-| 14e | A shell with headers, modes, `.dump`, `.read`, and `.timer` |
+| 14e | A shell with headers, modes, `.dump`, `.read`, `.import`, and `.timer` |
 
 ### 14a: RETURNING and UPSERT
 
@@ -828,3 +829,30 @@ write              '2026-02-28'
 - **Measured:** `strftime('%Y-%m', c)` for 1,000,000 rows takes 0.23 seconds, against 0.13 in sqlite3, and `printf('%05d', n)` 0.17 against 0.05. No other query got slower.
 - **Known differences:** the last digit of functions such as `sin` and `log` can differ, because bqlite uses the library of Blood and SQLite that of the system. A value has at most 100,000,000 bytes. `SELECT 1 FROM (SELECT random() AS x) WHERE x = x` finds a row, but in SQLite `x` is another number on each side, and it finds none.
 - **Not covered:** functions for JSON and window functions.
+
+### 14e: a shell for people
+
+```text
+a line  ->  statement or dot command  ->  rows  ->  Printer (names, row, row, ..., end)  ->  screen, .output file, or parallel
+```
+
+| File in `src/shell/` | Owns |
+|---|---|
+| `shell.blood` | Where lines come from, where answers and errors go |
+| `commands.blood` | The table of all dot commands, and `.help`, which prints that table |
+| `statement.blood` | Running one statement in its transaction |
+| `sessions.blood` | The sessions, and a file that does not exist yet |
+| `modes.blood`, `grid.blood`, `width.blood` | How rows look |
+| `dump.blood`, `import.blood` | `.dump` and `.import` |
+| `mark.blood`, `parallel.blood` | The mark under an error, and `bqlite parallel` |
+
+- **A person and a program get different defaults.** If the input is a terminal, there are a greeting, a prompt, tables, and marks under errors. A pipe or an argument gets the plain lines of sqlite3, so scripts keep working.
+- **A typing mistake leaves no file.** Until the first statement that writes, the shell works on an empty database in a temporary file without a name. The statement also runs there first, so a wrong one makes no file either.
+- **A mode sees one row at a time.** Only `box`, `table`, `column`, and `markdown` keep all rows, because the first line needs the width of the last value.
+- **Widths of characters** are those of sqlite3, with its table of ranges and its few mistakes, so that the lines are equal.
+- **A dump reads one snapshot,** and looks complete only if it is: with an error in it, it ends with `ROLLBACK`. Views and indexes come after the rows.
+- **bqlite's types need labels in a dump.** The file stores `s <> 2`, so that sqlite3 can check it, and the dump writes `s <> 'large'` again. The planner finds these numbers, as it found the labels when the table was made.
+- **`.import` is one transaction.** A line that breaks a rule is left out and reported, as in sqlite3.
+- **Better than sqlite3 where that loses data:** an infinite number is `1e999` in a dump, a text with a zero byte is a `CAST`, and a comment without an end cannot swallow what comes after it.
+- **Measured:** 1,000,000 rows in `list` take 1.4 times as long as in sqlite3, and in `csv` 1.3 times.
+- **Not covered:** loading a dump with triggers or `AUTOINCREMENT`; dumping tables `WITHOUT ROWID`, generated columns, and virtual tables, which the dump says; colors, a history, and editing a line (`rlwrap` does this).

@@ -330,7 +330,7 @@ fn Parser.start_of_operand(mut p: Parser) -> Expr fails { Refused } {
     let token = p.next()
     if token.kind == .Number || token.kind == .Blob || token.kind == .Text && !p.sees_second(".") {
         p.at += 1
-        return .Literal { value: token.value(p.sql)?, at: if token.kind == .Text { .Some(token.from) } else { .None } }
+        return .Literal { value: token.value(p.sql)?, at: .Some(token.from) }
     }
     if p.take("NOT") { return .Unary { op: .Not, operand: p.operand(NOT)? } }
     if p.take("-") { return p.negative()? }
@@ -769,6 +769,7 @@ fn Parser.statement(mut p: Parser) -> Statement fails { Refused } {
 /// program that sends it could believe that something changed.
 fn Parser.pragma(mut p: Parser) -> Statement fails { Refused } {
     if p.take("busy_timeout") { return .BusyTimeout(p.milliseconds()?) }
+    if p.take("foreign_keys") { return .ForeignKeys(p.switch()?) }
     let is_mode = p.take("journal_mode")
     if !is_mode && !p.take("wal_checkpoint") { fail p.unsupported("PRAGMA ${p.next().shown(p.sql)}") }
     let in_parentheses = p.take("(")
@@ -787,6 +788,18 @@ fn Parser.pragma(mut p: Parser) -> Statement fails { Refused } {
         "truncate" if !is_mode => .Checkpoint(.Truncate),
         _ => fail p.unsupported("$value here. ${if is_mode { "The journal modes are DELETE and WAL" } else { "A checkpoint is PASSIVE, FULL, RESTART, or TRUNCATE" }}"),
     }
+}
+
+/// The ON or OFF of a PRAGMA, if there is one. sqlite3 takes the other words too.
+fn Parser.switch(mut p: Parser) -> Option<bool> fails { Refused } {
+    let in_parentheses = p.take("(")
+    if !in_parentheses && !p.take("=") { return .None }
+    let word = std.text.ascii_lower_str(p.next().shown(p.sql))
+    let on = (["on", "true", "yes", "1"].any { known => word == known })
+    if !on && !(["off", "false", "no", "0"].any { known => word == known }) { fail p.expected("ON or OFF") }
+    p.at += 1
+    if in_parentheses { p.expect(")")? }
+    .Some(on)
 }
 
 /// The number of `PRAGMA busy_timeout`, if there is one. As in sqlite3, a negative one and one that needs more than 31 bits mean 0.

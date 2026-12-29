@@ -13,6 +13,8 @@ pub struct Known {
     catalog: Catalog,
     inserts: Vec<ReadyInsert>,
     kept: Vec<Kept>,
+    /// Whether the statements follow the foreign keys: see `PRAGMA foreign_keys`.
+    foreign_keys: bool,
 }
 
 /// How to insert into a table, for statements that name the same columns.
@@ -29,7 +31,10 @@ struct ReadyInsert {
 const MOST_INSERTS: u64 = 16
 
 /// Nothing yet. No pager has the version 0.
-pub fn Known.new() -> Known { Known { version: 0, catalog: Catalog.empty(), inserts: [], kept: [] } }
+pub fn Known.new() -> Known { Known { version: 0, catalog: Catalog.empty(), inserts: [], kept: [], foreign_keys: true } }
+
+/// From now on, foreign keys count or do not count. The plans so far were made for the other case.
+pub fn Known.follow_foreign_keys(mut known: Known, yes: bool) { known = Known { foreign_keys: yes, ..Known.new() } }
 
 /// Makes sure that the catalog is right for the next statement.
 fn Known.refresh(mut known: Known, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -37,6 +42,7 @@ fn Known.refresh(mut known: Known, mut pager: Pager) needs { std.sys.Fs } fails 
     known.inserts = []
     known.kept = []
     known.catalog = read_catalog(mut pager)?
+    known.catalog.foreign_keys_count = known.foreign_keys
     known.version = pager.schema_version
 }
 
@@ -96,20 +102,23 @@ fn ReadyInsert.names(ready: ReadyInsert, columns: [Name]) -> bool {
 
 /// Runs it as `run_change` runs a plan.
 pub fn run_plain_insert(mut pager: Pager, mut known: Known, insert: PlainInsert) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let last_rowid = pager.facts.last_rowid
     pager.facts.start_counting()
+    known.inserts[insert.ready].run(mut pager, insert.rows, insert.chosen)?
+}
+
+/// Adds the rows, or none of them. If this fails, the writer stopped in the middle, so it may not be used again. For `Known`, `Pager.undo`
+/// makes sure of that, because it changes the version.
+fn ReadyInsert.run(mut ready: ReadyInsert, mut pager: Pager, rows: Vec<Vec<Value>>, chosen: Option<OnConflict>) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let last_rowid = pager.facts.last_rowid
     pager.start_writing()?
-    // This also changes the version, so a writer that stopped in the middle is not used again.
     errdefer pager.undo()
     let failed: Option<str> = .None
-    let targets = known.inserts[insert.ready].targets.clone()
-    try { known.inserts[insert.ready].writer.insert_rows(mut pager, targets, insert.rows, insert.chosen)? } catch {
+    try { ready.writer.insert_rows(mut pager, ready.targets, rows, chosen)? } catch {
         Broken { reason, action } => failed = .Some(pager.after_broken(reason, action)?),
         e => fail e,
     }
-    let writer = known.inserts[insert.ready].writer
-    if writer.leaves_broken() && insert.rows.len() == 1 && writer.looks_for_parents_first(targets, insert.chosen) { pager.facts.last_rowid = last_rowid }
-    writer.finish()?
+    if ready.writer.leaves_broken() && rows.len() == 1 && ready.writer.looks_for_parents_first(ready.targets, chosen) { pager.facts.last_rowid = last_rowid }
+    ready.writer.finish()?
     failed
 }
 

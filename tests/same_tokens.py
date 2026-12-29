@@ -1,10 +1,11 @@
-"""Compares how this version and the one at the tag block-12a split SQL into tokens and statements, and what they read in it.
+"""Compares how this version and the one at the tag block-14d split SQL into tokens and statements, and what they read in it.
 
 Run from the repository root: python3 -I tests/same_tokens.py
 
 The texts are all public queries, some of them with several statements in one text, and 200,000 broken texts. For each one,
 both versions write down the tokens (see src/sql/same_tokens_tests.blood) and what `bqlite parse` prints: the statements, or
-the error with its place. It exits with 1 at the first difference. It needs git, to get the old version.
+the error with its place. It exits with 1 at the first difference, unless the old version did not support the statement. It needs
+git, to get the old version.
 """
 
 import concurrent.futures
@@ -21,7 +22,7 @@ import compare_parser
 import programs
 from programs import check
 
-OLD = "block-12a"
+OLD = "block-14d"
 BROKEN = 200_000
 
 
@@ -63,6 +64,9 @@ def main():
             old, new = pool.map(lambda copy: answers_of(copy, texts), copies)
     errors = 0
     for text, *before, tokens, read in zip(texts, *old, *new):
+        # What the old version did not support can have a meaning now, but its tokens are the same.
+        if "bqlite does not support" in before[1]:
+            before[1] = read
         check(before == [tokens, read], f"this version reads a text differently than {OLD}", repr(text), *before, tokens, read)
         errors += "error: " in read
     check(0.1 < errors / BROKEN < 0.9, f"{errors} texts gave an error: they do not test much")

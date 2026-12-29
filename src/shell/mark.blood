@@ -1,0 +1,45 @@
+namespace bqlite
+
+// Shows a person where a statement is wrong:
+//
+//   error: line 1, column 10: expected FROM, but found "FORM"
+//     SELECT * FORM people;
+//              ^--- error here
+
+/// How many columns of a long line are shown, and how many of them before the place at most.
+const WIDEST_LINE: u64 = 76
+const MOST_BEFORE: u64 = 50
+
+/// The line of the statement that is wrong, and a mark under the place. `None` if the reason does not begin with a place.
+fn marked_line(sql: str, reason: str) -> Option<str> {
+    let (number, column) = read_place(reason)?
+    let lines = std.text.lines(sql)
+    if number == 0 || number > lines.len() + 1 { return .None }
+    let at = number - 1
+    // An error at the end of the text belongs to the last line that has something in it.
+    let is_after = false
+    while at > 0 && (at >= lines.len() || std.text.trim(lines[at]).is_empty()) { at -= 1; is_after = true }
+    if at >= lines.len() { return .None }
+    let letters = characters(lines[at])
+    let place = if is_after { letters.len() } else { std.num.min(column - 1, letters.len()) }
+
+    // A long line loses its start and its end.
+    let (from, before): (u64, u64) = (place, 0)
+    while from > 0 && before + char_width(letters[from - 1]) <= MOST_BEFORE { from -= 1; before += char_width(letters[from]) }
+    let (to, width): (u64, u64) = (from, 0)
+    while to < letters.len() && width + char_width(letters[to]) <= WIDEST_LINE { width += char_width(letters[to]); to += 1 }
+    // A tab would move the mark.
+    let shown = text_from([if letter < 32 { 32 } else { letter } for letter in letters.view_of()[from..to]])
+    let mark = if before < 25 { "${std.text.repeat(" ", before)}^--- error here" } else { "${std.text.repeat(" ", before - 14)}error here ---^" }
+    .Some("  $shown\n  $mark")
+}
+
+/// The numbers of `line 2, column 5: `. See `place_of`.
+fn read_place(reason: str) -> Option<(u64, u64)> {
+    if !reason.starts_with("line ") { return .None }
+    let rest = reason[5..]
+    let comma = rest.find(", column ") ?? return .None
+    let after = rest[comma + 9..]
+    let colon = after.find(": ") ?? return .None
+    .Some((std.num.parse_u64(rest[..comma]) ?? return .None, std.num.parse_u64(after[..colon]) ?? return .None))
+}

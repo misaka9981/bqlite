@@ -1,0 +1,131 @@
+namespace bqlite
+
+// The sessions of a shell. Each one is like another person with the same file: it has its own transaction.
+
+struct Session {
+    number: u64,
+    pager: Pager,
+    /// The BEGIN that came, as long as no statement came after it. As in sqlite3, a transaction starts to read with its first statement.
+    begun: Option<BeginMode>,
+    known: Known,
+}
+
+/// With the variable BQLITE_TEST_WAITING, fewer entries of indexes may wait. With BQLITE_TEST_LOG, the log starts again after fewer
+/// frames. Both may change no answer.
+fn open_database(path: str) -> Database needs { std.sys.Env } {
+    let database = Database.new(path)
+    database.most_waiting = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_WAITING") ?? "") ?? database.most_waiting
+    database.many_frames = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_LOG") ?? "") ?? database.many_frames
+    database
+}
+
+fn Session.new(number: u64, move pager: Pager) -> Session needs { std.sys.Clock, std.sys.Random } {
+    pager.facts = new_facts()
+    Session { number, pager, begun: .None, known: Known.new() }
+}
+
+fn Session.close(move session: Session) needs { std.sys.Fs } {
+    let Session { pager, .. } = move session
+    pager.close()
+}
+
+fn Session.in_transaction(session: Session) -> bool { session.begun.is_some() || session.pager.in_transaction() }
+
+/// Each session gets other numbers from `random()`. Without the random bytes of the system, the time must do.
+fn new_facts() -> SessionFacts needs { std.sys.Clock, std.sys.Random } {
+    let seed = try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) } catch { std.os.Errno { .. } => std.sys.Clock.wall().ns.cast_unsigned() }
+    SessionFacts.new(seed)
+}
+
+/// The next statements belong to this session. If there is none with this number, this opens the file once more for it.
+fn Shell.go_to_session(mut shell: Shell, number: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if number == shell.session.number { return }
+    for i in 0..shell.others.len_linear() { if shell.others[i].number == number { std.mem.swap(mut shell.session, mut shell.others[i]); return } }
+    let session = Session.new(number, shell.database.open_session(number)?)
+    shell.others.push_linear(std.mem.replace(mut shell.session, session))
+}
+
+/// The lines of `.sessions`.
+fn Shell.describe_sessions(shell: Shell) -> str {
+    let lines: Vec<(u64, str)> = [(shell.session.number, "* ${shell.session.number}: ${shell.session.description()}\n")]
+    for i in 0..shell.others.len_linear() { lines.push((shell.others[i].number, "  ${shell.others[i].number}: ${shell.others[i].description()}\n")) }
+    lines.sort_by { a, b => a.0.cmp(b.0) }
+    std.text.join([line.1.clone() for line in lines], "")
+}
+
+fn Session.description(session: Session) -> str {
+    let pager = session.pager
+    if session.begun is .Some(mode) { return "${Statement.Begin(mode)}, and nothing after it yet" }
+    if !pager.in_transaction() {
+        let .Some(saw) = pager.saw else { return "no transaction" }
+        let made = if pager.made is .Some(commit) { "made commit $commit. Its sync saved ${pager.together}" } else { "made no commit" }
+        return "no transaction. The last one saw commit $saw and $made"
+    }
+    let kind = if pager.concurrent { "BEGIN CONCURRENT" } else { "BEGIN" }
+    let sees = if pager.has_log() { ", sees the file as of commit ${pager.wal.now.commits}" } else { "" }
+    let changed = if pager.lock != .Reserved { "changed nothing" } else if pager.concurrent { "row changes: ${pager.changes.len()}" } else { "keeps other writers away" }
+    "$kind$sees, $changed"
+}
+
+// --- A file that does not exist yet ---
+//
+// A typing mistake in the name of a file must not leave a new file behind. So until a statement writes, the shell works on an empty
+// database in a temporary file that has no name any more.
+
+/// Whether a database could be made at this path: there is nothing, or a file without a single byte.
+fn is_missing(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.stat(path)?.len == 0 } catch { std.sys.IoError { kind: .NotFound, .. } => true, _ => ? }
+}
+
+/// Why there is no database at this path. If the file is in use, or something else is in the way, the first statement waits or says so.
+fn why_no_database(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { let _ = read_header(path)?; .None } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .None,
+        std.sys.IoError { kind, .. } => .Some("cannot read $path: $kind"),
+        Refused { .. } => .None,
+        reason => .Some("$path is not a SQLite database: $reason"),
+    }
+}
+
+/// An empty database that nobody else can find.
+fn open_nothing() -> Pager needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(8) ?? [0, 0, 0, 0, 0, 0, 0, 0]
+    let path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "bqlite-empty-${std.bytes.load_u64_le(bytes, 0)}")
+    let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    defer { std.sys.Fs.remove(path) ?? () }
+    std.sys.Fs.write_all(file, first_page().view_of())?
+    Pager.open(path)?
+}
+
+/// A shell for a file that does not exist yet.
+fn Shell.without_file(move database: Database, joins: TestJoins) -> Shell needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    errdefer database.close()
+    let pager = open_nothing()?
+    let shell = Shell.new(move database, Session.new(1, move pager), joins)
+    shell.missing = true
+    shell
+}
+
+/// Opens the file if somebody else made it by now.
+fn Shell.look_for_file(mut shell: Shell) needs { std.sys.Fs } fails { std.sys.IoError } { if shell.missing && !is_missing(shell.path)? { shell.open_file()? } }
+
+/// Makes the file, because the next statement writes.
+fn Shell.make_file(mut shell: Shell) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // If the file exists now, somebody else was faster.
+    let problem = try { create("", shell.path)?; "" } catch { std.sys.IoError { kind, .. } => if kind == .Exists { "" } else { "$kind" }, _ => ? }
+    if !problem.is_empty() { fail Refused { reason: "cannot create ${shell.path}: $problem" } }
+    shell.open_file()?
+}
+
+/// Goes on with the real file. A BEGIN that came before still counts.
+fn Shell.open_file(mut shell: Shell) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pager = shell.database.open_session(shell.session.number)?
+    pager.busy_timeout = shell.session.pager.busy_timeout
+    pager.facts = shell.session.pager.facts.clone()
+    if shell.session.pager.in_transaction() { shell.session.begun = .Some(.Deferred) }
+    std.mem.replace(mut shell.session.pager, move pager).close()
+    let follows = shell.session.known.foreign_keys
+    shell.session.known.follow_foreign_keys(follows)
+    shell.missing = false
+}

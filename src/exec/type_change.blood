@@ -172,6 +172,19 @@ fn reads_another(text: str) -> Refused {
     Refused { reason: "$text: sqlite3 opens this file too, and it knows an enum only as numbers, so it would find something else here. Compare the column with labels in quotes, without CAST or a function that needs the label" }
 }
 
+/// The other way around, for `.dump`: the CREATE statement of a stored table or index with labels instead of their numbers. Whoever runs it
+/// gets the stored text again.
+fn Catalog.sql_with_labels(catalog: Catalog, listed: Listed) -> str fails { Refused } {
+    if catalog.types.is_empty() || listed.kind != "table" && listed.kind != "index" { return listed.sql.clone() }
+    let schema = catalog.open(listed.table)?.schema
+    if schema.types.is_empty() { return listed.sql.clone() }
+    // No formula of a stored table has the time in it.
+    let p = Planner.new(catalog, std.time.Timestamp { ns: 0 })
+    p.finds_labels = true
+    if listed.kind == "table" { let _ = p.conditions_of(schema, false)? } else if parsed_index(listed.sql)?.where is .Some(where) { let _ = p.condition_of(schema, where, false)? }
+    edited(listed.sql, [Edit { from: found.0, to: next_token(listed.sql, found.0).to, text: quoted(found.1, "'") } for found in p.labels])
+}
+
 struct Edit { from: u64, to: u64, text: str }
 
 /// Replaces a label in quotes by its number. The number may not grow together with a word next to it, as in `'small'AND`.
