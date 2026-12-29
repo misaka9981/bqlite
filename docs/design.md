@@ -982,6 +982,7 @@ bqlite restore ./archive shop-new.db --time '2026-12-30 14:59:00'     the state 
 | 16a | `PRAGMA integrity_check`: is the whole file right |
 | 16b | A backup of one state while others write, and logs that nobody can mix up |
 | 16c | A copy of every commit in a folder, and restoring any of them |
+| 16d | An archive that does not grow for ever: new full copies, removing old files, `verify` |
 
 - **A copy that nobody checked is no backup.** So the check comes first, and backup and restore use it.
 - **The log already has every commit** as whole pages, in order, with checksums. To keep a copy of it is to keep the history.
@@ -1010,3 +1011,26 @@ index:   'rain', 7       'sun', 9          has:          hash(rain, 7) + hash(su
 - **Measured:** 1,000,000 rows with 2 indexes take 0.24 seconds, and 1.9 seconds in sqlite3. Reading and copying pages takes most of it.
 - **sqlite3 judges the verdict.** In about 3% of the damaged files the two disagree on purpose. `tests/compare_check.py` lists each reason and counts it. For example, with a view in the file, sqlite3 can skip the free pages.
 - **Not covered:** the rules of domains and enums are not in the `CREATE TABLE`, so neither program checks them here. Damaged SQL of a view or a trigger is not reported. Pages that the session has in its memory are not read from the disk again.
+
+### 16b: .backup, and the salts of a log
+
+```text
+monday.db-unfinished-1    all pages of one snapshot, sync, check of 16a
+monday.db                 a second name (hard link) for the same file: the system refuses it if the name exists
+                          remove the first name, sync the folder, and only then say that it is done
+```
+
+| File | Owns |
+|---|---|
+| `src/exec/backup.blood` | The copy, and its way from the first name to the last one |
+| `src/storage/wal_index.blood`, `Salts` | Which log a frame belongs to |
+| `tests/compare_backup.py` | Backups beside eight writers and sqlite3, damaged sources, 100 kills |
+
+- **The backup is an ordinary reader.** With a log, it stops nobody. But the log cannot start again before all pages are copied, so it grows for that long. The sync and the check come after that, without the lock. With a journal, commits wait for the copying.
+- **A page comes from the log if the snapshot finds it there, and from the file otherwise.** A checkpoint may write into the file meanwhile, but only pages that this snapshot finds in the log. So 1 MB can be read at once, and the pages from the log go over it. The cache is not used.
+- **`rename` would overwrite, and `link` does not.** That is why the file has two names for a moment.
+- **The copy keeps the journal mode of the source**, as in sqlite3. So a program that opens it makes a log beside it.
+- **No `.restore`.** In sqlite3 it overwrites the open database. Here a backup is a database: open it or copy it.
+- **Two random salts for each new log.** When a log starts again, the first one grows by 1 and the second one is random. Until now they began at 0. If a log was deleted and another one began, both could have the same salts, and frames of the old log could fit into the new one.
+- **Measured:** 1,000,000 rows with 2 indexes take 0.28 seconds with the check, and 2.2 seconds in sqlite3. A file of 358 MB needs 28 MB of log while eight sessions write. The memory stays at 8 MB.
+- **Not covered:** a file system without hard links refuses the backup, but only after the copy. A killed backup leaves its unfinished file, and nobody removes it.

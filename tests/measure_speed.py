@@ -138,14 +138,16 @@ WORKLOADS = {
     "tree": ("a recursive query walks a tree of 100,000 rows", TREE, lambda: "WITH RECURSIVE below(id, depth) AS (SELECT 0, 0 UNION ALL SELECT staff.id, depth + 1 FROM below JOIN staff ON boss = below.id) SELECT count(*), sum(id), max(depth) FROM below;\n"),
     "view": ("find 20,000 values by index through a view", TREE, finds_in_view),
     "check": ("integrity_check of 1,000,000 rows with 2 indexes", CHECKED, lambda: "PRAGMA integrity_check;\n"),
+    # bqlite also checks the copy, so sqlite3 must do that too. Its sync is weaker: see FULL_SYNC.
+    "backup": ("back up 1,000,000 rows with 2 indexes, and check", CHECKED, lambda: ".backup copy.db\n"),
 }
 
 
-def run(command, script, output):
-    """Runs the script and returns its time in milliseconds."""
+def run(command, script, output, folder=None):
+    """Runs the script in the folder and returns its time in milliseconds."""
     with script.open() as given, output.open("wb") as answers:
         start = time.perf_counter()
-        done = subprocess.run(command, stdin=given, stdout=answers, stderr=subprocess.PIPE)
+        done = subprocess.run(command, stdin=given, stdout=answers, stderr=subprocess.PIPE, cwd=folder)
         wall = time.perf_counter() - start
     if done.returncode or done.stderr:
         sys.exit(f"{command} failed with status {done.returncode}: {done.stderr[:500]!r}")
@@ -171,7 +173,7 @@ def measure(name, commands, runs, folder, start):
     sql = WORKLOADS[name][2]()
     script, for_sqlite, output, db = (folder / file for file in ("script.sql", "sqlite.sql", "output", "work.db"))
     script.write_text(sql)
-    for_sqlite.write_text(FULL_SYNC + sql if name == "D" else sql)
+    for_sqlite.write_text(FULL_SYNC + sql if name == "D" else sql + ".open copy.db\nPRAGMA integrity_check;\n" if name == "backup" else sql)
     # A workload that also changes something starts with a new copy each time, and both its answers and its rows are checked.
     is_query = "SELECT" in sql or "PRAGMA" in sql
     changes_file = any(word in sql for word in ("INSERT", "UPDATE", "DELETE"))
@@ -185,12 +187,14 @@ def measure(name, commands, runs, folder, start):
                 for old in folder.glob("work.db*"):
                     old.unlink()
                 shutil.copyfile(start, db)
+            copy = folder / "copy.db"
+            copy.unlink(missing_ok=True)
             command = [*commands[program], str(db if changes_file else start)]
             if name == "D" and program == "sqlite3" and os.path.exists(OTHER_SQLITE):
                 command[0] = OTHER_SQLITE
-            times[program].append(run(command, for_sqlite if program == "sqlite3" else script, output))
+            times[program].append(run(command, for_sqlite if program == "sqlite3" else script, output, folder))
             if turn == 0:
-                found = (hashlib.sha256(output.read_bytes()).hexdigest() if is_query else "", rows_of(db) if changes_file else "")
+                found = (hashlib.sha256(output.read_bytes()).hexdigest() if is_query else "", rows_of(db) if changes_file else rows_of(copy) if name == "backup" else "")
                 right = right or found
                 if found != right:
                     sys.exit(f"{name}: {program} does not have the rows or the answers of sqlite3")

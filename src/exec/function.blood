@@ -280,6 +280,7 @@ pub struct SessionFacts {
     last_rowid: i64,
     /// How many rows the running statement changed so far. `None` if it is not one of the three. The functions do not see it yet.
     running: Option<u64>,
+    /// Also for the salts of a new log. The seed comes from the system: see `new_facts`. In tests, it is the number of the session.
     random: std.rand.Rng,
     /// See `Match.value`.
     word_queries: Vec<KnownWordQuery>,

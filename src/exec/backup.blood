@@ -1,0 +1,132 @@
+namespace bqlite
+
+// `.backup FILE`: a copy of the last commit, while others go on writing.
+//
+//   1  monday.db-unfinished-1    gets all pages of one snapshot, and a sync
+//   2                            the check of PRAGMA integrity_check reads all of it
+//   3  monday.db                 is a second name of the same file. The system refuses that if the name exists
+//   4                            the first name goes, and a sync of the folder makes this safe
+//
+// So whenever this stops, there is no monday.db, or a complete one that was checked. A killed program can leave an unfinished file, and
+// the next backup takes the next number. That one never writes into it, because it could belong to a backup that still runs.
+//
+// The copy is an ordinary reader. With a log, it stops no writer, but the log cannot start again before all pages are copied: see
+// checkpoint.blood. With a journal, commits wait for that.
+
+/// How many bytes one step copies. One long read is much faster than one for each page.
+const COPY_STEP: u64 = 1048576
+
+/// A backup that is done. `unchecked` is what bqlite does not understand in it, as in `CheckResult`.
+pub struct Backup { pub pages: u32, pub bytes: u64, pub unchecked: Option<str> }
+
+/// Copies the database into a new file. Fails if something with that name exists, or if the copy is damaged. Then there is no new file.
+pub fn Pager.back_up(mut p: Pager, to: str) -> Backup needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
+    check_free_name(to)?
+    p.begin()?
+    defer p.rollback()
+    let (file, unfinished) = open_unfinished(to, p.permissions()?)?
+    defer std.sys.Fs.close_quiet(move file)
+    let has_name = false
+    // Nobody can do more about a file that cannot be removed.
+    defer { if !has_name { std.sys.Fs.remove(unfinished) ?? () } }
+
+    let backup = Backup { pages: p.header.page_count, bytes: p.header.page_count.to_u64() * p.header.page_size.to_u64(), unchecked: .None }
+    p.copy_pages(file, unfinished)?
+    // From here on, the log can start again.
+    p.rollback()
+    try { std.sys.Fs.sync(file, .Stable)? } catch { e => fail cannot_write(unfinished, e) }
+
+    let found = try { check_alone(unfinished)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "there is no backup, because $unfinished cannot be read again: $kind" }, _ => ? }
+    if !found.problems.is_empty() {
+        let more = if found.problems.len() > 1 { " This is the first of ${found.problems.len()} problems." } else { "" }
+        fail Refused { reason: "the database is damaged, so there is no backup: ${found.problems[0]}.$more To see all, run: PRAGMA integrity_check;" }
+    }
+    backup.unchecked = found.unchecked
+
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(unfinished), std.path.OsPath.from_str(to))? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail name_is_taken(to),
+        std.sys.IoError { kind, .. } => fail Refused { reason: "the backup cannot get the name $to: $kind. This needs a folder where a file can have two names (hard links). Some USB sticks and network folders have none." },
+    }
+    has_name = true
+    std.sys.Fs.remove(unfinished) ?? ()
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(to) ?? "."))? } catch {
+        e => fail Refused { reason: "$to is complete and was checked, but the last sync failed: ${e.kind}. A power loss could still remove it." },
+    }
+    backup
+}
+
+/// Refuses a name that exists, or that belongs to another database.
+fn check_free_name(to: str) needs { std.sys.Fs } fails { Refused } {
+    let folder = std.path.parent(to) ?? ""
+    if !folder.is_empty() && !is_there(folder)? { fail Refused { reason: "there is no folder $folder for the backup" } }
+    for end in ["-journal", "-wal", "-shm"] {
+        // sqlite3 and bqlite would take it for their own file, and delete it. macOS does not see the case of letters.
+        if std.text.ascii_lower_str(to).ends_with(end) { fail Refused { reason: "a file whose name ends with $end belongs to the database before it. Choose another name for the backup." } }
+    }
+    if is_there(to)? { fail name_is_taken(to) }
+    // They would count as a part of the backup.
+    for beside in ["$to-journal", "$to-wal"] { if is_there(beside)? { fail Refused { reason: "$beside is left from another database with this name. Choose another name for the backup, or move that file away first." } } }
+}
+
+/// Whether anything has this name, also a link to nothing.
+fn is_there(path: str) -> bool needs { std.sys.Fs } fails { Refused } { try { std.sys.Fs.exists(path)? } catch { e => fail Refused { reason: "there is no backup, because nobody can see whether $path exists: ${e.kind}" } } }
+
+fn name_is_taken(to: str) -> Refused { Refused { reason: "$to exists already, and it was not changed. Choose another name for the backup, or move that file away first." } }
+
+fn cannot_write(path: str, error: std.sys.IoError) -> Refused { Refused { reason: "there is no backup, because $path cannot be written: ${error.kind}" } }
+
+/// Whoever may not read the database may not read its backup either.
+fn Pager.permissions(p: Pager) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_fd(p.file)?.mode.to_u32() & 0o777 }
+
+/// Makes a new file beside `to`, and returns it with its name.
+fn open_unfinished(to: str, permissions: u32) -> (std.os.Fd, str) needs { std.sys.Fs } fails { Refused } {
+    let number: u64 = 1
+    loop {
+        let path = "$to-unfinished-$number"
+        try { return (std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, permissions)?, path) } catch {
+            std.sys.IoError { kind: .Exists, .. } => number += 1,
+            e => fail cannot_write(path, e),
+        }
+    }
+}
+
+/// Writes all pages of the snapshot into a file. They do not go through the cache, so the pages there stay.
+fn Pager.copy_pages(p: Pager, file: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let count = (COPY_STEP / p.header.page_size.to_u64()).to_u32()
+    let bytes = std.bytes.Bytes.with_capacity(COPY_STEP)
+    let first: u32 = 1
+    while first <= p.header.page_count {
+        let next = first + std.num.min(count, p.header.page_count - first + 1)
+        p.read_pages(first, next, mut bytes)?
+        try { let _ = std.sys.Fs.write_at(file, p.place_of(first), bytes)? } catch { e => fail cannot_write(path, e) }
+        first = next
+    }
+}
+
+/// Reads the pages from `first` until before `end`, as the transaction sees them. A page that is nowhere becomes zeros, as in sqlite3:
+/// this can be right for a free page or the page with the lock bytes, and otherwise the check finds it.
+fn Pager.read_pages(p: Pager, first: u32, end: u32, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = p.header.page_size.to_u64()
+    into.clear()
+    // A checkpoint can write into the file now, but only pages that this transaction finds in the log. Those are replaced below.
+    let _ = std.sys.Fs.read_at(p.file, p.place_of(first), (end - first).to_u64() * size, mut into)?
+    into.resize((end - first).to_u64() * size, 0)
+    let page = std.bytes.Bytes.with_capacity(size)
+    for number in first..end {
+        if !p.wal.has_page(number) { continue }
+        page.clear()
+        if p.wal.read_page(number, size, mut page)? != size { fail std.sys.io(.UnexpectedEof, p.wal.path) }
+        into.copy_from_slice((number - first).to_u64() * size, page.view_of(), 0, size)
+    }
+}
+
+/// Checks a database file that nobody else uses. So this takes no lock, and it makes no log beside the file, also if the header asks for one.
+fn check_alone(path: str) -> CheckResult needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let common = Common.new()
+    defer common.release()
+    let copy = open_as(path, .Read, 1, common)?
+    defer copy.close()
+    copy.lock = .Shared
+    copy.read_state()?
+    run_check(mut copy, CheckFile { quick: false, only: .None, most: .None })?
+}

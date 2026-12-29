@@ -22,9 +22,8 @@ priv fn write_in_rounds(concurrent: bool, mut answers: u64) -> u64 needs { std.s
     defer two.kill()
     let three = database.open_session(3)?
     defer three.kill()
-    // Opens the log, so that its salt is known.
-    let _ = rows_now(mut one, READ_COUNTERS)?
-    let salt = one.wal.index()?.salt()?
+    // The first salt after the first round. Each new start adds 1 to it.
+    let salt: Option<u32> = .None
     for _ in 0..3 {
         if one.in_transaction() { one.append_in_turn()? } else { append_counters(mut one, 1, true)? }
         append_counters(mut two, 2, true)?
@@ -48,8 +47,9 @@ priv fn write_in_rounds(concurrent: bool, mut answers: u64) -> u64 needs { std.s
         }
         three.wait_for_answer()?
         answers += 1
+        if salt.is_none() { salt = .Some(one.wal.index()?.salts()?.one) }
     }
-    (one.wal.index()?.salt()? - salt).to_u64()
+    one.wal.index()?.salts()?.one.wrapping_sub(salt ?? 0).to_u64()
 }
 
 test "a power loss around a log that starts again under a group loses no commit that was answered" {

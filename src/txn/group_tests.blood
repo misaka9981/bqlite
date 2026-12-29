@@ -363,7 +363,7 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
         let stranger = Pager.open(SCHOOL)?
         defer stranger.kill()
         let _ = rows_now(mut stranger, READ_COUNTERS)?
-        let salt = stranger.wal.index()?.salt()?
+        let salts = stranger.wal.index()?.salts()?
         let faults = seed % 2 == 0
         let next_fault: u64 = 1
         for _ in 0..80 {
@@ -402,12 +402,13 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
                     }
                 }
             }
-            let new_salt = stranger.wal.index()?.salt()?
-            if short_log && new_salt != salt {
+            let new_salts = stranger.wal.index()?.salts()?
+            // The first commit gives a new log its salts. That is no new start.
+            if short_log && salts != NO_FRAMES.salts && new_salts != salts {
                 happened.restarts += 1
                 if (e.members.any { m => m.stage == .Changed }) { happened.restarts_beside_open += 1 }
             }
-            salt = new_salt
+            salts = new_salts
         }
     }
     // All of them are killed. The power fails too, and `seed` chooses what of the unsynced bytes reaches the disk.

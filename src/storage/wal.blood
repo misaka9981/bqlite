@@ -34,10 +34,10 @@ pub linear struct Wal {
     mark: Option<u64>,
     /// Whether this transaction has the write lock: its own, or that of the group while it is its turn.
     writes: bool,
-    /// Which frame has the newest version of a page, among the first `known` frames of the log with this salt.
+    /// Which frame has the newest version of a page, among the first `known` frames of the log with these salts.
     newest: Map<u32, u64>,
     known: u64,
-    known_salt: u32,
+    known_salts: Salts,
     /// Up to this state, the log is known to survive a power loss. The same for its name in the folder.
     safe: Snapshot,
     name_is_safe: bool,
@@ -57,7 +57,7 @@ const TRIES: u64 = 1000
 /// SQLite makes a checkpoint after a commit when the log has this many frames.
 const MANY_FRAMES: u64 = 1000
 
-const NO_FRAMES: Snapshot = Snapshot { commits: 0, high_byte_first: false, page_size: 0, frames: 0, page_count: 0, sum: Sum { one: 0, two: 0 }, salt_1: 0, salt_2: 0 }
+const NO_FRAMES: Snapshot = Snapshot { commits: 0, high_byte_first: false, page_size: 0, frames: 0, page_count: 0, sum: Sum { one: 0, two: 0 }, salts: Salts { one: 0, two: 0 } }
 
 /// For a database without a log until now. `path` is the path of the database.
 pub fn Wal.new(path: str, folder: str) -> Wal {
@@ -73,7 +73,7 @@ pub fn Wal.new(path: str, folder: str) -> Wal {
         writes: false,
         newest: Map.new(),
         known: 0,
-        known_salt: 0,
+        known_salts: NO_FRAMES.salts,
         safe: NO_FRAMES,
         name_is_safe: false,
         many: MANY_FRAMES,
@@ -89,7 +89,8 @@ pub fn Wal.open(mut w: Wal, page_size: u32) needs { std.sys.Fs } fails { std.sys
     errdefer std.sys.Fs.close_quiet(move file)
     let index = WalIndex.open(w.index_path)?
     w.page_size = page_size
-    w.known = 0
+    // The pages of another log, which this session deleted.
+    w.forget_pages()
     w.safe = NO_FRAMES
     w.name_is_safe = false
     close_files(std.mem.replace(mut w.file, .Some(move file)), std.mem.replace(mut w.index, .Some(move index)))
@@ -126,6 +127,7 @@ fn Wal.index(w: Wal) -> view WalIndex from { w } fails { std.sys.IoError } {
 /// Starts a transaction with the newest commit. Commits after it do not change what this transaction sees.
 /// Fails with `WouldBlock` if another program is in the way for longer than a moment. Then the caller can wait and try again.
 pub fn Wal.start_reading(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.mark is .None {
+    errdefer w.stop_reading()
     for _ in 0..TRIES { if w.try_reading(true)? { return w.learn_pages()? } }
     fail std.sys.io(.WouldBlock, w.path)
 }
@@ -157,7 +159,7 @@ fn Wal.read_same(mut w: Wal, most: Patience) -> bool needs { std.sys.Fs } fails 
     defer { if w.index is .Some(index) { index.unlock(CHECKPOINT_LOCK, 1) } }
     let index = w.index()?
     let .Some(mark) = index.take_mark(old.frames)? else { return false }
-    if index.salt()? != old.salt_1 || index.number(TRIED)?.to_u64() > old.frames {
+    if index.salts()? != old.salts || index.number(TRIED)?.to_u64() > old.frames {
         index.unlock(READ_LOCKS + mark, 1)
         return false
     }
@@ -187,8 +189,8 @@ fn Wal.try_reading(mut w: Wal, can_skip_log: bool) -> bool needs { std.sys.Fs } 
 /// Reads from the index which pages the frames of this snapshot have. Only the frames since the last time are new.
 fn Wal.learn_pages(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
     if w.mark == .Some(0) { return }
-    if w.known_salt != w.now.salt_1 || w.known > w.now.frames { w.forget_pages() }
-    w.known_salt = w.now.salt_1
+    if w.known_salts != w.now.salts || w.known > w.now.frames { w.forget_pages() }
+    w.known_salts = w.now.salts
     for number in w.index()?.page_numbers(w.known, w.now.frames)? {
         w.newest.insert(number, w.known)
         w.known += 1
@@ -268,8 +270,7 @@ fn Wal.read_frames(w: Wal, mut numbers: Vec<u32>) -> Snapshot needs { std.sys.Fs
         // The last bit of the magic number is the byte order of the sums.
         high_byte_first: magic & 1 == 1,
         page_size: std.bytes.load_u32_be(start, 8),
-        salt_1: std.bytes.load_u32_be(start, 16),
-        salt_2: std.bytes.load_u32_be(start, 20),
+        salts: salts_at(start, 16),
         ..NO_FRAMES
     }
     now.sum = now.sum.add(start.view_of()[..24], now.high_byte_first)
@@ -283,7 +284,7 @@ fn Wal.read_frames(w: Wal, mut numbers: Vec<u32>) -> Snapshot needs { std.sys.Fs
     loop {
         frame.clear()
         let read = std.sys.Fs.read_at(w.log()?, w.place_of(numbers.len()), size, mut frame)?
-        if read < size || std.bytes.load_u32_be(frame, 0) == 0 || std.bytes.load_u32_be(frame, 8) != now.salt_1 || std.bytes.load_u32_be(frame, 12) != now.salt_2 { break }
+        if read < size || std.bytes.load_u32_be(frame, 0) == 0 || salts_at(frame, 8) != now.salts { break }
         sum = sum.add_frame(frame, now.high_byte_first)
         if sum != sum_at(frame, 16) { break }
         numbers.push(std.bytes.load_u32_be(frame, 0))
@@ -330,11 +331,11 @@ fn Wal.read_unpublished(mut w: Wal, newest: Snapshot) needs { std.sys.Fs } fails
 
 // A commit has four steps: `make_room`, `append`, `sync`, and `publish`. If one fails, `take_back` must follow.
 
-/// Makes the log ready for new frames behind `now`.
-pub fn Wal.make_room(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.writes {
+/// Makes the log ready for new frames behind `now`. `random` gives the salts of a log that starts.
+pub fn Wal.make_room(mut w: Wal, mut random: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.writes {
     // Everything is in the database file, so the log can start again, if nobody else still reads it.
-    if w.mark == .Some(0) { w.start_again()? }
-    if w.now.frames == 0 { w.write_header()? }
+    if w.mark == .Some(0) { w.start_again(mut random)? }
+    if w.now.frames == 0 { w.write_header(mut random)? }
 }
 
 /// The most bytes by which `grow` makes the log longer than needed.
@@ -359,8 +360,8 @@ pub fn Wal.append(mut w: Wal, pages: Map<u32, Page>, page_count: u32) needs { st
             frame.put_u32_be(0, numbers[i])
             // This number is what makes the frames a commit.
             frame.put_u32_be(4, if i + 1 == numbers.len() { page_count } else { 0 })
-            frame.put_u32_be(8, next.salt_1)
-            frame.put_u32_be(12, next.salt_2)
+            frame.put_u32_be(8, next.salts.one)
+            frame.put_u32_be(12, next.salts.two)
             frame.push_bytes(page.bytes)
             next.sum = next.sum.add_frame(frame, next.high_byte_first)
             frame.put_u32_be(16, next.sum.one)
@@ -391,11 +392,11 @@ pub fn Wal.take_back(mut w: Wal, state: Snapshot) -> bool needs { std.sys.Fs } {
 
 /// Starts the log from its beginning if no reader needs it. In any case, this transaction then reads with the log:
 /// without it, it would not see its own commit.
-fn Wal.start_again(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Wal.start_again(mut w: Wal, mut random: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let others = READ_LOCKS + 1
     if w.now.frames > 0 && w.index()?.lock(others, MARK_COUNT - 1)? {
         defer w.index()?.unlock(others, MARK_COUNT - 1)
-        let _ = w.index()?.start_again(w.now)?
+        w.index()?.start_again(w.now, mut random)?
         // Frames that are used again stay, because a file that has its size already is faster. The rest goes, as with
         // `PRAGMA journal_size_limit` of sqlite3. If that fails, the file is only longer than it must be.
         let most = w.place_of(2 * w.many)
@@ -413,7 +414,9 @@ fn Wal.read_with_log(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError, R
 }
 
 /// Writes the header of a log without frames.
-fn Wal.write_header(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Wal.write_header(mut w: Wal, mut random: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The index has no salts if it was made from a log without a header: a new one.
+    if w.now.salts == NO_FRAMES.salts { w.now.salts = Salts { one: random_u32(mut random), two: random_u32(mut random) } }
     let old = std.bytes.Bytes.new()
     let starts = if std.sys.Fs.read_at(w.log()?, 0, WAL_HEADER_SIZE, mut old)? == WAL_HEADER_SIZE { std.bytes.load_u32_be(old, 12) } else { 0 }
     let start = std.bytes.Bytes.zeroed(WAL_HEADER_SIZE)
@@ -421,8 +424,8 @@ fn Wal.write_header(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
     start.put_u32_be(4, WAL_VERSION)
     start.put_u32_be(8, w.page_size)
     start.put_u32_be(12, starts.wrapping_add(1))
-    start.put_u32_be(16, w.now.salt_1)
-    start.put_u32_be(20, w.now.salt_2)
+    start.put_u32_be(16, w.now.salts.one)
+    start.put_u32_be(20, w.now.salts.two)
     let sum = Sum { one: 0, two: 0 }.add(start.view_of()[..24], false)
     start.put_u32_be(24, sum.one)
     start.put_u32_be(28, sum.two)

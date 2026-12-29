@@ -173,7 +173,7 @@ fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { s
 
 /// Prints a row for each problem in the file, or one with `ok`.
 fn Shell.check_file(mut shell: Shell, check: CheckFile) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    let found = run_check(mut shell.session.pager, check, std.sys.Clock.wall())?
+    let found = run_check(mut shell.session.pager, check)?
     if found.problems.is_empty() && found.unchecked.is_none() { found.problems.push("ok") }
     shell.print_returned([check.name()], [[.Text(problem.clone())] for problem in found.problems])?
     if found.unchecked is .Some(reason) { fail Refused { reason } }

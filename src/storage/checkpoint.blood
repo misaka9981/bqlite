@@ -49,7 +49,7 @@ fn Pager.copy_log(mut p: Pager, mode: CheckpointMode, most: Patience) -> Checkpo
         if !patience.pause() { return CheckpointResult { busy: true, frames: .Some((now.frames, copied)) } }
     }
     if mode == .Restart { return CheckpointResult { busy: false, frames: .Some((now.frames, copied)) } }
-    let _ = p.wal.index()?.start_again(now)?
+    p.wal.index()?.start_again(now, mut p.facts.random)?
     std.sys.Fs.truncate(p.wal.log()?, 0)?
     CheckpointResult { busy: false, frames: .Some((0, 0)) }
 }
@@ -73,7 +73,7 @@ fn Pager.copy_frames(mut p: Pager, now: Snapshot, mut patience: Patience) needs 
     // Since `now` was read, another program can have found that everything is copied, and started the log again. Then the
     // frames that this function wants to copy are gone. From here on nobody can do that, because it needs mark 0.
     // SQLite did not look again until 2026, and could lose a commit: https://sqlite.org/wal.html, "The WAL-Reset Bug".
-    if p.wal.index()?.salt()? != now.salt_1 { return }
+    if p.wal.index()?.salts()? != now.salts { return }
 
     p.wal.index()?.set_number(TRIED, end.to_u32())?
     // Another program can have stopped between writing a commit and its sync. If the power fails now, that commit

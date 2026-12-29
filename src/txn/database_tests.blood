@@ -542,7 +542,7 @@ test "the commits of a deleted log are not mixed with those of the next log" {
 
 /// The problems that a check of the whole file finds.
 priv fn problems_of(mut p: Pager) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let found = run_check(mut p, CheckFile { quick: false, only: .None, most: .None }, std.sys.Clock.wall())?
+    let found = run_check(mut p, CheckFile { quick: false, only: .None, most: .None })?
     assert found.unchecked.is_none()
     found.problems
 }

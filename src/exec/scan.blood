@@ -91,6 +91,8 @@ fn Index.fill_row(index: Index, schema: Schema, move entry: Vec<Value>, mut row:
 
 // --- In a table ---
 
+/// The start of a scan. It is apart from `next_scanned`, which has to stay small.
+@inline(never)
 fn table_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> TableScan needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let ranges = access.rowid_ranges(outer, mut pager, mut queries)?
     if access.direction == .Forward { ranges.reverse() }

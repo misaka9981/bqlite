@@ -1,0 +1,256 @@
+namespace bqlite
+
+// A backup on the simulated disk: the power goes, a call fails, or somebody else commits, at every step. The database is the one of
+// group_tests.blood: a table of counters, with two commits of session 1 in its log. tests/compare_backup.py uses real files, sqlite3, and
+// programs that are killed.
+
+const MONDAY: str = "/data/monday.db"
+const UNFINISHED: str = "/data/monday.db-unfinished-1"
+
+const COMMITTED: [u64; 2] = [1, 1]
+
+/// Opens the database, with two commits that are only in the log.
+priv fn open_counters(file: Vec<u8>) -> Pager needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    put_back(file)?
+    let db = Pager.open(SCHOOL)?
+    errdefer db.close()
+    for _ in COMMITTED { change_alone(mut db, 1)? }
+    db
+}
+
+/// The counters in a backup, after the check found nothing wrong with it.
+priv fn counters_in(path: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let db = Pager.open(path)?
+    defer db.close()
+    db.begin()?
+    defer db.rollback()
+    let found = run_check(mut db, CheckFile { quick: false, only: .None, most: .None })?
+    assert found.problems.is_empty() && found.unchecked.is_none()
+    run(mut db, READ_COUNTERS)?
+}
+
+/// Why there is no backup, or the empty text if there is one.
+priv fn why_no_backup(mut db: Pager, to: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+    try { let _ = db.back_up(to)?; "" } catch { Refused { reason } => reason, std.sys.IoError { kind, .. } => "$kind" }
+}
+
+test "after a power loss there is no backup, or a complete one, and a backup that was answered is there" {
+    let file = make_counters()
+    let (nothing, unfinished, complete, both, steps): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let done = false
+    while !done {
+        steps += 1
+        for seed in 0..32u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+                {
+                    let db = open_counters(file)?
+                    defer db.kill()
+                    let _ = std.sim.Disk.run(.Cut { at: steps, before: false })?
+                    done = why_no_backup(mut db, MONDAY) == ""
+                }
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                let (has_name, has_rest) = (std.sys.Fs.exists(MONDAY)?, std.sys.Fs.exists(UNFINISHED)?)
+                assert has_name || !done
+                if has_name {
+                    assert counters_in(MONDAY)? == counters_after(COMMITTED)
+                    if has_rest { both += 1 } else { complete += 1 }
+                } else if has_rest { unfinished += 1 } else { nothing += 1 }
+                // Nothing that is left is in the way of the next one, and the database is as it was.
+                let db = Pager.open(SCHOOL)?
+                defer db.close()
+                assert why_no_backup(mut db, MONDAY).contains("exists already") == has_name
+                assert why_no_backup(mut db, "/data/tuesday.db") == ""
+                assert counters_in("/data/tuesday.db")? == counters_after(COMMITTED)
+                assert counters_in(MONDAY)? == counters_after(COMMITTED)
+            }
+        }
+    }
+    dbg("steps: $steps, nothing: $nothing, unfinished: $unfinished, complete: $complete, with both names: $both")
+    assert steps > 5 && nothing > 0 && unfinished > 0 && complete > 32 && both > 0
+}
+
+/// The call number `at` of one kind fails.
+priv layer FailsAt(kind: str, at: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn exists(path: str) -> bool fails { std.sys.IoError } { fail_at(calls, at, kind == "exists")?; std.sys.Fs.exists(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { fail_at(calls, at, kind == "stat")?; std.sys.Fs.stat_fd(fd)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { fail_at(calls, at, kind == "open")?; std.sys.Fs.open(path, how)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail_at(calls, at, kind == "make")?; std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail_at(calls, at, kind == "read")?; std.sys.Fs.read_at(fd, from, len, mut into)? }
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { fail_at(calls, at, kind == "write")?; std.sys.Fs.write_at(fd, from, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { fail_at(calls, at, kind == "sync")?; std.sys.Fs.sync(fd, how)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail_at(calls, at, kind == "link")?; std.sys.Fs.link_os(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { fail_at(calls, at, kind == "remove")?; std.sys.Fs.remove(path)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail_at(calls, at, kind == "sync of the folder")?; std.sys.Fs.sync_dir_os(dir)? }
+    ..
+}
+
+priv fn fail_at(calls: view std.sync.Shared<std.sync.Mutex<u64>>, at: u64, counts: bool) fails { std.sys.IoError } {
+    if counts && std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n += 1; n }) == at { fail std.sys.io(.Denied, "") }
+}
+
+test "when a call fails, nothing of the backup stays, and the next one works" {
+    let file = make_counters()
+    for kind in ["exists", "stat", "open", "make", "read", "write", "sync", "link", "remove", "sync of the folder"] {
+        let at: u64 = 0
+        let failed = true
+        while failed {
+            at += 1
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                let db = open_counters(file)?
+                defer db.close()
+                let reason = provide { FailsAt(kind, at) } { why_no_backup(mut db, MONDAY) }
+                assert !db.in_transaction()
+                let (has_name, has_rest) = (std.sys.Fs.exists(MONDAY)?, std.sys.Fs.exists(UNFINISHED)?)
+                failed = reason != "" || has_rest
+                // A backup is good, also if its first name could not be removed.
+                assert has_rest == (failed && kind == "remove") && (kind != "remove" || reason == "")
+                assert has_name == (!failed || kind == "remove" || kind == "sync of the folder")
+                if kind == "sync of the folder" && failed { assert reason.contains("is complete and was checked, but the last sync failed") }
+                if !has_name { assert why_no_backup(mut db, MONDAY) == "" }
+                assert counters_in(MONDAY)? == counters_after(COMMITTED)
+                // The session holds nothing any more that stops a writer or a checkpoint.
+                let other = Pager.open(SCHOOL)?
+                defer other.close()
+                change_alone(mut other, 2)?
+                assert !other.checkpoint(.Truncate)?.busy
+                assert rows_now(mut db, READ_COUNTERS)? == counters_after([1, 1, 2])
+            }
+        }
+        dbg("$kind: ${at - 1} calls failed")
+        assert at > 1
+    }
+}
+
+test "a full disk leaves no backup" {
+    let file = make_counters()
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
+        let db = open_counters(file)?
+        defer db.close()
+        // Not a byte more than the files have now.
+        let used: u64 = 0
+        for path in [SCHOOL, SCHOOL_LOG, "$SCHOOL-shm"] { used += std.sys.Fs.read(path)?.len() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used })
+        assert why_no_backup(mut db, MONDAY).contains("$UNFINISHED cannot be written")
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert !std.sys.Fs.exists(MONDAY)? && !std.sys.Fs.exists(UNFINISHED)?
+        assert why_no_backup(mut db, MONDAY) == ""
+    }
+}
+
+/// What another session does in the middle of a backup.
+@derive(Copy, Eq, Show)
+priv enum Meanwhile { Commit, CommitAndCopyLog, StartLogAgain, MakeName, LeaveUnfinished }
+
+/// Does it before the call number `at` to the file system. Its own calls go around this layer.
+priv layer Interrupted(database: Database, what: Meanwhile, at: u64): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { act_between(calls, database, what, at); std.sys.Fs.read_at(fd, from, len, mut into)? }
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { act_between(calls, database, what, at); std.sys.Fs.write_at(fd, from, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { act_between(calls, database, what, at); std.sys.Fs.sync(fd, how)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { act_between(calls, database, what, at); std.sys.Fs.link_os(from, to)? }
+    ..
+}
+
+priv fn act_between(calls: view std.sync.Shared<std.sync.Mutex<u64>>, database: Database, what: Meanwhile, at: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n += 1; n })
+    if now != at { return }
+    let _ = try {
+        match what {
+            .MakeName | .LeaveUnfinished => {
+                let file = std.sys.Fs.open(if what == .MakeName { MONDAY } else { UNFINISHED }, .ReadWriteCreateNew)?
+                defer std.sys.Fs.close_quiet(move file)
+                std.sys.Fs.write_all(file, [1, 2, 3])?
+            }
+            _ => {
+                let other = database.open_session(2)?
+                defer other.close()
+                change_alone(mut other, 2)?
+                if what != .Commit { let _ = other.checkpoint(if what == .StartLogAgain { CheckpointMode.Truncate } else { CheckpointMode.Passive })? }
+                change_alone(mut other, 2)?
+            }
+        }
+        true
+    } catch { std.sys.IoError { .. } | Refused { .. } => false }
+}
+
+test "a commit or a checkpoint in the middle of a backup does not change it" {
+    let file = make_counters()
+    for what in [Meanwhile.Commit, .CommitAndCopyLog, .StartLogAgain] {
+        // The backup can begin with everything in the log, or with everything in the file.
+        for copied in [false, true] {
+            let (before, after, not_stopped): (u64, u64, u64) = (0, 0, 0)
+            for at in 1..60u64 {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                    let database = Database.new(SCHOOL)
+                    defer database.close()
+                    open_counters(file)?.kill()
+                    let one = database.open_session(1)?
+                    defer one.close()
+                    if copied { let _ = one.checkpoint(.Passive)? } else { let _ = rows_now(mut one, READ_COUNTERS)? }
+                    provide { Interrupted(database, what, at), std.sys.Clock.Fixed } { assert why_no_backup(mut one, MONDAY) == "" }
+                    let (found, now) = (counters_in(MONDAY)?, rows_now(mut one, READ_COUNTERS)?)
+                    let without = found == counters_after(COMMITTED)
+                    assert without || found == now
+                    if now == counters_after([1, 1, 2, 2]) {
+                        not_stopped += 1
+                        if without { after += 1 } else { before += 1 }
+                    }
+                }
+            }
+            dbg("$what, copied: $copied, commits before the snapshot: $before, after it: $after")
+            // While the backup moves its mark, the other session can find a lock and give up.
+            assert before > 0 && after > 5 && not_stopped > 10
+        }
+    }
+}
+
+/// When the copy is synced, another session starts the log again.
+priv layer StartsLogAtSync(database: Database): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        try {
+            let other = database.open_session(2)?
+            defer other.close()
+            assert !other.checkpoint(.Truncate)?.busy
+        } catch { std.sys.IoError { .. } | Refused { .. } => assert false }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "the log can start again as soon as a backup has copied all pages, before its sync and its check" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let database = Database.new(SCHOOL)
+        defer database.close()
+        open_counters(make_counters())?.kill()
+        let one = database.open_session(1)?
+        defer one.close()
+        assert rows_now(mut one, READ_COUNTERS)? == counters_after(COMMITTED) && std.sys.Fs.read(SCHOOL_LOG)?.len() > 0
+        provide { StartsLogAtSync(database) } { assert why_no_backup(mut one, MONDAY) == "" }
+        assert std.sys.Fs.read(SCHOOL_LOG)?.len() == 0
+        assert counters_in(MONDAY)? == counters_after(COMMITTED)
+    }
+}
+
+test "a name that somebody takes in the middle of a backup is not overwritten" {
+    let file = make_counters()
+    let refused: u64 = 0
+    for what in [Meanwhile.MakeName, .LeaveUnfinished] {
+        for at in 1..60u64 {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+                let database = Database.new(SCHOOL)
+                defer database.close()
+                let one = open_counters(file)?
+                defer one.close()
+                let reason = provide { Interrupted(database, what, at), std.sys.Clock.Fixed } { why_no_backup(mut one, MONDAY) }
+                if reason != "" {
+                    assert what == .MakeName && reason.contains("exists already")
+                    assert std.sys.Fs.read(MONDAY)? == [1, 2, 3] && !std.sys.Fs.exists(UNFINISHED)?
+                    refused += 1
+                } else if what == .LeaveUnfinished { assert counters_in(MONDAY)? == counters_after(COMMITTED) }
+            }
+        }
+    }
+    dbg("the name was taken: $refused times")
+    assert refused > 5
+}

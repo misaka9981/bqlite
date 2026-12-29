@@ -134,15 +134,15 @@ fn Recent.forget(mut recent: Recent) {
 }
 
 /// Whether a state has the same data as the older snapshot of a transaction that is still open. A checkpoint can start the
-/// log again without a commit. Then the log is empty, and the first salt is another one. No commit can hide behind that:
+/// log again without a commit. Then the log is empty, and its salts are others. No commit can hide behind that:
 /// it would have made `commits` larger.
 /// One gap is left. `commits` starts again when a program repairs the index, and a COMMIT in line has no mark that keeps the log.
 /// So if a program is killed inside `write_snapshot` meanwhile, and others then make exactly as many commits and empty the log, this
 /// does not see them.
-/// With the same salt, an empty log is not a later state, but one from before. Numbers alone do not show that, because they
+/// With the same salts, an empty log is not a later state, but one from before. Numbers alone do not show that, because they
 /// start again when a program repairs the index.
 fn Snapshot.has_same_data(now: Snapshot, old: Snapshot) -> bool {
-    now == old || now.frames == 0 && now.commits == old.commits && (old.frames == 0 || now.salt_1 != old.salt_1)
+    now == old || now.frames == 0 && now.commits == old.commits && (old.frames == 0 || now.salts != old.salts)
 }
 
 // --- New rowids ---

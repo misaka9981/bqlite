@@ -265,7 +265,8 @@ def pragmas(folder):
 
 
 def new_salt(folder):
-    """The rules of the format for a log that starts again: the first salt goes up by 1, and all frames of a commit have it."""
+    """The rules of the format for a log that starts again: the first salt goes up by 1, the second one is random, and all frames of a
+    commit have both. A new log has two random ones, so nobody can mistake it for the log that was there before."""
     db = folder / "salt.db"
     start_file(db, 4096)
     session = bqlite_session(db)
@@ -274,10 +275,23 @@ def new_salt(folder):
         session.run("INSERT INTO u VALUES(1); INSERT INTO u VALUES(1);")
         log = beside(db, "-wal").read_bytes()
         check(log[40:48] == log[16:24], "a frame has another salt than its log")
-        salts.append(struct.unpack(">I", log[16:20])[0])
+        salts.append(struct.unpack(">2I", log[16:24]))
         session.run("PRAGMA wal_checkpoint;")
-    check(salts == [salts[0], salts[0] + 1, salts[0] + 2], "the salt does not go up when the log starts again", salts)
-    session.leave()
+    first = [one for one, _ in salts]
+    check(first == [(first[0] + i) % 2**32 for i in range(3)], "the first salt does not go up when the log starts again", salts)
+    # One session removes its log, makes a new one, and must not find the pages of the old one.
+    for turn in range(3):
+        answer = session.run(f"PRAGMA journal_mode = DELETE; PRAGMA journal_mode = WAL; INSERT INTO u VALUES({turn}); SELECT count(*) FROM u;")
+        check(answer == f"delete\nwal\n{7 + turn}\n", "a session cannot make a new log", answer)
+        salts.append(struct.unpack(">2I", beside(db, "-wal").read_bytes()[16:24]))
+    check(session.leave()[1] == 0, "the session did not end well")
+    for _ in range(3):
+        session = bqlite_session(db)
+        session.run("INSERT INTO u VALUES(1);")
+        salts.append(struct.unpack(">2I", beside(db, "-wal").read_bytes()[16:24]))
+        session.leave()
+    # 32 random bits are the same twice in less than one of 10 million runs.
+    check(len({two for _, two in salts}) == 9 and len({one for one, _ in salts}) == 9 and 0 not in sum(salts, ()), "two logs have the same salts", salts)
 
 
 def read_only(folder):

@@ -4,7 +4,7 @@ namespace bqlite
 
 /// What a command does. `Shell.run_command` has one case for each.
 @derive(Copy, Eq)
-enum Dot { Bail, Changes, Dump, Echo, Exit, Headers, Help, Import, Indexes, Mode, Nullvalue, Once, Output, Print, Read, Schema, Separator, Session, Sessions, Stats, Tables, Timer, Width }
+enum Dot { Backup, Bail, Changes, Dump, Echo, Exit, Headers, Help, Import, Indexes, Mode, Nullvalue, Once, Output, Print, Read, Schema, Separator, Session, Sessions, Stats, Tables, Timer, Width }
 
 struct Command {
     name: str,
@@ -16,7 +16,11 @@ struct Command {
     more: str,
 }
 
-const COMMANDS: [Command; 24] = [
+const COMMANDS: [Command; 25] = [
+    Command { name: ".backup", does: .Backup, arguments: "FILE", help: "copy the last commit into a new file, and check it, while others go on writing", more: """
+    FILE must not exist. It gets its name only when it is complete and checked, so a backup that fails leaves no FILE.
+    A backup is a database like any other one. To use it, open it, or copy it to a new name.
+    """ },
     Command { name: ".bail", does: .Bail, arguments: "on|off", help: "stop after the first error", more: "" },
     Command { name: ".changes", does: .Changes, arguments: "on|off", help: "show how many rows each statement changed", more: "" },
     Command { name: ".dump", does: .Dump, arguments: "?OPTIONS? ?TABLE...?", help: "print SQL that makes this database again", more: """
@@ -68,6 +72,7 @@ fn Shell.run_command(mut shell: Shell, line: str) -> bool needs { std.sys.Clock,
     let arguments = words.view_of()[1..]
     shell.look_for_file()?
     match command.does {
+        .Backup => { command.check_count(arguments, 1, 1)?; shell.run_backup(arguments[0])? }
         .Bail => shell.bail = command.switch(arguments)?,
         .Changes => shell.changes = command.switch(arguments)?,
         .Dump => shell.run_dump(DumpOptions.read(command, arguments)?)?,
@@ -160,6 +165,8 @@ fn without_backslashes(text: str) -> str {
 }
 
 fn find_command(name: str) -> Command fails { Refused } {
+    // sqlite3 has it, and overwrites the open database.
+    if name == ".restore" { fail Refused { reason: "bqlite has no .restore, because it never writes over a database. A backup is a database: open it as it is, or copy it to a new name with cp, and open the copy." } }
     for command in COMMANDS { if command.name == name { return command.clone() } }
     let nearest = if nearest_command(name) is .Some(near) { " Did you mean $near?" } else { "" }
     fail Refused { reason: "there is no command $name.$nearest To see all commands, run: .help" }
@@ -209,6 +216,15 @@ fn help(arguments: [str]) -> str fails { Refused } {
 }
 
 // --- Commands with more to do ---
+
+fn Shell.run_backup(mut shell: Shell, to: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    if to.is_empty() { fail Refused { reason: "the name of the backup is empty" } }
+    if shell.missing { fail Refused { reason: "there is no database in ${shell.path} yet, so there is nothing to back up" } }
+    if shell.session.in_transaction() { fail Refused { reason: "a backup cannot run inside a transaction, because it has only what is committed. End the transaction with COMMIT or ROLLBACK first." } }
+    let backup = shell.session.pager.back_up(to)?
+    let checked = if backup.unchecked is .Some(reason) { "All pages were copied, but not everything was checked: $reason" } else { "The check found no problem." }
+    shell.print("$to is a backup of ${shell.path} with ${backup.pages} pages, ${backup.bytes} bytes. $checked\n")?
+}
 
 fn Shell.run_mode(mut shell: Shell, command: Command, arguments: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let format = shell.format

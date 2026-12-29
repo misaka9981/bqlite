@@ -141,8 +141,8 @@ fn WordSearch.scan(words: WordSearch, access: Access, outer: [Value], mut pager:
     WordScan { rows: if inputs.len() == 1 { inputs[0].clone() } else { FoundRows.new(.All, access.direction, move inputs) }, next: .Some(start), last }
 }
 
-/// The next row. This runs for each row that is found, so it is part of the loop there.
-@inline
+/// The next row. It is apart from `next_scanned`, which has to stay small, because all scans of tables run through it.
+@inline(never)
 fn WordScan.next(mut scan: WordScan, mut pager: Pager) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let .Some(from) = scan.next else { return scan.next_best() }
     let found = scan.rows.find(mut pager, from)?

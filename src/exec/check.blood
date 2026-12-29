@@ -89,10 +89,10 @@ struct RowCheck {
 ///
 /// In a concurrent transaction, the rows do not count as read, as long as nothing is wrong. No commit breaks the file, so the answer `ok` is
 /// right in every order of the transactions. But a problem can be a row that the next commit repairs. So then all rows count as read.
-pub fn run_check(mut p: Pager, check: CheckFile, now: std.time.Timestamp) -> CheckResult needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn run_check(mut p: Pager, check: CheckFile) -> CheckResult needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.write_all_waiting()?
     let c = FileCheck { pages: PageCheck.new(mut p, check.most ?? 100)?, unchecked: .None, trees: [], needed: Set.new<str>() }
-    c.check(mut p, check, now)?
+    c.check(mut p, check, std.sys.Clock.wall())?
     let problems = c.pages.problems.list
     if p.concurrent && !problems.is_empty() { for tree in c.trees { p.reads.add(Tree { root: tree.root }.with_keys(), Place { key: [], side: .Before }, Place { key: [], side: .After }) } }
     CheckResult { problems, unchecked: c.unchecked }

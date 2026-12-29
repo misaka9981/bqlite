@@ -78,7 +78,7 @@ pub linear struct Pager {
     /// The number of this session, and what it shares with the other sessions of the file.
     session: u64,
     common: Common,
-    /// What the functions about a session answer, such as `changes()`.
+    /// What the functions about a session answer, such as `changes()`. The numbers of `random()` are also the salts of the log.
     pub facts: SessionFacts,
     /// For how many milliseconds this session waits for a lock that somebody else holds. With 0, it is refused at once.
     pub busy_timeout: u64,
@@ -659,7 +659,7 @@ fn Pager.commit_to_log(mut p: Pager) needs { std.sys.Fs } fails { Refused } {
 fn Pager.make_room(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.waiting.batches.is_empty() {
     // With a log, others see from its index that there is a commit. If each one also counted itself in the header, it would add page 1 to the log.
     if p.header != p.old_header { p.count_change()? }
-    p.wal.make_room()?
+    p.wal.make_room(mut p.facts.random)?
 }
 
 /// Forgets everything that this session knows about the frames of the log, because some of them can be gone: its own ones, or others that

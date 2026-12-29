@@ -230,6 +230,103 @@ test "old frames behind the end of a new log do not count" {
     }
 }
 
+/// Sets the number. The same number gives the same page again.
+priv fn set_number(mut db: Pager, n: i64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    db.begin()?
+    errdefer db.rollback()
+    let _ = run(mut db, "UPDATE numbers SET n = $n")?
+    db.commit()?
+}
+
+/// Another program opens the file. In the shell, each one gets other random numbers from the system: see `new_facts`.
+priv fn open_with_seed(seed: u64) -> Pager needs { std.sys.Fs } fails { std.sys.IoError } {
+    let db = Pager.open(SCHOOL)?
+    db.facts = SessionFacts.new(seed)
+    db
+}
+
+/// The two salts in the header of the log.
+priv fn salts_in_file() -> Salts needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.bytes.Bytes.new()
+    log.push_bytes(std.sys.Fs.read(SCHOOL_LOG)?)
+    salts_at(log, 16)
+}
+
+// The first commit of the new log has the same pages as the first one of the old log. So with the same salts, it would also have the same
+// sums, and the second commit of the old log would fit behind it.
+test "the same commit in a log that starts again does not bring back the old commits behind it" {
+    let file = numbered_file(true, 4096)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put_back(file)?
+        let old_salts = NO_FRAMES.salts
+        for round in 0..3 {
+            {
+                let db = open_with_seed(round)?
+                defer db.kill()
+                if round > 0 { let _ = db.checkpoint(.Passive)? }
+                set_number(mut db, 1)?
+                assert db.wal.now.frames == 3
+            }
+            let salts = salts_in_file()?
+            if round > 0 { assert salts.one == old_salts.one.wrapping_add(1) && salts.two != old_salts.two }
+            old_salts = salts
+            // This program reads the whole log, because no other one has it open.
+            let next = Pager.open(SCHOOL)?
+            defer next.kill()
+            next.begin()?
+            assert run(mut next, "SELECT DISTINCT n FROM numbers")? == ["1"]
+            next.rollback()
+            set_number(mut next, 2)?
+        }
+    }
+}
+
+test "a log that is deleted and made again has other salts, and the frames of the old one do not count in it" {
+    let file = numbered_file(true, 4096)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put_back(file)?
+        let logs: Vec<Vec<u8>> = []
+        let salts: Vec<Salts> = []
+        for seed in 0..2u64 {
+            let db = open_with_seed(seed)?
+            defer db.close()
+            set_number(mut db, 1)?
+            salts.push(salts_in_file()?)
+            if seed == 0 { set_number(mut db, 2)? }
+            logs.push(std.sys.Fs.read(SCHOOL_LOG)?)
+        }
+        assert !std.sys.Fs.exists(SCHOOL_LOG)?
+        assert salts[0].one != salts[1].one && salts[0].two != salts[1].two
+        assert (salts.all { pair => pair.one != 0 && pair.two != 0 })
+        // The new log, and behind it the second commit of the old one.
+        assert logs[1].len() < logs[0].len()
+        let mixed = logs[1].clone()
+        mixed.append_cloned(logs[0].view_of()[logs[1].len()..].to_vec())
+        std.sys.Fs.write(SCHOOL_LOG, mixed)?
+        let db = Pager.open(SCHOOL)?
+        defer db.close()
+        db.begin()?
+        assert run(mut db, "SELECT DISTINCT n FROM numbers")? == ["1"]
+        assert db.wal.now.frames == 3
+    }
+}
+
+test "a session that deletes the log and makes a new one forgets the pages of the old one" {
+    let file = numbered_file(true, 4096)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put_back(file)?
+        let db = Pager.open(SCHOOL)?
+        defer db.close()
+        for n in 1..4i64 {
+            Act.Commit.run(mut db)?
+            assert number_shown(mut db)? == .Some(n)
+            db.use_log(false)?
+            db.use_log(true)?
+            assert number_shown(mut db)? == .Some(n)
+        }
+    }
+}
+
 /// Commits with these faults after `acts`. Returns whether the commit failed. Then the old state must be there,
 /// for the same program, and for the next one after this one crashed.
 priv fn commit_fails(file: Vec<u8>, acts: [Act], faults: std.sim.SimFsFaults) -> bool needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {

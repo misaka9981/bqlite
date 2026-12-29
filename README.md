@@ -75,9 +75,29 @@ $ ./bqlite copy.db ".import --csv people.csv again" ".mode json" "SELECT * FROM 
 ```
 
 - **`.mode`** prints rows as `box`, `table`, `column`, `markdown`, `list`, `csv`, `tabs`, `line`, `json`, `quote`, or `insert TABLE`. The first four keep all rows in memory to find the widths.
+- **`.backup FILE`** copies the database into a new file and checks it. See [below](#backups).
 - **`.dump`** writes SQL that makes the same database again, in `sqlite3` too. With an enum or a domain, only bqlite can run it. bqlite has no triggers and no `AUTOINCREMENT`, so only `sqlite3` can run a dump with one of them.
 - **`.import FILE TABLE`** adds the lines of a CSV file. If there is no such table, the first line has the names of the columns. A line that breaks a rule of the table is reported and left out.
 - **`.read FILE`** runs a file, and says in which line an error is.
+
+### Backups
+
+```text
+$ ./bqlite school.db ".backup monday.db"
+monday.db is a backup of school.db with 2 pages, 8192 bytes. The check found no problem.
+$ ./bqlite school.db ".backup monday.db"
+error: monday.db exists already, and it was not changed. Choose another name for the backup, or move that file away first.
+```
+
+`cp` can copy one half of a file before a commit and the other half after it, and it misses what is only in the log. `.backup` copies the last commit, while other sessions and programs go on writing. With a [write-ahead log](#what-it-can-do), nobody waits, but the log grows until all pages are copied. With a journal, commits wait for that.
+
+The copy is one file. It gets its name only after a sync and a [check](#checking-a-file), so there is a complete `monday.db` or none, also if the power fails. If the database is damaged, there is no backup, and the error says what is wrong. If a table has something that bqlite cannot check, the backup is made and the answer says so. A backup that is killed can leave a file such as `monday.db-unfinished-1`, which you can delete.
+
+To use a backup, open it, or copy it to a new name with `cp`. There is no `.restore`, because bqlite never writes over a database. This line for `crontab -e` makes one each night at 3:00, with the date in its name. It waits up to a minute for others, and the exit status is 1 if there is no backup.
+
+```sh
+0 3 * * * cd "$HOME/school" && ./bqlite school.db "PRAGMA busy_timeout = 60000" ".backup school-$(date +\%F).db"
+```
 
 ## More SQL
 
@@ -282,6 +302,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_rank.py` | Random queries give the `rank`, `bm25`, `highlight`, `snippet`, and order of FTS5. For all scripts, and inside joins, groups, subqueries, views, and `UPDATE`, a second program computes them from the words. The values are the same with an index, without one, with an old one, and after `REINDEX` |
 | `tests/compare_rank_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, sessions that keep numbers about the texts while others change them, and 300 damaged indexes |
 | `tests/compare_check.py` | For 3,000 damaged files, `PRAGMA integrity_check` and `quick_check` of both programs say `ok`, or both do not. The script counts the files where they may disagree, with the reason. One damage for each rule must be found at the right place. While four sessions write, both always say `ok` |
+| `tests/compare_backup.py` | A copy has the bytes that `sqlite3` gives for the same commit, for every page size and also for tables that bqlite cannot read. While eight sessions and `sqlite3` write, each copy is the state after the first N commits, and has all that were answered before it began. After 100 kills, there is no backup or a right one. A damaged database or a name that exists gives an error, and changes no file |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
