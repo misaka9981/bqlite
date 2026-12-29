@@ -32,6 +32,10 @@ pub enum Formula {
     Number { value: Formula, labels: EnumType },
     /// See match.blood.
     Match(Match),
+    /// `rank` and `bm25`: see rank.blood. In a box, because the planner has many formulas on its stack: see `BIND_KB`.
+    Rank(Box<Rank>),
+    /// `highlight` and `snippet`: see marks.blood.
+    Marks(Box<Marks>),
 }
 
 /// The rule compares the base of the CASE with `when`.
@@ -163,6 +167,8 @@ pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries
             v => fail Refused { reason: "$v is not a label of ${labels.name}, because it is not a text" },
         },
         .Match(search) => search.value(here, mut pager, mut queries)?,
+        .Rank(rank) => rank.view().value(here, mut pager, mut queries)?,
+        .Marks(marks) => marks.view().value(here, mut pager, mut queries)?,
     }
 }
 
@@ -185,6 +191,9 @@ fn Formula.parts_all(formula: Formula, check: Formula -> bool) -> bool {
         }
         .Call { arguments, .. } | .DateCall { arguments, .. } => arguments.view_of().all { part => check(part) },
         .Match(search) => check(search.query) && search.texts.view_of().all { text => check(text.value) },
+        // The texts of its searches are not values of this row alone. The numbers about all rows have them.
+        .Rank(rank) => rank.view().weights.view_of().all { part => check(part) } && rank.view().searches.view_of().all { one => check(one.search.query) },
+        .Marks(marks) => marks.view().parts_all(check),
     }
 }
 
@@ -193,6 +202,7 @@ fn Formula.parts_all(formula: Formula, check: Formula -> bool) -> bool {
 pub fn Formula.avoids(formula: Formula, from: u64, to: u64, may_ask: bool) -> bool {
     match formula {
         .Column(i) => i < from || i >= to,
+        .Rank(rank) => (rank.view().rowid < from || rank.view().rowid >= to) && formula.parts_all { part => part.avoids(from, to, may_ask) },
         .Subquery { correlated, .. } => may_ask && !correlated,
         .InSubquery { value, correlated, .. } => may_ask && !correlated && value.avoids(from, to, may_ask),
         _ => formula.parts_all { part => part.avoids(from, to, may_ask) },

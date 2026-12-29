@@ -102,6 +102,8 @@ pub fn Pager.begin_concurrent(mut p: Pager) needs { std.sys.Fs } fails { std.sys
         fail Refused { reason: "BEGIN CONCURRENT needs a write-ahead log, because old pages must stay readable. Run this first: PRAGMA journal_mode = WAL;" }
     }
     p.concurrent = true
+    // What was read before does not count as read by this transaction.
+    p.facts.texts = []
     let now = p.wal.now
     std.sync.Shared.with_mutex(p.common.recent) { mut recent => recent.snapshots.insert(session, .Some(now)) }
 }

@@ -53,6 +53,8 @@ struct Access {
     /// The rows that this way finds, and how many of them fulfil all conditions. `TableSource.priced` sets both.
     estimate: Estimate,
     left: f64,
+    /// The part of the cost that comes before the first row.
+    start: f64 = 0.0,
     /// For EXPLAIN: why an index is not used. Empty if there is nothing to say.
     note: str,
 }
@@ -64,7 +66,11 @@ struct RowOrder {
     first_only: bool,
     /// How many rows the query wants, if this is known and no step above needs more of them.
     limit: Option<f64>,
+    /// The rank, if this is the order: see `Rank.best_rows`. Then the only key has the position `NO_COLUMN`, which no index fits.
+    rank: Option<Rank> = .None,
 }
+
+const NO_COLUMN: u64 = std.u64.MAX
 
 fn RowOrder.any() -> RowOrder { RowOrder { keys: [], first_only: false, limit: .None } }
 

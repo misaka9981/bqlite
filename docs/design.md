@@ -21,14 +21,14 @@ These choices were tested with experiments before block 1. The research notes an
 | `src/catalog/` | Which tables exist, and the operations on them |
 | `src/sql/`, `src/exec/` | Block 5: SQL text into a syntax tree, and the operators that run a query |
 | `src/txn/` | Block 9: transactions that write at the same time |
-| `src/search/` | Block 15: cutting a text into words, reading a search, and finding its rows |
+| `src/search/` | Block 15: cutting a text into words, reading a search, finding its rows, and the formulas for the best rows and the marks |
 | `src/shell/` | Block 14e: the shell, how rows look, `.dump`, and `.import`. `src/main.blood` reads the arguments |
 | `tests/` | Checks against real databases. Unit tests are next to the code, in `*_tests.blood` |
 | `tools/` | The pinned Blood release, and `test-all`, which runs every check |
 
 ## Blocks
 
-Done: blocks 1 to 14, 15a, and 15b.
+Done: blocks 1 to 15.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -935,3 +935,33 @@ rain      9  7000                          the short list decides how much of th
 - **Refused in `CHECK`, `DEFAULT`, domains, and the `WHERE` of an index:** sqlite3 cannot compute it, and could then not change the table at all.
 - **Measured,** 100,000 rows next to FTS5: one common word takes 0.45 times as long, two 0.66, a phrase 1.1, one column 1.2, `NOT` 1.2, and `count(*)` 1.9 times, because here each row of a word has its own entry. A rare word takes 0.025 ms, and 271 ms without the index.
 - **Not covered:** `NEAR` and `^`. A prefix reads all entries of its words before the first row comes. If a table with `posts MATCH` in a view gets the name of one of its columns, or a column gets the name of the table, the view then searches only this column: a column comes before a table. `RENAME COLUMN` refuses a column that a view names in a filter inside the query. sqlite3 refuses `ALTER TABLE` in a file where a view has `posts MATCH`, because for it `posts` is no column.
+
+### 15c: rank, highlight, and snippet
+
+```text
+            s_docs: words in each row        s_words: rows with `rain`, and how often
+            1:4  2:7  3:2  4:3  ...          2:1  4:2  9:1
+                     \                        /
+                      rank of 2, 4, 9, ...          a heap gives the smallest number first
+                              |
+                      4  9  2   the table is read only for the rows that somebody asks for
+```
+
+| File | Owns |
+|---|---|
+| `src/search/rank.blood` | The formula BM25, which phrases count in a row, and how often each row has them |
+| `src/search/marks.blood` | Where phrases stand in the bytes of a text, the marks, and the best piece for `snippet` |
+| `src/exec/search_names.blood` | Which searches `rank`, `bm25`, `highlight`, and `snippet` belong to |
+| `src/exec/rank.blood` | The numbers about all rows, how long a session keeps them, and the scan with the best rows first |
+| `src/exec/marks.blood` | `highlight` and `snippet` for one row |
+
+- **The names belong to the searches between the ANDs** of `WHERE` or `ON` in the same query, and not to a plan. So the values are the same with an index, without one, and with an old one. After `OR`, a row can be there without the search, and then nobody could say how well it fits: this is refused.
+- **`rank` is a name like `rowid`:** a column or an alias with this name comes first. Rows with the same rank come in the order of the rowid.
+- **The number is that of FTS5** within 1e-12. Like there, a phrase counts only if the part of the query around it is fulfilled. In one thing it differs: after `title MATCH 'rain'` only the length of the title counts, because an index must not change the value.
+- **The scan with the best rows first** computes the rank of each found row from two lists, without the table. The rows of the table are read one after another as the step above asks for them, so `LIMIT 10` needs to tell the scan nothing.
+- **A session keeps the lengths of all texts,** because a pass over `s_docs` with 100,000 rows takes 2 ms. The numbers are right as long as `Pager.schema_version` is the same and this session did not touch `s_docs`. The file has no counter of all rows: every transaction would change it, so no two concurrent ones could commit.
+- **In a concurrent transaction, `rank` reads the length of every row,** and forgets what the session kept from before. So it conflicts with each change of an indexed text by somebody else. `highlight` and `snippet` read only their row.
+- **`UPDATE posts SET title = title || rank`** computes the ranks of all rows before it changes the first one.
+- **Marks are decided by bytes, not by words.** 京天 and 天气 are two words of the index, but share a character in 北京天气, so they get one pair of marks. A search for one character finds a pair and marks only that character.
+- **Measured,** 100,000 rows next to FTS5: the ten best rows of a word in most rows take 7.8 ms, 0.07 times as long. Two such words take 0.12 times, a phrase 0.32, and a rare word 0.57 times as long. `highlight` of 1,000 texts of 2,000 words takes 1.13 times as long. The first `rank` of a session takes 2.8 ms, and FTS5 needs 1.0 ms, because FTS5 keeps the totals in the file.
+- **Not covered:** the words of the marks are cut again from the text, so `highlight` of long texts takes as long as cutting them. After any change of the index, the next `rank` reads `s_docs` again.

@@ -68,6 +68,8 @@ fn Planner.steps_of(mut p: Planner, from: Option<From>, where: Option<Expr>, can
         let end = p.end()
         steps.push(JoinStep { kind: .Inner, source: .Rows(Operator.values(end, [[]])), first: end, end, outer: [], inside: [], above: [] })
     }
+    for one in on { p.note_searches(one.condition, !one.is_outer)? }
+    if where is .Some(expr) { p.note_searches(expr, true)? }
     for On { step, is_outer, condition } in on { for part in move p.conditions(condition)? { place_on(mut steps, step, is_outer, move part)? } }
     p.place_where(mut steps, where)?
     steps
@@ -362,6 +364,8 @@ fn Planner.table(mut p: Planner, name: Name, alias: Option<Name>, indexing: Inde
     let first = p.end()
     let table = p.catalog.open(name.text)?
     p.scopes[top].add_table(if alias is .Some(other) { other.text.clone() } else { name.text.clone() }, table.schema)
+    let last = p.scopes[top].tables.len() - 1
+    p.scopes[top].tables[last].indexing = indexing.clone()
     let indexes = if indexing is .None { [] } else { p.usable_indexes(table, first) }
     let forced: Option<str> = .None
     if indexing is .By(wanted) {

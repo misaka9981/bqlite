@@ -21,22 +21,28 @@ struct SearchedText { column: u64, value: Formula }
 
 @inline(never)
 fn Planner.bind_match(mut p: Planner, value: Expr, query: Expr, expr: Expr) -> Bound fails { Refused } {
-    let rule = match p.spot { .Statement => "", .Check => "a CHECK", .Index => "the WHERE of an index" }
-    if rule != "" { fail no_match_in(rule) }
+    p.check_search_allowed("MATCH")?
     let (names, texts) = p.searched_texts(value)?
+    let (wanted, ready) = p.read_query(query, names, expr)?
+    plain(.Match(Match { texts, names, query: wanted, ready }), [])
+}
+
+/// The query, and what it says if it is a constant.
+fn Planner.read_query(mut p: Planner, query: Expr, names: Vec<str>, expr: Expr) -> (Formula, Option<WordQuery>) fails { Refused } {
     let wanted = p.bind(query)?.with_label()
     let ready: Option<WordQuery> = .None
     if wanted.formula is .Constant(v) && !(v is .Null) {
         let read = try { read_word_query(bytes_of(v), names)? } catch { Refused { reason } => fail Refused { reason: "$reason. It is the query in $expr" } }
         ready = .Some(read)
     }
-    plain(.Match(Match { texts, names, query: wanted.formula.clone(), ready }), [])
+    (wanted.formula.clone(), ready)
 }
 
-fn no_match_in(rule: str) -> Refused { Refused { reason: "$rule cannot use MATCH, because sqlite3 could not compute it and would refuse every change of the table" } }
-
-/// Refuses a DEFAULT with MATCH. No other part of a formula can have it, because no query is allowed there.
-fn check_default(formula: Formula) fails { Refused } { if !formula.has_no_match() { fail no_match_in("a DEFAULT") } }
+/// A rule about a row must be one that sqlite3 can check too.
+fn Planner.check_search_allowed(p: Planner, what: str) fails { Refused } {
+    let rule = match p.spot { .Statement => return, .Default => "a DEFAULT", .Check => "a CHECK", .Index => "the WHERE of an index" }
+    fail Refused { reason: "$rule cannot use $what, because sqlite3 could not compute it and would refuse every change of the table" }
+}
 
 fn Formula.has_no_match(formula: Formula) -> bool { !(formula is .Match(_)) && formula.parts_all { part => part.has_no_match() } }
 
@@ -103,11 +109,26 @@ fn Match.value(search: Match, here: Here, mut pager: Pager, mut queries: Vec<Sub
         if query is .Null { return .Null }
         known = pager.facts.word_query(bytes_of(query), search.names)?
     }
+    let words = search.words(here, mut pager, mut queries)?
+    truth_value(if search.ready is .Some(query) { query.finds(words) } else { pager.facts.word_queries[known].query.finds(words) })
+}
+
+/// The words of all searched texts of the row.
+fn Match.words(search: Match, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Words needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let words = Words.new()
     for text in search.texts {
         if text.value.seen(here) is .Some(v) { words.cut_value(v, text.column) } else { words.cut_value(text.value.value(here, mut pager, mut queries)?, text.column) }
     }
-    truth_value(if search.ready is .Some(query) { query.finds(words) } else { pager.facts.word_queries[known].query.finds(words) })
+    words
+}
+
+/// The query as it is for this row. `None` if it is NULL.
+fn Match.query_for(search: Match, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Option<WordQuery> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if search.ready is .Some(query) { return .Some(query.clone()) }
+    let v = search.query.value(here, mut pager, mut queries)?
+    if v is .Null { return .None }
+    let known = pager.facts.word_query(bytes_of(v), search.names)?
+    .Some(pager.facts.word_queries[known].query.clone())
 }
 
 /// A query that is no constant, but was read already. Most often it is the same for the next row.

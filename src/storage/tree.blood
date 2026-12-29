@@ -108,6 +108,7 @@ fn Tree.find(t: Tree, mut p: Pager, rowid: i64) -> Option<(u32, Cell)> needs { s
 
 /// Adds a row at its place in rowid order. Returns false, and changes nothing, if the table has the rowid already.
 pub fn Tree.insert(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.forget_texts(t.root)
     let path = t.path_near_last(mut p, rowid)?
     let place = path[path.len() - 1]
     let leaf = p.tree_page(place.number)?
@@ -122,6 +123,7 @@ pub fn Tree.insert(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool need
 
 /// Removes a row and gives back its overflow pages. Returns false if the table does not have the row.
 pub fn Tree.delete(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.forget_texts(t.root)
     let path = t.path_near_last(mut p, rowid)?
     let place = path[path.len() - 1]
     let leaf = p.tree_page(place.number)?
@@ -136,6 +138,7 @@ pub fn Tree.delete(t: Tree, mut p: Pager, rowid: i64) -> bool needs { std.sys.Fs
 
 /// Gives a row another record: the same as `delete` and then `insert`, but mostly in one step. Returns false if the table does not have the row.
 pub fn Tree.replace(t: Tree, mut p: Pager, rowid: i64, record: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.forget_texts(t.root)
     let path = t.path_near_last(mut p, rowid)?
     let place = path[path.len() - 1]
     let leaf = p.tree_page(place.number)?

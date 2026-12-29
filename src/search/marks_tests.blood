@@ -1,0 +1,44 @@
+namespace bqlite
+
+priv fn marked(text: str, query: str, size: Option<u64>) -> str fails { Refused } {
+    let words = Words.new()
+    let bytes = std.bytes.of_str(text)
+    words.cut(bytes, 0)
+    let found: Vec<FoundPhrase> = []
+    let next: u64 = 0
+    read_word_query(std.bytes.of_str(query), ["t"])?.push_places(words, [], 0, mut next, mut found)
+    sort_places(mut found)
+    let piece = ShownWords { first: 0, end: std.u64.MAX }
+    if size is .Some(n) {
+        let first = if best_piece(bytes, words, found, n) is .Some(choice) { choice.first } else { 0 }
+        piece = ShownWords { first, end: first + n }
+    }
+    let out = std.bytes.Bytes.new()
+    push_marked(mut out, bytes, words, found, piece, std.bytes.of_str("["), std.bytes.of_str("]"), std.bytes.of_str(".."))
+    std.bytes.to_str(out) ?? "?"
+}
+
+test "phrases that share a byte get one pair of marks" {
+    assert marked("heavy rain and snow", "heavy rain", .None)? == "[heavy] [rain] and snow"
+    assert marked("heavy rain and snow", "\"heavy rain\" \"rain and\"", .None)? == "[heavy rain and] snow"
+    assert marked("(Rain), rainy!", "rai*", .None)? == "([Rain]), [rainy]!"
+    assert marked("北京天气", "北京 天气", .None)? == "[北京][天气]"
+    assert marked("北京天气", "北京 京天", .None)? == "[北京天]气"
+    assert marked("北京天气", "天", .None)? == "北京[天]气"
+    assert marked("天天天", "天", .None)? == "[天][天][天]"
+    assert marked("天天天", "天天", .None)? == "[天天天]"
+    assert marked("", "rain", .None)? == ""
+}
+
+test "a snippet has the phrases in its middle, or starts with their sentence" {
+    assert marked("a b c d e f g h i", "e", .Some(3))? == "..d [e] f.."
+    assert marked("a b c d e f g h i", "e", .Some(1))? == "..[e].."
+    assert marked("a b c d e f g h i", "h", .Some(4))? == "..f g [h] i"
+    assert marked("a b c d e f g h i", "b", .Some(4))? == "a [b] c d.."
+    assert marked("a b c d e f g h i", "b i", .Some(9))? == "a [b] c d e f g h [i]"
+    assert marked("One two three four. Five six seven eight nine ten", "six", .Some(4))? == "..Five [six] seven eight.."
+    assert marked("One two three four. Five six seven eight nine ten", "six ten", .Some(5))? == "..[six] seven eight nine [ten]"
+    assert marked("a x b x c d e f x y", "x y", .Some(2))? == "..[x] [y]"
+    assert marked("a b c", "nobody", .Some(2))? == "a b.."
+    assert marked("北京天气", "天气", .Some(1))? == "..[天气]"
+}

@@ -1,0 +1,79 @@
+namespace bqlite
+
+// How much of the file `rank` and the others read. tests/compare_rank.py and tests/compare_rank_cases.py check the values.
+
+/// How many pages a query uses. It must have these rows.
+priv fn pages_of(mut db: Pager, sql: str, rows: Vec<str>) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let before = db.pages_used
+    let found = run(mut db, sql)?
+    if found != rows { dbg("$sql gives $found") }
+    assert found == rows
+    db.pages_used - before
+}
+
+/// 3,000 long rows with `all`. Row 7 is short, so it fits best. Two rows have `rare`.
+priv fn make_rows(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)")?
+    let _ = run(mut db, "CREATE FULLTEXT INDEX s ON t(a, b)")?
+    let _ = run(mut db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO t SELECT i, 'all' || CASE WHEN i = 7 THEN '' ELSE ' and more words here' END, CASE WHEN i IN (7, 2900) THEN 'rare' ELSE replace(hex(zeroblob(50)), '00', 'long ') END FROM n")?
+}
+
+test "the best rows of a common word come without the others, and the lengths stay in the session" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.begin()?
+        make_rows(mut db)?
+        let table = pages_of(mut db, "SELECT count(b) FROM t", ["3000"])?
+        let docs = pages_of(mut db, "SELECT count(sizes) FROM s_docs", ["3000"])?
+        let words = pages_of(mut db, "SELECT count(*) FROM t WHERE t MATCH 'all'", ["3000"])?
+        assert table > 200 && docs > 5
+        let ask = "SELECT id, length(b) FROM t WHERE t MATCH 'all' ORDER BY rank LIMIT 2"
+        let rows: Vec<str> = ["7|4", "2900|4"]
+        let first = pages_of(mut db, ask, rows)?
+        assert first <= docs + words + 20
+        let second = pages_of(mut db, ask, rows)?
+        assert second + docs - 2 <= first
+        // After a change of the table, the lengths are read again. A change of another table does not matter.
+        let _ = run(mut db, "CREATE TABLE other(a)")?
+        let _ = pages_of(mut db, ask, rows)?
+        let _ = run(mut db, "INSERT INTO other VALUES (1)")?
+        assert pages_of(mut db, ask, rows)? == second
+        let _ = run(mut db, "UPDATE t SET a = 'all all' WHERE id = 5")?
+        assert pages_of(mut db, ask, rows)? + 5 >= first
+        db.rollback()
+    }
+}
+
+test "a rare word and a common one read few entries of the common one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.begin()?
+        make_rows(mut db)?
+        // Now the words of a session are known: the lengths stay, so only the lists of the words are read.
+        let _ = run(mut db, "SELECT rank FROM t WHERE t MATCH 'rare'")?
+        let common = pages_of(mut db, "SELECT count(*) FROM t WHERE t MATCH 'all'", ["3000"])?
+        let both = pages_of(mut db, "SELECT id FROM t WHERE t MATCH 'all rare' ORDER BY rank", ["7", "2900"])?
+        assert common > 5 && both < 2 * common + 20
+        assert pages_of(mut db, "SELECT id FROM t WHERE t MATCH 'rare' ORDER BY rank", ["7", "2900"])? < 12
+        db.rollback()
+    }
+}
+
+test "marks read one row" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "a.db")?
+        let db = Pager.open(DB)?
+        defer db.close()
+        db.begin()?
+        make_rows(mut db)?
+        assert pages_of(mut db, "SELECT highlight(b, '[', ']'), snippet(t, 0, '[', ']', '..', 2) FROM t WHERE id = 7 AND t MATCH 'all rare'", ["[rare]|[all]"])? < 10
+        db.rollback()
+    }
+}

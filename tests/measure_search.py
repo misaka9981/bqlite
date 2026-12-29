@@ -8,7 +8,8 @@ comes 1/n as often as the first one. The same seed always gives the same rows. T
 milliseconds, how many times that of sqlite3 this is, and the size of the file after it. The words of each index are compared once.
 
 Then come queries. Each cell shows the milliseconds of one query, without the time that the program needs to start. Both programs must give
-the same rows.
+the same rows. The last ones ask for the best rows. There, bqlite needs the lengths of all texts, and keeps them after the first query of a
+session. `first` is that first one.
 """
 
 import argparse
@@ -63,12 +64,18 @@ def words_in(db, ours):
         return {(word, doc, ("title", "body").index(column), place) for word, doc, column, place in file.execute("SELECT term, doc, col, offset FROM v")}
 
 
+# A single short query takes less time than the start of the program, so its time needs more runs.
+ONCE = 20
+
+
 def queries(texts):
     """name: (what it is, how often it runs in one script, the query with MATCH)"""
     first, second, third, rare, common = texts.words[0], texts.words[1], texts.words[2], texts.words[20_000], texts.words[300]
     # These letters start many words.
     start = "ta"
     ids = "SELECT id FROM posts WHERE posts MATCH "
+    best = lambda query, columns="title": f"SELECT id, {columns} FROM posts WHERE posts MATCH '{query}' ORDER BY rank LIMIT 10"
+    marked = "highlight(posts, 0, '[', ']'), snippet(posts, 1, '[', ']', '...', 12)"
     return {
         "rare": ("a rare word", 300, f"{ids}'{rare}'"),
         "often": ("a word in most rows", 10, f"{ids}'{first}'"),
@@ -84,25 +91,44 @@ def queries(texts):
         "last-ten": ("the last 10 of them", 300, f"{ids}'{first} {second}' ORDER BY id DESC LIMIT 10"),
         "texts": ("the texts of a common word", 5, f"SELECT id, title, body FROM posts WHERE posts MATCH '{common}'"),
         "all-texts": ("the texts of a word in most rows", 1, f"SELECT id, title, body FROM posts WHERE posts MATCH '{first}'"),
+        "first": ("the 10 best rows of a rare word, once", 1, best(rare)),
+        "best-rare": ("the 10 best rows of a rare word", 300, best(rare)),
+        "best-often": ("... of a word in most rows", 10, best(first)),
+        "best-both": ("... of two words in most rows", 5, best(f"{first} {second}")),
+        "best-rare-and": ("... of a rare word AND one in most rows", 100, best(f"{rare} AND {first}")),
+        "best-phrase": ("... of a phrase of common words", 5, best(f'"{first} {second}"')),
+        "best-prefix": ("... of a prefix with many words", 5, best(f"{start}*")),
+        "best-or": ("... of two common words with OR", 5, best(f"{second} OR {third}")),
+        "marks-rare": ("the marks in the best rows of a rare word", 300, best(rare, marked)),
+        "marks-often": ("... of a word in most rows", 10, best(first, marked)),
+        "marks-phrase": ("... of a phrase of common words", 5, best(f'"{first} {second}"', marked)),
+        "marks-prefix": ("... of a prefix with many words", 5, best(f"{start}*", marked)),
+        "long": ("highlight of 1,000 texts of 2,000 words", 1, f"SELECT id, highlight(posts, 1, '[', ']') FROM posts WHERE posts MATCH '{third}'"),
     }
 
 
 def measure_queries(commands, files, texts, options, folder):
-    def milliseconds(program, sql, count):
+    def milliseconds(program, sql, count, file=None):
         (folder / "script.sql").write_text(f"{sql};\n" * count)
-        return run([*commands[program], str(files[program])], folder / "script.sql", folder / "output")
+        return run([*commands[program], str(file or files[program])], folder / "script.sql", folder / "output")
 
     print(f"\n{'best ms of one query':52}" + "".join(f"{name:>26}" for name in commands))
     # No program has the name of the table in FTS5, so there the table `s` stands for `posts`, and `rowid` for `id`.
-    for_fts5 = lambda sql: sql.replace("FROM posts WHERE posts", "FROM s WHERE s").replace("SELECT id", "SELECT rowid").replace("BY id", "BY rowid")
-    starting = {program: min(milliseconds(program, "SELECT 1", 1) for _ in range(5)) for program in commands}
+    for_fts5 = lambda sql: sql.replace("(posts,", "(s,").replace("FROM posts WHERE posts", "FROM s WHERE s").replace("SELECT id", "SELECT rowid").replace("BY id", "BY rowid")
+    starting = {program: min(milliseconds(program, "SELECT 1", 1) for _ in range(ONCE)) for program in commands}
+    rows = [f"INSERT INTO posts VALUES ({id}, '{texts.text(5)}', '{texts.text(2000)}');" for id in range(1, 1001)]
+    long = {program: folder / f"long-{program}.db" for program in commands}
+    subprocess.run([*SQLITE, str(folder / "long.db")], input=TABLE + one(rows), text=True, check=True)
+    for program, file in long.items():
+        shutil.copyfile(folder / "long.db", file)
+        subprocess.run([*commands[program], str(file)], input=OURS if program != "sqlite3" else FTS5 + "INSERT INTO s(s) VALUES ('rebuild');", text=True, check=True)
     for name, (what, count, sql) in queries(texts).items():
         if options.only and name not in options.only:
             continue
         times, right = {program: [] for program in commands}, None
-        for _ in range(options.runs):
+        for _ in range(ONCE if name == "first" else options.runs):
             for program in commands:
-                times[program].append(max(milliseconds(program, sql if program != "sqlite3" else for_fts5(sql), count) - starting[program], 0) / count)
+                times[program].append(max(milliseconds(program, sql if program != "sqlite3" else for_fts5(sql), count, long[program] if name == "long" else None) - starting[program], 0.001) / count)
                 found = (folder / "output").read_bytes()
                 right = right or found
                 if found != right:

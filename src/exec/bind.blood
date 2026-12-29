@@ -222,6 +222,7 @@ fn Planner.bind_function(mut p: Planner, name: Name, distinct: bool, arguments: 
         return plain(.Constant(.Text(clock_text(name, p.now))), [])
     }
     let word = std.text.ascii_lower_str(name.text)
+    if is_search_function(word) { return p.bind_search_function(word, distinct, arguments, expr)? }
     if p.search.is_on && !is_aggregate(word, arguments.len()) {
         // Only the names in it matter, so it can also be a function that bqlite does not have.
         let _ = p.bind_all(arguments)?
@@ -284,8 +285,8 @@ fn Planner.call_in_place(mut p: Planner, function: Function, arguments: Vec<Boun
     if p.spot == .Index && function.steadiness() >= .InStatement { fail not_in_index("${function.name()}()") }
     if function.steadiness() == .OneCall { p.chances += 1 }
     let .Date(date) = function else { return call_of(function, arguments) }
-    if p.spot == .Statement { p.used_clock = true }
-    let now: Now = match p.spot { .Statement => Now.of(p.now), .Check => .InCheck, .Index => .InIndex }
+    if p.spot is .Statement | .Default { p.used_clock = true }
+    let now: Now = match p.spot { .Statement | .Default => Now.of(p.now), .Check => .InCheck, .Index => .InIndex }
     plain(.DateCall { function: date, arguments: [argument.formula.clone() for argument in arguments], now }, arguments)
 }
 

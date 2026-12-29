@@ -283,9 +283,11 @@ pub struct SessionFacts {
     random: std.rand.Rng,
     /// See `Match.value`.
     word_queries: Vec<KnownWordQuery>,
+    /// See rank.blood.
+    texts: Vec<KnownTexts>,
 }
 
-pub fn SessionFacts.new(seed: u64) -> SessionFacts { SessionFacts { changes: 0, total_changes: 0, last_rowid: 0, running: .None, random: std.rand.seeded(seed), word_queries: [] } }
+pub fn SessionFacts.new(seed: u64) -> SessionFacts { SessionFacts { changes: 0, total_changes: 0, last_rowid: 0, running: .None, random: std.rand.seeded(seed), word_queries: [], texts: [] } }
 
 /// An INSERT, UPDATE, or DELETE begins, or a DROP TABLE that deletes the rows first.
 fn SessionFacts.start_counting(mut session: SessionFacts) { session.running = .Some(0) }
@@ -294,6 +296,7 @@ fn SessionFacts.count(mut session: SessionFacts, outcome: Outcome) { if outcome 
 
 /// The statement is over, and its commit too if it was alone. If it failed, it changed nothing.
 pub fn SessionFacts.finish_counting(mut session: SessionFacts, worked: bool) {
+    session.forget_searches()
     let .Some(rows) = std.mem.take(mut session.running) else { return }
     session.changes = if worked { rows.to_i64() } else { 0 }
     session.total_changes += session.changes

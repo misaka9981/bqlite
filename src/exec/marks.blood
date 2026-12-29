@@ -1,0 +1,107 @@
+namespace bqlite
+
+// `highlight` and `snippet` for one row. They cut the text into words again, because an index does not know where a word stands in the
+// bytes of the text. What they do with the words is in src/search/marks.blood.
+
+@derive(Eq)
+pub struct Marks {
+    is_snippet: bool,
+    /// The text, or all texts of the index if `number` says later which one it is. If there are several and no number, the best one counts.
+    texts: Vec<Formula>,
+    number: Vec<Formula>,
+    /// What stands before and behind each place. For `snippet`, there are two more: what stands for the text that is left out, and how
+    /// many words there may be.
+    signs: Vec<Formula>,
+    searches: Vec<MarkingSearch>,
+}
+
+@derive(Eq)
+struct MarkingSearch {
+    search: Match,
+    /// For each of `Marks.texts`, the number of its name in the query. `None` if the search does not look there.
+    columns: Vec<Option<u64>>,
+    /// Whether the other texts of the row can decide what counts: see `WordQuery.count_phrases`.
+    needs_row: bool,
+}
+
+const MOST_IN_SNIPPET: i64 = 64
+
+/// See `Formula.parts_all`.
+fn Marks.parts_all(marks: Marks, check: Formula -> bool) -> bool {
+    marks.texts.view_of().all { part => check(part) } && marks.number.view_of().all { part => check(part) } && marks.signs.view_of().all { part => check(part) } && marks.searches.view_of().all { one => check(one.search.query) && (!one.needs_row || one.search.texts.view_of().all { text => check(text.value) }) }
+}
+
+fn check_snippet_size(size: i64) fails { Refused } { if size < 1 || size > MOST_IN_SNIPPET { fail Refused { reason: "snippet can show 1 to $MOST_IN_SNIPPET words, and not $size" } } }
+
+/// A text with its words, and what was found in it.
+struct MarkedText { bytes: std.bytes.Bytes, is_null: bool, words: Words, found: Vec<FoundPhrase> }
+
+@inline(never)
+fn Marks.value(marks: Marks, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let signs = [bytes_of(sign.value(here, mut pager, mut queries)?) for sign in marks.signs]
+    let wanted: Vec<u64> = [i for i in 0..marks.texts.len()]
+    for number in marks.number {
+        let n = integer_of(number.value(here, mut pager, mut queries)?)
+        check_text_number(n, marks.texts.len(), marks.is_snippet)?
+        if n >= 0 { wanted = [n.to_u64()] }
+    }
+    if !marks.is_snippet {
+        let text = marks.text(wanted[0], here, mut pager, mut queries)?
+        return text.shown(ShownWords { first: 0, end: std.u64.MAX }, signs[0], signs[1], [])?
+    }
+    let size = integer_of(marks.signs[3].value(here, mut pager, mut queries)?)
+    check_snippet_size(size)?
+    let best: Option<(MarkedText, Choice)> = .None
+    for i in wanted {
+        let text = marks.text(i, here, mut pager, mut queries)?
+        let choice = best_piece(text.bytes, text.words, text.found, size.to_u64())
+        // The first text counts if nothing is found anywhere.
+        let is_better = if best is .Some((_, other)) { choice is .Some(this) && this.score > other.score } else { true }
+        if is_better { best = .Some((text, choice ?? Choice { first: 0, score: 0 })) }
+    }
+    let .Some((text, Choice { first, .. })) = best else { return .Null }
+    text.shown(ShownWords { first, end: first + size.to_u64() }, signs[0], signs[1], signs[2])?
+}
+
+/// For `snippet`, a negative number means all columns.
+fn check_text_number(n: i64, count: u64, is_snippet: bool) fails { Refused } {
+    if n < count.to_i64() && (n >= 0 || is_snippet) { return }
+    fail Refused { reason: "the full-text index has no column $n. ${if count == 1 { "Its only column is 0" } else { "Its columns are 0 to ${count - 1}" }}" }
+}
+
+/// Text number `i`, and all that counts in it.
+fn Marks.text(marks: Marks, i: u64, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> MarkedText needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let v = marks.texts[i].value(here, mut pager, mut queries)?
+    let text = MarkedText { bytes: bytes_of(v), is_null: v is .Null, words: Words.new(), found: [] }
+    text.words.cut(text.bytes, 0)
+    // The phrases of all searches have numbers one after another.
+    let before: u64 = 0
+    for one in marks.searches {
+        let query = one.search.query_for(here, mut pager, mut queries)? ?? continue
+        let there: Vec<bool> = []
+        if one.needs_row {
+            query.push_there(one.search.words(here, mut pager, mut queries)?, mut there)
+            let next: u64 = 0
+            let _ = query.count_phrases(mut there, mut next)
+        }
+        if one.columns[i] is .Some(column) {
+            for word in mut text.words.list { word.column = column }
+            let next: u64 = 0
+            query.push_places(text.words, there, before, mut next, mut text.found)
+        }
+        let phrases: Vec<Phrase> = []
+        query.push_phrases(mut phrases)
+        before += phrases.len()
+    }
+    sort_places(mut text.found)
+    text
+}
+
+/// The piece with its marks.
+fn MarkedText.shown(text: MarkedText, piece: ShownWords, open: [u8], close: [u8], dots: [u8]) -> Value fails { Refused } {
+    if text.is_null { return .Null }
+    let out = std.bytes.Bytes.new()
+    push_marked(mut out, text.bytes, text.words, text.found, piece, open, close, dots)
+    check_size(out.len())?
+    text_value(move out)?
+}

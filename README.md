@@ -181,9 +181,16 @@ SELECT id FROM posts WHERE posts MATCH '天气';                 -- 2
 SELECT id FROM posts WHERE posts MATCH 'iphone 手机';          -- 3
 SELECT id FROM posts WHERE posts MATCH search_words('"rain, snow'); -- 1: no text that a person types can be a mistake
 EXPLAIN SELECT id FROM posts WHERE posts MATCH 'rain' ORDER BY id DESC LIMIT 10;
+
+-- A search page: the ten best rows, with the found words marked, and a short piece of the body.
+SELECT id, highlight(title, '<b>', '</b>'), snippet(body, '<b>', '</b>', '...', 3)
+  FROM posts WHERE posts MATCH 'weather OR rain OR 天气' ORDER BY rank LIMIT 10;
+SELECT id FROM posts WHERE posts MATCH 'rai* OR 天气' ORDER BY bm25(posts, 10.0, 1.0); -- 2, 1, 3: a word in the title counts ten times
 ```
 
-The language after `MATCH` is that of FTS5 in SQLite, without `NEAR` and `^`. Large and small letters and accents make no difference. In Chinese, Japanese, and other scripts without spaces, a search finds the characters wherever they stand together. A column can be searched without an index too, but then each row is read. `sqlite3` can change the table, and that makes the index old. Then queries read the table until `REINDEX posts_text`, and `EXPLAIN` says so. `sqlite3` cannot run `MATCH` itself, so `CHECK`, `DEFAULT`, and the condition of an index refuse it. A search does not sort its rows by how well they fit yet.
+The language after `MATCH` is that of FTS5 in SQLite, without `NEAR` and `^`. Large and small letters and accents make no difference. In Chinese, Japanese, and other scripts without spaces, a search finds the characters wherever they stand together. A column can be searched without an index too, but then each row is read. `sqlite3` can change the table, and that makes the index old. Then queries read the table until `REINDEX posts_text`, and `EXPLAIN` says so. `sqlite3` cannot run `MATCH` itself, so `CHECK`, `DEFAULT`, and the condition of an index refuse it. They refuse `rank`, `bm25`, `highlight`, and `snippet` too.
+
+`rank` says how well a row fits all searches of its table in `WHERE`: the smallest number is the best. It is the BM25 of FTS5, so a row counts more if it has the words more often, if few rows have them, and if it is short. After a search in one column, such as `title MATCH 'rain'`, only the length of this column counts, and not that of the whole row as in FTS5. `highlight` and `snippet` take a column, or the table and the number of a column in the index, as in FTS5: `highlight(posts, 0, '<b>', '</b>')`. They do not change the text between the marks, so a page must still escape it. The first `rank` of a session reads the length of every row in the index, and later ones do that again only after a change of the table, or of the file by somebody else.
 
 ### Changing a table
 
@@ -249,6 +256,8 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_search.py` | After random changes, `ALTER TABLE`, and `REINDEX`, a full-text index has exactly the words that a second program finds in the rows. ASCII and accented letters give the words of FTS5 |
 | `tests/compare_match.py` | Random queries after `MATCH`, a third of them wrong, find the rows that FTS5 finds, and both refuse the same ones. For all scripts, a second reader looks at single characters. Each query runs with the index, without it, and inside conditions, joins, subqueries, views, `UPDATE`, and `DELETE` |
 | `tests/compare_match_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, an index that is old or not whole, and 450 damaged ones |
+| `tests/compare_rank.py` | Random queries give the `rank`, `bm25`, `highlight`, `snippet`, and order of FTS5. For all scripts, and inside joins, groups, subqueries, views, and `UPDATE`, a second program computes them from the words. The values are the same with an index, without one, with an old one, and after `REINDEX` |
+| `tests/compare_rank_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, sessions that keep numbers about the texts while others change them, and 300 damaged indexes |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
@@ -276,7 +285,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 
 `python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, with `BEGIN CONCURRENT`, with single statements, and with `BEGIN IMMEDIATE`, next to SQLite. It also shows how long one commit takes with its wait: the median, the 99th percentile, and the longest. Then it shows how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute and a half.
 
-`python3 -I tests/measure_search.py` shows how long full-text indexes take next to FTS5, with 100,000 rows: to build them, to change rows, and to answer 14 kinds of queries. It checks that both find the same rows. `--only often,count` picks some of them. It takes about two minutes.
+`python3 -I tests/measure_search.py` shows how long full-text indexes take next to FTS5, with 100,000 rows: to build them, to change rows, and to answer 27 kinds of queries. It checks that both find the same rows. `--only often,count` picks some of them. It takes about two and a half minutes.
 
 `python3 -I tests/measure_joins.py` shows the pages and the time of large and small joins, next to SQLite. With `BQLITE_BEFORE=PATH`, it also runs another build of bqlite. It takes a few seconds.
 

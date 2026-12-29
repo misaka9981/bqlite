@@ -191,13 +191,8 @@ fn TableSource.estimate(source: TableSource, access: Access) -> Estimate {
     // To find one row by its rowid. A long row goes on in overflow pages.
     let fetch = size.levels + size.overflow
     if !access.words.is_empty() {
-        let words = access.words[0]
-        // Each condition reads its lists of words, and they are about as long as what it finds.
-        let rows = size.rows * (if constant_range(access.range) is .Some(range) { rows_in(range, size) / size.rows } else { range_guess(access.range) })
-        let listed = rows * FOUND_WORDS * words.parts.len().to_f64()
-        for _ in words.parts { rows = rows * FOUND_WORDS }
-        rows = at_least_one(rows)
-        return Estimate.new(rows, size.levels + listed * ROW_COST + rows * (if access.covers { ROW_COST } else { fetch + ROW_COST }))
+        let (rows, start) = source.find_words(access)
+        return Estimate.new(rows, start + rows * (if access.covers { ROW_COST } else { fetch + ROW_COST }))
     }
     let searches = 1.0
     for limit in access.equal { searches = searches * limit.searches() }
@@ -221,6 +216,19 @@ fn TableSource.estimate(source: TableSource, access: Access) -> Estimate {
     Estimate.new(rows, searches * (size.levels - 1.0) + std.f64.max(searches, rows / entries * pages) + rows * (if access.covers { ROW_COST } else { fetch + 2.0 * ROW_COST }))
 }
 
+/// How many rows a full-text index finds, and what it costs to go through its lists.
+fn TableSource.find_words(source: TableSource, access: Access) -> (f64, f64) {
+    let size = source.table.size ?? UNKNOWN_SIZE
+    let words = access.words[0]
+    // Each condition reads its lists of words, and they are about as long as what it finds.
+    let rows = size.rows * (if constant_range(access.range) is .Some(range) { rows_in(range, size) / size.rows } else { range_guess(access.range) })
+    let listed = rows * FOUND_WORDS * words.parts.len().to_f64()
+    for _ in words.parts { rows = rows * FOUND_WORDS }
+    rows = at_least_one(rows)
+    // For the rank, each row is looked at before the first one comes.
+    (rows, size.levels + (listed + (if words.rank.is_empty() { 0.0 } else { rows })) * ROW_COST)
+}
+
 // --- The choice ---
 
 /// All ways to read the table, each with its estimate.
@@ -230,6 +238,7 @@ fn TableSource.priced(source: TableSource, first: u64, conditions: Vec<Condition
     for access in mut ways {
         access.estimate = source.estimate(access).with_work(access.cuts(conditions) * CUT_COST)
         access.left = std.f64.min(left, access.estimate.rows)
+        if !access.words.is_empty() && !access.words[0].rank.is_empty() { access.start = source.find_words(access).1 }
     }
     ways
 }
@@ -243,7 +252,7 @@ fn TableSource.choose(source: TableSource, first: u64, conditions: Vec<Condition
         let sorts = !order.keys.is_empty() && !access.in_order
         if order.limit is .Some(limit) && !sorts && limit < access.left {
             let part = limit / access.left
-            access.estimate = Estimate.new(access.estimate.rows * part, access.estimate.cost * part_until(limit, access.left, access.estimate.rows))
+            access.estimate = Estimate.new(access.estimate.rows * part, access.start + (access.estimate.cost - access.start) * part_until(limit, access.left, access.estimate.rows))
             access.left = limit
         }
         let total = access.estimate.cost + (if sorts && !order.first_only { sort_cost(access.left) } else { 0.0 })

@@ -75,6 +75,18 @@ fn WordCursor.next(mut c: WordCursor, mut p: Pager) -> bool needs { std.sys.Fs }
     false
 }
 
+/// If the last entry of this leaf page has the word too, so do all before it. Then this goes to the end of the page, and returns how many
+/// entries it skipped.
+fn WordCursor.skip_page(mut c: WordCursor, word: [u8]) -> u64 {
+    let last = c.way.steps.len() - 1
+    let (at, count) = (c.way.steps[last].at, c.way.pages[last].len())
+    if c.direction == .Backward || c.page != last || !c.way.pages[last].is_leaf() || at >= count { return 0 }
+    let .Some(entry) = short_entry(c.way.pages[last], count - 1) else { return 0 }
+    if c.way.pages[last].bytes.view_range(entry.word, entry.word_end) != word { return 0 }
+    c.way.steps[last].at = count
+    count - at
+}
+
 /// Entry number `i` of a leaf page, if it is as almost all are: each number before its values takes one byte. Reading these at once makes
 /// a search in long lists twice as fast. `None` for all others, also for damaged ones, and then `word_entry` looks closer.
 fn short_entry(page: Page, i: u64) -> Option<WordEntry> {

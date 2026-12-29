@@ -62,8 +62,9 @@ fn Plan.tree_of_queries(mut plan: Plan, mut pager: Pager, real: bool) -> str nee
 /// Some functions are not allowed in every place, because a rule about a row must still be right tomorrow.
 @derive(Copy, Eq)
 pub enum Spot {
-    /// Also a DEFAULT, because it runs once for a new row.
     Statement,
+    /// It runs once for a new row, so it allows almost everything.
+    Default,
     Check,
     /// The WHERE of an index.
     Index,
@@ -99,13 +100,15 @@ pub struct Planner {
     base: u64,
     /// Whether a table of WITH may keep its rows for the whole statement. Not in RETURNING, which sees the changes so far.
     keeps_rows: bool,
+    /// How often `rank` or `bm25` was about the outermost query so far. See `ChangePlan.early`.
+    ranks: u64,
     /// How many calls of `bind_other` are open, one inside the other.
     binds: u64,
     /// ALTER TABLE plans the statements of the file only to find names in them. See search.blood.
     search: Search,
 }
 
-pub fn Planner.new(catalog: Catalog, now: std.time.Timestamp) -> Planner { Planner { catalog, scopes: [], queries: [], now, spot: .Statement, used_clock: false, chances: 0, as_sqlite3: false, numbers: [], finds_labels: false, labels: [], names: [], views: [], base: 0, keeps_rows: true, binds: 0, search: Search.off() } }
+pub fn Planner.new(catalog: Catalog, now: std.time.Timestamp) -> Planner { Planner { catalog, scopes: [], queries: [], now, spot: .Statement, used_clock: false, chances: 0, as_sqlite3: false, numbers: [], finds_labels: false, labels: [], names: [], views: [], base: 0, keeps_rows: true, ranks: 0, binds: 0, search: Search.off() } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
 pub fn Planner.finish(move p: Planner, move top: Operator, move names: Vec<str>, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, names, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }
@@ -376,11 +379,16 @@ fn Planner.bind_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, al
         if alone {
             if position.is_none() {
                 // What ORDER BY needs beyond the result goes after the result columns, and the sort takes it away.
-                marks.push((p.scopes[top].used.len(), p.scopes[top].outer.len()))
+                let mark = (p.scopes[top].used.len(), p.scopes[top].outer.len())
                 let bound = p.bind(term.value)?
-                position = .Some(formulas.len())
-                formulas.push(bound.formula.clone())
-                collations.push(bound.collation())
+                // The rank costs much, so a rank that is in the result too is computed once.
+                if bound.formula is .Rank(_) { position = formulas.find_index { formula => formula == bound.formula } }
+                if position.is_none() {
+                    position = .Some(formulas.len())
+                    marks.push(mark)
+                    formulas.push(bound.formula.clone())
+                    collations.push(bound.collation())
+                }
             }
             let i = position ?? 0
             let chosen: Option<Collation> = if i < width { chosen_collation(term.value, columns[i])? } else { .None }
@@ -389,6 +397,15 @@ fn Planner.bind_query(mut p: Planner, query: Query, order_by: Vec<OrderTerm>, al
             position = p.same_column(term.value, columns)
         }
         matches.push(position)
+    }
+    // Rows with the same rank come in the order of the rowid.
+    if !keys.is_empty() && formulas[keys[keys.len() - 1].position] is .Rank(rank) && rank.view().rowid >= p.scopes[top].first {
+        let rowid = rank.view().rowid
+        marks.push((p.scopes[top].used.len(), p.scopes[top].outer.len()))
+        p.use_values(top, [rowid], [])
+        keys.push(SortKey { position: formulas.len(), collation: .Binary, descending: false, nulls_first: true })
+        formulas.push(.Column(rowid))
+        collations.push(.Binary)
     }
     let order_text = commas(order_by)
     let taken = std.mem.take(mut p.scopes[top].taken)
@@ -430,7 +447,7 @@ fn Planner.operators(mut p: Planner, move bound: BoundQuery, limit: Option<f64>)
     let BoundQuery { steps, groups, having, used_by_calls, distinct, columns, formulas, collations, keys, text, group_by, order_text, .. } = move bound
     let top = p.scopes.len() - 1
     let width = columns.len()
-    let order = RowOrder { keys: keys_in_row(keys, formulas), first_only: false, limit }
+    let order = order_in_row(keys, formulas, limit)
     let sorted = keys.is_empty()
     // DISTINCT, or a sort that no index can save, needs more rows than LIMIT says.
     if distinct || !sorted && order.keys.is_empty() { order.limit = .None }
@@ -452,6 +469,15 @@ fn Planner.operators(mut p: Planner, move bound: BoundQuery, limit: Option<f64>)
     collations.truncate(width)
     if distinct { plan = plan.distinct(collations) }
     if sorted { plan } else { plan.sort(keys, width, order_text) }
+}
+
+/// The order that a scan or an index can give. It wants none if they cannot do that.
+fn order_in_row(keys: Vec<SortKey>, formulas: Vec<Formula>, limit: Option<f64>) -> RowOrder {
+    // `ORDER BY rank` also has the rowid as its second key.
+    if keys.len() == 2 && formulas[keys[0].position] is .Rank(rank) && formulas[keys[1].position] == .Column(rank.view().rowid) && (keys.view_of().all { key => !key.descending && key.nulls_first }) {
+        return RowOrder { keys: [SortKey { position: NO_COLUMN, ..keys[0] }], first_only: false, limit, rank: .Some(rank.get()) }
+    }
+    RowOrder { keys: keys_in_row(keys, formulas), first_only: false, limit }
 }
 
 /// The same keys with the positions of their columns in the whole row. None if a key is not just a column.
@@ -600,6 +626,7 @@ pub fn Planner.rows_to_change(mut p: Planner, table: Name, alias: Option<Name>, 
     p.scopes.push(Scope.new(0))
     // Only a real table can change, so WITH gives this name no other meaning.
     let steps: Vec<JoinStep> = [p.table(table, alias, indexing)?]
+    if where is .Some(expr) { p.note_searches(expr, true)? }
     p.place_where(mut steps, where)?
     p.scopes[0].used.push(p.end() - 1)
     p.join_steps(move steps, RowOrder.any())?.0
@@ -648,6 +675,7 @@ fn ResultItem.declared_name(item: ResultItem, tables: [ScopeTable]) -> str fails
     if item.alias.is_some() { return item.name.clone() }
     let .Column { table, name } = item.value else { return item.name.clone() }
     let found = find_columns(tables, table, name.text)?
+    if found.is_empty() && is_rank_name(name.text) && name.quotes != .Double { return "rank" }
     // A name in double quotes that no table has is a text.
     if found.is_empty() { return item.text.clone() }
     if found[0].value is .At(at) {

@@ -558,23 +558,39 @@ def compare_fulltext(folder):
 
 
 def compare_match_views(folder):
-    """MATCH in views. On its left side, the name of a table changes too. sqlite3 cannot do that, because for it `posts` is a column there."""
+    """MATCH, rank, bm25, highlight, and snippet in views. There, the name of a table changes too where a column could stand. sqlite3 cannot do
+    that, because for it `posts` is a column there."""
     db = folder / "match-views.db"
     programs.create(db)
     before = """SELECT id FROM posts WHERE posts MATCH 'rain' AND NOT "posts" /* here */ MATCH 'snow';
         SELECT id FROM posts AS p WHERE p MATCH 'rain' AND p.title MATCH 'rain OR snow';
         SELECT (SELECT count(*) FROM other AS o WHERE "posts" MATCH 'rain'), (SELECT count(*) FROM other WHERE posts MATCH 'a') FROM posts AS q WHERE EXISTS (SELECT 1 FROM posts WHERE posts MATCH 'rain');
-        SELECT id FROM posts WHERE posts MATCH title || ' : rain'"""
+        SELECT id FROM posts WHERE posts MATCH title || ' : rain';
+        SELECT id, posts.rank < 0, rank = bm25(posts), bm25 ( "posts" , 2.0, n) < 0 FROM posts WHERE posts MATCH 'rain' ORDER BY bm25(posts, 1, 1)/* here */, posts.rank;
+        SELECT highlight(posts, 0, title, 'title'), snippet(posts, -1, '[', ']', '', 5), highlight(title, 'posts', "title"), snippet(posts.title, '[', ']', '', n) FROM posts WHERE posts MATCH 'rain OR sun';
+        SELECT p.rank < 0, bm25(p) < 0, highlight(p, 0, '[', ']'), highlight(p.title, '[', ']') FROM posts AS p WHERE p MATCH 'rain' AND highlight(title, '', '') = title;
+        SELECT (SELECT count(*) FROM other WHERE bm25(posts) < 0 AND posts.rank < 0 AND highlight(posts, 1, 'a', 'b') > '') FROM posts WHERE posts MATCH 'rain';
+        SELECT rank, highlight(posts, '[', ']') FROM (SELECT posts, 7 AS rank FROM other) WHERE posts MATCH 'rain';
+        SELECT o.posts, highlight(o.posts, '[', ']'), rank < 0, highlight(posts, '<', '>') FROM other AS o WHERE posts MATCH 'rain'"""
     after = """SELECT id FROM "all posts" WHERE "all posts" MATCH 'rain' AND NOT "all posts" /* here */ MATCH 'snow';
         SELECT id FROM "all posts" AS p WHERE p MATCH 'rain' AND p.headline MATCH 'rain OR snow';
         SELECT (SELECT count(*) FROM other AS o WHERE "posts" MATCH 'rain'), (SELECT count(*) FROM other WHERE posts MATCH 'a') FROM "all posts" AS q WHERE EXISTS (SELECT 1 FROM "all posts" WHERE "all posts" MATCH 'rain');
-        SELECT id FROM "all posts" WHERE "all posts" MATCH headline || ' : rain'"""
+        SELECT id FROM "all posts" WHERE "all posts" MATCH headline || ' : rain';
+        SELECT id, "all posts".rank < 0, rank = bm25("all posts"), bm25 ( "all posts" , 2.0, n) < 0 FROM "all posts" WHERE "all posts" MATCH 'rain' ORDER BY bm25("all posts", 1, 1)/* here */, "all posts".rank;
+        SELECT highlight("all posts", 0, headline, 'title'), snippet("all posts", -1, '[', ']', '', 5), highlight(headline, 'posts', "headline"), snippet("all posts".headline, '[', ']', '', n) FROM "all posts" WHERE "all posts" MATCH 'rain OR sun';
+        SELECT p.rank < 0, bm25(p) < 0, highlight(p, 0, '[', ']'), highlight(p.headline, '[', ']') FROM "all posts" AS p WHERE p MATCH 'rain' AND highlight(headline, '', '') = headline;
+        SELECT (SELECT count(*) FROM other WHERE bm25("all posts") < 0 AND "all posts".rank < 0 AND highlight("all posts", 1, 'a', 'b') > '') FROM "all posts" WHERE "all posts" MATCH 'rain';
+        SELECT rank, highlight(posts, '[', ']') FROM (SELECT posts, 7 AS rank FROM other) WHERE posts MATCH 'rain';
+        SELECT o.posts, highlight(o.posts, '[', ']'), rank < 0, highlight(posts, '<', '>') FROM other AS o WHERE posts MATCH 'rain'"""
     before, after = ([one.strip() for one in text.split(";")] for text in (before, after))
     programs.run_bqlite(db, """CREATE TABLE posts(id INTEGER PRIMARY KEY, title TEXT, body TEXT, n INT); CREATE TABLE other(posts TEXT); INSERT INTO other VALUES ('a rain');
         INSERT INTO posts VALUES (1, 'body', 'rain', 1), (2, 'snow', 'rain', 2), (3, 'sun', 'title', 3); CREATE FULLTEXT INDEX s ON posts(title, body);""" + "".join(f"CREATE VIEW v{i} AS {sql};" for i, sql in enumerate(before)))
-    look = lambda: programs.run_bqlite(db, "".join(f"SELECT '--'; SELECT * FROM v{i};" for i in range(3)))
+    # In v3, the title of each row must be the name of a column.
+    look = lambda: programs.run_bqlite(db, "".join(f"SELECT '--'; SELECT * FROM v{i};" for i in range(len(before)) if i != 3))
     rows = look()
-    check(rows == ["--", "1", "--", "2", "--", "1|1", "1|1", "1|1"], "the views have other rows", rows)
+    wanted = ["--", "1", "--", "2", "--", "1|1", "1|1", "1|1", "--", "1|1|1|1", "2|1|1|1", "--", "body|[rain]|body|body", "snow|[rain]|snow|snow", "sunsuntitle|[sun]|postssunsun|[sun]", "--",
+              "1|1|body|body", "1|1|snow|snow", "--", "1", "1", "--", "7|a [rain]", "--", "a rain|a [rain]|1|a <rain>"]  # fmt: skip
+    check(rows == wanted, "the views have other rows", rows)
     programs.run_bqlite(db, 'ALTER TABLE posts RENAME TO "all posts"; ALTER TABLE "all posts" RENAME title TO headline;')
     texts = programs.run_bqlite(db, "SELECT sql FROM sqlite_master WHERE type = 'view' ORDER BY name;")
     check(texts == [f"CREATE VIEW v{i} AS {sql}" for i, sql in enumerate(after)], "the names in a view with MATCH", *texts)

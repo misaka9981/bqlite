@@ -12,6 +12,8 @@ struct WordSearch {
     width: u64,
     /// The conditions. A row must fulfil all of them.
     parts: Vec<WordCondition>,
+    /// If the best rows come first, how good they are. It has at most one.
+    rank: Vec<Rank>,
 }
 
 struct WordCondition {
@@ -25,7 +27,13 @@ struct WordCondition {
 }
 
 /// The search is on its way through the lists.
-struct WordScan { rows: FoundRows, next: Option<i64>, last: i64 }
+struct WordScan {
+    rows: FoundRows,
+    next: Option<i64>,
+    last: i64,
+    /// All rows, if the best ones come first. It has at most one heap, and then `next` is always `None`.
+    best: Vec<std.BinaryHeap<RankedRow>> = [],
+}
 
 // --- Whether an index can help ---
 
@@ -38,8 +46,12 @@ const CUT_COST: f64 = 1.0
 /// The texts of the condition as columns of the index. `None` if the index does not have all of them, or if the query is not known
 /// before the scan.
 fn FullText.texts_of(index: FullText, search: Match, schema: Schema, first: u64) -> Option<Vec<(u64, u64)>> {
+    if search.query.avoids(first, first + schema.columns.len() + 1, true) { index.columns_of(search, schema, first) } else { .None }
+}
+
+/// The same, no matter when the query is known.
+fn FullText.columns_of(index: FullText, search: Match, schema: Schema, first: u64) -> Option<Vec<(u64, u64)>> {
     let rowid = first + schema.columns.len()
-    if !search.query.avoids(first, rowid + 1, true) { return .None }
     let texts: Vec<(u64, u64)> = []
     for text in search.texts {
         let .Column(at) = text.value else { return .None }
@@ -72,8 +84,13 @@ fn TableSource.word_accesses(source: TableSource, first: u64, conditions: Vec<Co
         let access = access_by(.None, [KeyColumn { at: rowid, part: KeyPart { collation: .Binary, descending: false } }], schema, first, ranges, order)
         access.uses = [at - first for at in first..rowid + 1 if rest.contains(at)]
         access.covers = access.uses.view_of().all { at => at == schema.columns.len() }
-        access.words = [WordSearch { index: index.name.clone(), words: index.words(), width: index.columns.len(), parts }]
-        found.push(access)
+        access.words = [WordSearch { index: index.name.clone(), words: index.words(), width: index.columns.len(), parts, rank: [] }]
+        found.push(access.clone())
+        if order.rank is .Some(rank) && rank.is_of(access.words[0].parts) {
+            access.words[0].rank = [rank.clone()]
+            access.in_order = true
+            found.push(access)
+        }
     }
     found
 }
@@ -114,30 +131,31 @@ fn TableSource.missed_index(source: TableSource, first: u64, conditions: Vec<Con
 fn WordSearch.scan(words: WordSearch, access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> WordScan needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let range = access.rowid_range(false, outer, mut pager, mut queries)?
     let nothing = WordScan { rows: FoundRows.new(.Nothing, .Forward, []), next: .None, last: 0 }
+    if !words.rank.is_empty() { return WordScan { best: [words.rank[0].best_rows(range, outer, mut pager, mut queries)?], ..nothing } }
     let inputs: Vec<FoundRows> = []
     for part in words.parts {
-        let .Some(query) = part.query(outer, mut pager, mut queries)? else { return nothing }
+        let .Some(query) = part.search.query_for(Here { outer, row: [] }, mut pager, mut queries)? else { return nothing }
         inputs.push(query.rows(SearchedIndex { words: words.words.clone(), width: words.width, texts: part.texts.clone() }, access.direction, mut pager)?)
     }
     let (start, last) = if access.direction == .Forward { (range.from, range.to) } else { (range.to, range.from) }
     WordScan { rows: if inputs.len() == 1 { inputs[0].clone() } else { FoundRows.new(.All, access.direction, move inputs) }, next: .Some(start), last }
 }
 
-/// The query for these outer rows. `None` if it is NULL.
-fn WordCondition.query(part: WordCondition, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Option<WordQuery> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
-    if part.search.ready is .Some(query) { return .Some(query.clone()) }
-    let v = part.search.query.value(Here { outer, row: [] }, mut pager, mut queries)?
-    if v is .Null { return .None }
-    let known = pager.facts.word_query(bytes_of(v), part.search.names)?
-    .Some(pager.facts.word_queries[known].query.clone())
-}
-
+/// The next row. This runs for each row that is found, so it is part of the loop there.
+@inline
 fn WordScan.next(mut scan: WordScan, mut pager: Pager) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
-    let from = scan.next ?? return .None
+    let .Some(from) = scan.next else { return scan.next_best() }
     let found = scan.rows.find(mut pager, from)?
     if found is .Some(doc) && scan.rows.direction.is_before(scan.last, doc) { found = .None }
     scan.next = if found is .Some(doc) { scan.rows.direction.behind(doc) } else { .None }
     found
+}
+
+/// The best row that is left. It is apart from `next`, which has to stay small.
+@inline(never)
+fn WordScan.next_best(mut scan: WordScan) -> Option<i64> {
+    if scan.best.is_empty() { return .None }
+    if scan.best[0].pop() is .Some(found) { .Some(found.row) } else { .None }
 }
 
 // --- EXPLAIN ---
@@ -146,9 +164,9 @@ fn WordSearch.description(words: WordSearch, mut pager: Pager, mut queries: Vec<
     let texts: Vec<str> = []
     for part in words.parts {
         let what = if part.search.query.is_constant() {
-            if part.query([], mut pager, mut queries)? is .Some(query) { query.shown(part.search.names) } else { "nothing" }
+            if part.search.query_for(Here { outer: [], row: [] }, mut pager, mut queries)? is .Some(query) { query.shown(part.search.names) } else { "nothing" }
         } else { "a query that comes from another row or query" }
         texts.push(if part.column is .Some(column) { "$what in $column" } else { what })
     }
-    "the full-text index ${words.index}, looking for ${std.text.join(texts, ", and for ")}"
+    "the full-text index ${words.index}, looking for ${std.text.join(texts, ", and for ")}${if words.rank.is_empty() { "" } else { ", the best rows first" }}"
 }

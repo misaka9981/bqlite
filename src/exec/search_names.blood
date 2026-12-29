@@ -1,0 +1,235 @@
+namespace bqlite
+
+// What `rank`, `bm25`, `highlight`, and `snippet` mean. They belong to the searches of a table in the same query:
+//
+//   SELECT title, rank FROM posts WHERE posts MATCH 'rain' AND id > 5 ORDER BY rank
+//
+// A search is a MATCH that stands alone in WHERE or ON, or between ANDs. So every row of the answer fulfils it. In `posts MATCH 'rain' OR
+// id = 5` it would not, and nobody could say how well row 5 fits. How the rows are found makes no difference.
+
+/// A search in WHERE or ON, with its table or one of its columns on the left.
+struct TableSearch {
+    value: Expr,
+    query: Expr,
+    /// Whether the left side is the table.
+    of_table: bool,
+    /// Whether each row of the query fulfils it. A row of an outer join can be there without its condition.
+    is_sure: bool,
+    /// The names that AS gives in this query. The expressions around the function may not see them.
+    aliases: Vec<Alias>,
+}
+
+// --- The searches of a query ---
+
+/// Remembers the searches of a condition, before anything in the query is read.
+fn Planner.note_searches(mut p: Planner, condition: Expr, is_sure: bool) fails { Refused } {
+    match condition {
+        .Binary { op: .And, left, right } => { p.note_searches(left, is_sure)?; p.note_searches(right, is_sure)? }
+        .Match { value, query } => {
+            let top = p.scopes.len() - 1
+            if p.scopes[top].meant_by(value, true) is .Some((i, of_table)) {
+                p.scopes[top].tables[i].searches.push(TableSearch { value: value.clone(), query: query.clone(), of_table, is_sure, aliases: p.scopes[top].aliases.clone() })
+            }
+        }
+        .Function { .. } => if hinted(condition)? is .Some(inner) { p.note_searches(inner, is_sure)? },
+        _ => {}
+    }
+}
+
+/// The table that the left side of a MATCH means, and whether it means the whole table. As everywhere, a column comes first, and an
+/// alias last.
+fn Scope.meant_by(scope: Scope, value: Expr, sees_aliases: bool) -> Option<(u64, bool)> {
+    let .Column { table: prefix, name } = value else { return .None }
+    let fits = scope.tables.find_index { table => (if prefix is .Some(wanted) { std.text.eq_ignore_ascii_case(wanted.text, table.name) } else { true }) && (table.find(name.text).is_some() || table.rowid.is_some() && is_rowid_name(name.text)) }
+    if fits is .Some(i) { return .Some((i, false)) }
+    if prefix.is_some() { return .None }
+    if (scope.tables.find_index { table => std.text.eq_ignore_ascii_case(table.name, name.text) }) is .Some(i) { return .Some((i, true)) }
+    if !sees_aliases { return .None }
+    let at = scope.aliases.find_index { alias => std.text.eq_ignore_ascii_case(alias.name, name.text) }?
+    scope.meant_by(scope.aliases[at].value, false)
+}
+
+/// Search number `k` of a table, with its names as they are in WHERE of its query. `needs_row` says whether the texts are read too, or only
+/// the query, and it can say so when it has seen the query.
+fn Planner.read_search(mut p: Planner, level: u64, i: u64, k: u64, for_rank: bool) -> (Match, bool) fails { Refused } {
+    let TableSearch { value, query, is_sure, aliases, .. } = p.scopes[level].tables[i].searches[k].clone()
+    let outside = std.mem.replace(mut p.scopes[level].aliases, aliases)
+    let hidden = [scope.hidden for scope in p.scopes]
+    for inner in level + 1..p.scopes.len() { p.scopes[inner].hidden = true }
+    let before = p.count_uses()
+    let (names, texts) = p.searched_texts(value)?
+    let (used, outer) = p.forget_uses(before, level)
+    let (query, ready) = p.read_query(query, names, .Match { value, query: query.clone() })?
+    let needs_row = !for_rank && (if ready is .Some(known) { known.has_idle_phrases(is_sure) } else { true })
+    if needs_row { p.use_values(level, used, outer) }
+    for inner in level + 1..p.scopes.len() { p.scopes[inner].hidden = hidden[inner] }
+    p.scopes[level].aliases = outside
+    (Match { texts, names, query, ready }, needs_row)
+}
+
+/// How many values each scope used so far.
+fn Planner.count_uses(p: Planner) -> Vec<(u64, u64)> { [(scope.used.len(), scope.outer.len()) for scope in p.scopes] }
+
+/// Goes back to these numbers. Returns what the scope `level` used since then.
+fn Planner.forget_uses(mut p: Planner, before: Vec<(u64, u64)>, level: u64) -> (Vec<u64>, Vec<u64>) {
+    let (used, outer) = (p.scopes[level].used.view_of()[before[level].0..].to_vec(), p.scopes[level].outer.view_of()[before[level].1..].to_vec())
+    for i in 0..before.len() {
+        p.scopes[i].used.truncate(before[i].0)
+        p.scopes[i].outer.truncate(before[i].1)
+    }
+    (used, outer)
+}
+
+// --- rank ---
+
+fn is_rank_name(name: str) -> bool { std.text.eq_ignore_ascii_case(name, "rank") }
+
+/// What `rank` or `posts.rank` means in the scope `level`. No column and no alias there has this name. `None` if no table has a search.
+fn Planner.bind_rank_name(mut p: Planner, level: u64, prefix: Option<Name>) -> Option<Bound> fails { Refused } {
+    let found: Vec<u64> = [i for i in 0..p.scopes[level].tables.len() if !p.scopes[level].tables[i].searches.is_empty() && (if prefix is .Some(wanted) { std.text.eq_ignore_ascii_case(wanted.text, p.scopes[level].tables[i].name) } else { true })]
+    if found.is_empty() { return .None }
+    if found.len() > 1 { fail Refused { reason: "ambiguous column name: rank. ${found.len()} tables have a search here, so write ${p.scopes[level].tables[found[0]].name}.rank" } }
+    if p.search.is_on {
+        if prefix is .Some(table) && p.scopes[level].tables[found[0]].is_wanted { p.note_table(table) }
+        return .Some(plain(.Constant(.Null), []))
+    }
+    .Some(p.bind_rank(level, found[0], [], "rank")?)
+}
+
+/// The rank of a row for all searches of its table.
+fn Planner.bind_rank(mut p: Planner, level: u64, i: u64, weights: Vec<Bound>, what: str) -> Bound fails { Refused } {
+    let ScopeTable { name, table, rowid, .. } = p.scopes[level].tables[i].clone()
+    let .Some(at) = rowid else { fail Refused { reason: "${if name.starts_with("(") { "this table" } else { name }} is a query, and $what needs a table, because it counts the words of all rows. Use $what inside the query" } }
+    let stored = p.catalog.open(table)?
+    let first = at - stored.schema.columns.len()
+    let searches: Vec<RankedSearch> = []
+    for k in 0..p.scopes[level].tables[i].searches.len() {
+        if !weights.is_empty() && !p.scopes[level].tables[i].searches[k].of_table { fail Refused { reason: "the weights of bm25 are for the columns of the full-text index, so every search must be for the whole table, as in $name MATCH ..., and not only for ${p.scopes[level].tables[i].searches[k].value}" } }
+        let (search, _) = p.read_search(level, i, k, true)?
+        if !(search.texts.view_of().all { text => text.value.avoids(0, first, true) && text.value.avoids(at + 1, std.u64.MAX, true) }) { fail Refused { reason: "$what cannot use a search in a column that several tables share. Write the table before the column" } }
+        searches.push(p.scopes[level].tables[i].ranked(search, stored, first))
+    }
+    if level == 0 { p.ranks += 1 }
+    // It reads nothing else of the row.
+    p.use_column(level, ScopeColumn { name: "rowid", affinity: .None, collation: .None, labels: .None, value: .At(at) })
+    plain(.Rank(Box.new(Rank { rowid: at, searches, weights: formulas_of(weights) })), weights)
+}
+
+/// Decides where the numbers for a search come from.
+fn ScopeTable.ranked(table: ScopeTable, search: Match, stored: Table, first: u64) -> RankedSearch {
+    for index in stored.fulltexts {
+        let allowed = match table.indexing { .Any => true, .None => false, .By(name) => std.text.eq_ignore_ascii_case(name.text, index.name) }
+        if !allowed || index.rules != CUT_RULES { continue }
+        if index.columns_of(search, stored.schema, first) is .Some(texts) { return RankedSearch { search: search.clone(), indexes: [index.clone()], tables: [], texts, first } }
+    }
+    RankedSearch { search: search.clone(), indexes: [], tables: [stored.clone()], texts: [(i, i) for i in 0..search.texts.len()], first }
+}
+
+/// Why a name that would be `rank` means nothing.
+fn Planner.no_rank(p: Planner, prefix: Option<Name>, name: Name) fails { Refused } {
+    let shown = if prefix is .Some(table) { "${table.text}.${name.text}" } else { name.text.clone() }
+    p.check_search_allowed(shown)?
+    fail Refused { reason: "there is no column $shown, and rank as the fit of a row needs a search. ${p.how_to_search(if prefix is .Some(table) { table.text } else { "posts" })}" }
+}
+
+/// What is missing if a function has no search.
+fn Planner.how_to_search(p: Planner, table: str) -> str {
+    if !p.keeps_rows { return "RETURNING has none, because the row is there without a search" }
+    "Write one into WHERE of the same query, as in $table MATCH 'rain', alone or between ANDs"
+}
+
+// --- The functions ---
+
+fn is_search_function(word: str) -> bool { word == "bm25" || word == "highlight" || word == "snippet" }
+
+fn how_to(word: str) -> str {
+    match word {
+        "bm25" => "Write bm25(posts), or bm25(posts, 10.0, 1.0) with a weight for each column of the full-text index",
+        "highlight" => "Write highlight(title, '<b>', '</b>'), or highlight(posts, 0, '<b>', '</b>') with the number of a column of the full-text index",
+        _ => "Write snippet(body, '<b>', '</b>', '...', 10), or snippet(posts, 1, '<b>', '</b>', '...', 10) with the number of a column of the full-text index",
+    }
+}
+
+@inline(never)
+fn Planner.bind_search_function(mut p: Planner, word: str, distinct: bool, arguments: Vec<Expr>, expr: Expr) -> Bound fails { Refused } {
+    p.check_search_allowed("$word()")?
+    if distinct { fail Refused { reason: "DISTINCT is only for aggregate functions, and $word is not one" } }
+    let count = arguments.len()
+    let is_right = match word { "bm25" => count >= 1, "highlight" => count == 3 || count == 4, _ => count == 5 || count == 6 }
+    if !is_right { fail Refused { reason: "${wrong_count(word, count).reason}. ${how_to(word)}" } }
+    // The table comes first, or one of its columns. An odd number of arguments is about a column.
+    let of_table = word == "bm25" || count % 2 == 0
+    let .Column { table: prefix, name } = arguments[0] else { fail Refused { reason: "the first argument of $expr must be the name of ${if of_table { "a table" } else { "a column" }}. ${how_to(word)}" } }
+    if of_table && prefix.is_some() { fail Refused { reason: "the first argument of $expr must be the name of a table. ${how_to(word)}" } }
+    if p.search.is_on {
+        if of_table { p.note_searched_table(name) } else { let _ = p.bind(arguments[0])? }
+        for argument in arguments.view_of()[1..] { let _ = p.bind(argument)? }
+        return plain(.Constant(.Null), [])
+    }
+    let found = if of_table { p.table_named(name) } else { p.table_with(arguments[0]) }
+    let .Some((level, i)) = found else {
+        if !of_table && p.table_named(name).is_some() { fail Refused { reason: "${name.text} in $expr is a table, so the number of a column must come next. ${how_to(word)}" } }
+        // This says best what is wrong with the name of a column.
+        if !of_table { let _ = p.bind(arguments[0])? }
+        fail Refused { reason: "there is no table ${name.text} in this query, but $expr needs one with a search. ${how_to(word)}" }
+    }
+    if p.scopes[level].tables[i].searches.is_empty() { fail Refused { reason: "$expr needs a search. ${p.how_to_search(p.scopes[level].tables[i].name)}" } }
+    let rest = p.bind_all(arguments.slice(1, count))?
+    for one in rest { no_enum(one, expr)? }
+    if word == "bm25" { return p.bind_rank(level, i, rest, "bm25")? }
+    p.bind_marks(word, level, i, arguments, rest, of_table, name)?
+}
+
+/// `highlight` and `snippet`. `rest` is what comes after the first argument.
+fn Planner.bind_marks(mut p: Planner, word: str, level: u64, i: u64, arguments: Vec<Expr>, rest: Vec<Bound>, of_table: bool, name: Name) -> Bound fails { Refused } {
+    let is_snippet = word == "snippet"
+    let texts: Vec<Formula> = []
+    let number: Vec<Formula> = []
+    let signs = formulas_of(rest)
+    if of_table {
+        let before = p.count_uses()
+        texts = [text.value.clone() for text in p.whole_table(level, i, name)?.1]
+        let _ = p.forget_uses(before, level)
+        signs = signs.slice(1, signs.len())
+        if plain_value(arguments[1]) is .Some(v) {
+            // Then only this text must be read.
+            let n = integer_of(v)
+            check_text_number(n, texts.len(), is_snippet)?
+            if n >= 0 { texts = [texts[n.to_u64()].clone()] }
+        } else { number = [rest[0].formula.clone()] }
+        for text in texts { if text is .Column(at) { p.use_values(level, [at], []) } }
+    } else { texts = [p.bind(arguments[0])?.with_label().formula.clone()] }
+    if is_snippet && plain_value(arguments[arguments.len() - 1]) is .Some(size) { check_snippet_size(integer_of(size))? }
+    let searches: Vec<MarkingSearch> = []
+    for k in 0..p.scopes[level].tables[i].searches.len() {
+        let (search, needs_row) = p.read_search(level, i, k, false)?
+        let columns: Vec<Option<u64>> = []
+        for text in texts { columns.push(if (search.texts.find_index { one => one.value == text }) is .Some(at) { .Some(search.texts[at].column) } else { .None }) }
+        searches.push(MarkingSearch { search, columns, needs_row })
+    }
+    plain(.Marks(Box.new(Marks { is_snippet, texts, number, signs, searches })), rest)
+}
+
+/// The innermost table with this name, and its scope.
+fn Planner.table_named(p: Planner, name: Name) -> Option<(u64, u64)> {
+    let level = p.scopes.len()
+    while level > 0 {
+        level -= 1
+        if p.scopes[level].hidden { continue }
+        if (p.scopes[level].tables.find_index { table => std.text.eq_ignore_ascii_case(table.name, name.text) }) is .Some(i) { return .Some((level, i)) }
+    }
+    .None
+}
+
+/// The table with the column that a name means, and its scope. An alias can stand for a column.
+fn Planner.table_with(p: Planner, column: Expr) -> Option<(u64, u64)> {
+    let level = p.scopes.len()
+    while level > 0 {
+        level -= 1
+        if p.scopes[level].hidden { continue }
+        if p.scopes[level].meant_by(column, true) is .Some((i, of_table)) { return if of_table { .None } else { .Some((level, i)) } }
+    }
+    .None
+}
+
+fn Planner.note_searched_table(mut p: Planner, name: Name) { if p.table_named(name) is .Some((level, i)) && p.scopes[level].tables[i].is_wanted { p.note_table(name) } }

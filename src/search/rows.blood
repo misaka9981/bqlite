@@ -51,7 +51,13 @@ const MANY_ROWS: u64 = 1000
 
 /// What a query searches: the words of an index with this many columns. `texts` has the number of each searched text in the names of the
 /// query, and in the columns of the index.
-struct SearchedIndex { words: IndexTree, width: u64, texts: Vec<(u64, u64)> }
+struct SearchedIndex {
+    words: IndexTree,
+    width: u64,
+    texts: Vec<(u64, u64)>,
+    /// Whether somebody asks where the words stand, although it does not matter for the rows.
+    wants_places: bool = false,
+}
 
 fn FoundRows.new(move kind: FoundKind, direction: Direction, move inputs: Vec<FoundRows>) -> FoundRows {
     FoundRows { kind, direction, inputs, lists: [], few: FewRows { rows: [], places: std.bytes.Bytes.new(), at: 0 }, doc: .None, ended: false, places: [], others: [] }
@@ -74,7 +80,7 @@ fn Phrase.rows(phrase: Phrase, index: SearchedIndex, direction: Direction, mut p
     // One word, no matter where: then its places do not matter.
     let alone = phrase.words.len() == 1 && everywhere
     let inputs: Vec<FoundRows> = []
-    for word in phrase.words { inputs.push(if word.is_start { rows_of_start(word.letters, index.words, !alone, direction, mut p)? } else { rows_of_word(word.letters, index.words, direction) }) }
+    for word in phrase.words { inputs.push(if word.is_start { rows_of_start(word.letters, index.words, !alone || index.wants_places, direction, mut p)? } else { rows_of_word(word.letters, index.words, direction) }) }
     if alone { return inputs[0].clone() }
     let kind = FoundKind.Phrase { offsets: [word.offset for word in phrase.words], columns: if everywhere { .None } else { .Some(columns) } }
     FoundRows.new(kind, direction, move inputs)

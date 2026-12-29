@@ -13,7 +13,8 @@ For every history, a fresh SQLite in memory runs the same transactions one after
 SQLite does not know what bqlite wrote down about reads. So this finds a read that is missing there.
 
 In two of three histories, a table has a full-text index. SQLite has no such index, so its words are compared with the rows in the end.
-For MATCH, SQLite calls a function of compare_match.py, which reads the texts and knows nothing about the index.
+For MATCH, SQLite calls a function of compare_match.py, which reads the texts and knows nothing about the index. For rank, it calls the judge
+of compare_rank.py, with all texts of the table as they are for this statement.
 
 With threads, nobody knows before which commit comes first. But `.sessions` says of the last transaction of a session which
 commit it saw, which one it made, and how many commits its sync saved. This is enough to put all of them in their order.
@@ -24,6 +25,8 @@ commit it saw, which one it made, and how many commits its sync saved. This is e
 import collections
 import concurrent.futures
 import contextlib
+import functools
+import json
 import os
 import pathlib
 import random
@@ -36,11 +39,12 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import compare_match
+import compare_rank
 import compare_search
 import programs
 from programs import check
 
-HISTORIES = 120
+HISTORIES = 150
 WITH_THREADS = 80
 TABLES = ("p", "c", "k")
 # Only some builds of SQLite have `sqlite_stat4`, for more numbers of ANALYZE.
@@ -53,7 +57,7 @@ FREE = 1000000
 CONFLICT = "Please try again"
 # What the changes must do sometimes. See `History.count`.
 KINDS = ("RETURNING shows a row", "RETURNING has a query", "a statement without BEGIN has RETURNING", "RETURNING shows nothing, because the statement fails", "DO NOTHING skips a row", "DO UPDATE changes a row",
-         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped", "ALTER TABLE changes a table", "MATCH finds a row", "MATCH finds nothing", "a change has MATCH")
+         "a view gives rows", "a WITH gives rows", "a WITH reads its own name", "a WITH before a change", "a view is created or dropped", "ALTER TABLE changes a table", "MATCH finds a row", "MATCH finds nothing", "a change has MATCH", "rank gives a number", "a change has rank")
 
 
 class Step:
@@ -87,7 +91,7 @@ class Step:
         if self.sql.startswith("REINDEX"):
             return "SELECT 1 WHERE 0"
         if not self.tokens:
-            return in_rowid_order(self.sql)
+            return in_rowid_order(with_judge(self.sql))
         # The rows of `look`, and the rows of RETURNING without those that DO UPDATE changed.
         answers = [line.removeprefix("new|").split("|")[:2] for line in self.rows]
         chosen = {int(token): int(rowid) for token, rowid in answers if token in map(str, self.tokens)}
@@ -115,7 +119,7 @@ class Step:
 
     def run_first(self, db):
         """For a step of sqlite3 itself."""
-        self.rows, self.error = self.answer_of(db, in_rowid_order(self.sql))
+        self.rows, self.error = self.answer_of(db, in_rowid_order(with_judge(self.sql)))
 
     def run_again(self, db):
         """What is different in SQLite, or an empty text."""
@@ -145,6 +149,30 @@ def in_rowid_order(sql):
     """bqlite changes rows in the order of their rowids. SQLite can take the order of an index, and then OR IGNORE can skip another row,
     or a query in RETURNING counts something else."""
     return re.sub(r"^((?:WITH .*\) )?(?:UPDATE (?:OR \w+ )?\w+|DELETE FROM \w+)) (SET|WHERE)", r"\1 NOT INDEXED \2", sql)
+
+
+def with_judge(sql):
+    """Puts functions in the place of rank and highlight. `texts` are those of the whole table. SQLite reads them once, before the first change."""
+    if not (found := re.search(r"(\w+) MATCH ('[^']*')", sql)):
+        return sql
+    column, query = found.groups()
+    texts = f"(SELECT json_group_array({column}) FROM {dict(name='p', p='c', y='k')[column]})"
+    sql = sql.replace("ORDER BY rank", "ORDER BY rank, rowid").replace("highlight(", f"mark({query}, ")
+    return re.sub(r"\brank\b", f"fit({query}, {column}, {texts})", sql)
+
+
+@functools.lru_cache(100)
+def judge_of(texts):
+    return compare_rank.Judge(dict(enumerate({"x": text} for text in json.loads(texts))), ["x"])
+
+
+def fit(query, text, texts):
+    judge = judge_of(texts)
+    return judge.rank(next(id for id, row in judge.rows.items() if row["x"] == text), "", "table", query)
+
+
+def mark(query, text, *_):
+    return judge_of(json.dumps([text])).highlight(0, "x", "table", query)
 
 
 class Transaction:
@@ -201,9 +229,11 @@ class Transaction:
 
 
 def connect(path, **settings):
-    """SQLite calls the function `match` for the operator MATCH."""
+    """SQLite calls the function `match` for the operator MATCH. For `fit` and `mark`, see `with_judge`."""
     db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, **settings)
     db.create_function("match", 2, lambda query, text: compare_match.finds(query, ["x"], {0: text}))
+    db.create_function("fit", 3, fit)
+    db.create_function("mark", 4, mark)
     return db
 
 
@@ -326,9 +356,23 @@ class Generator:
             f"WITH RECURSIVE w(x, d) AS (SELECT {number}, 0 FROM {table} WHERE {where} UNION SELECT k.x + 1, d + 1 FROM w JOIN k ON k.x = w.x WHERE d < 3) SELECT count(*), sum(x) FROM w",
         ]))  # fmt: skip
 
+    def ranked(self):
+        """A query with the rank, which depends on the texts of all rows, or with highlight, which does not. The rank is a whole number here,
+        because the last digits of the two programs can differ."""
+        table = self.rng.choice(TABLES)
+        number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
+        fit, where = "CAST(round(rank * 1000000) AS INTEGER)", f"{text} MATCH {self.search(table)}"
+        return Step(self.rng.choice([
+            f"SELECT rowid, {fit} FROM {table} WHERE {where}", f"SELECT rowid, {fit}, {number} FROM {table} WHERE {where} AND {number} > {self.number()}", f"SELECT rowid, {fit} FROM {table} WHERE {where} ORDER BY rank LIMIT 2",
+            f"SELECT rowid, {number} FROM {table} WHERE {where} ORDER BY rank LIMIT 3", f"SELECT rowid, highlight({text}, '«', '»') FROM {table} WHERE {where}",
+            f"UPDATE {table} SET {number} = abs({fit}) % {self.width * 5} WHERE {where}", f"DELETE FROM {table} WHERE {where} AND {fit} < -{self.rng.choice([200000, 700000])}",
+        ]))  # fmt: skip
+
     def select(self):
         if self.rng.random() < 0.25:
             return self.with_or_view()
+        if self.rng.random() < 0.15:
+            return self.ranked()
         table = self.rng.choice(TABLES)
         number, text = {"p": ("a", "name"), "c": ("b", "p"), "k": ("x", "y")}[table]
         where = self.condition(table)
@@ -423,6 +467,8 @@ class History:
             self.seen["MATCH finds a row"] += is_query and bool(step.rows)
             self.seen["MATCH finds nothing"] += is_query and not step.rows
             self.seen["a change has MATCH"] += step.sql.startswith(("UPDATE", "DELETE"))
+            self.seen["rank gives a number"] += " rank" in step.sql.replace("(", " ") and is_query and bool(step.rows)
+            self.seen["a change has rank"] += "rank" in step.sql and step.sql.startswith(("UPDATE", "DELETE"))
         if " RETURNING " not in step.sql:
             return
         shown = [line.split("|")[1] for line in step.rows if line.startswith("new|")]
@@ -605,6 +651,10 @@ class History:
         if transaction.twin:
             transaction.twin.close()
 
+    def was_alone(self, number):
+        """Whether this commit can come from a time when only its session was open. Then nobody kept a list of its changes."""
+        return False
+
     def check_reason(self, transaction, error, changed, last):
         """The message must name a commit that came after the snapshot."""
         later = {number: self.commits[number] for number in range(transaction.snapshot + 1, last + 1)}
@@ -612,7 +662,7 @@ class History:
             blamed = later.get(int(found[1]))
             fits = blamed is not None and blamed.session == int(found[2])
         else:
-            fits = "somebody else changed the file" in error and any(other.kind == "sqlite3" for other in later.values())
+            fits = "somebody else changed the file" in error and any(other.kind == "sqlite3" or self.was_alone(number) for number, other in later.items())
         if not fits or transaction.kind != "BEGIN CONCURRENT" or not changed:
             self.fail("a transaction failed without a reason", error, f"it saw commit {transaction.snapshot}, and the last one is {last}")
 
@@ -702,6 +752,11 @@ class ParallelHistory(History):
         for file in files:
             file.unlink()
         return collections.Counter({f"threads, {what}": number for what, number in self.seen.items()})
+
+    def was_alone(self, number):
+        """The files start one after another. On a busy computer, the first one can make commits before the second one is open."""
+        until = [self.commits[i] for i in range(self.first + 1, number + 1)]
+        return all(one.session == until[0].session and one.kind != "BEGIN CONCURRENT" for one in until)
 
     # --- What the files do ---
 

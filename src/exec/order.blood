@@ -314,7 +314,7 @@ fn JoinSearch.first_tables(mut search: JoinSearch) -> Vec<JoinedSet> {
         let start = if search.steps[i].source is .Table(_) { 0.0 } else { estimate.cost }
         search.add(mut set, [], JoinChoice { step: i, way: .Alone, meeting, estimate }, start, 0.0, search.order.keys.is_empty())
         if search.alone[i].in_order is .Some(access) {
-            search.add(mut set, [], JoinChoice { step: i, way: .InOrder, meeting, estimate: access.estimate.with_rows(access.left) }, start, 0.0, true)
+            search.add(mut set, [], JoinChoice { step: i, way: .InOrder, meeting, estimate: access.estimate.with_rows(access.left) }, access.start, 0.0, true)
         }
         level.push(set)
     }

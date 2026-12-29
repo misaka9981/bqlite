@@ -267,6 +267,7 @@ fn IndexTree.search(t: IndexTree, mut p: Pager, number: u32, key: [Value], side:
 
 /// Adds an entry. The index must not have it. The entry waits at first: see waiting.blood.
 pub fn IndexTree.insert(t: IndexTree, mut p: Pager, entry: Vec<Value>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Reserved {
+    p.forget_texts(t.root)
     p.waiting.add(t, entry)
     if p.keeps_changes { p.note_tree_change(.AddEntry { tree: t.clone(), entry: entry.clone() }) }
     if p.waiting.is_full() { p.write_all_waiting()? }

@@ -354,6 +354,28 @@ WRONG = {
 }
 
 
+def with_damage(folder, data, changes, asks, healthy):
+    """Runs the queries `asks` in copies of a file with other bytes at some places. Each one has an answer or an error."""
+
+    def damaged(number, change):
+        db, bytes_ = folder / f"damaged{number}.db", bytearray(data)
+        for at, byte in change.items():
+            bytes_[at] = byte
+        db.write_bytes(bytes_)
+        try:
+            done = subprocess.run([programs.bqlite, "shell", str(db)], input=asks.encode(), capture_output=True, timeout=30, env=programs.settings(str(number)))
+        except subprocess.TimeoutExpired:
+            check(False, "a damaged index makes a query endless", change)
+        errors = done.stderr.decode().splitlines()
+        check(done.returncode in (0, 1) and all(re.match(r"error near line \d+: .*(damaged|is not in|does not)", line) for line in errors), "a damaged index gives another error, or a crash", change, done.returncode, *errors[:3])
+        db.unlink()
+        return collections.Counter(damaged=1, refused=bool(errors), other=not errors and done.stdout != healthy)
+
+    counts = sum(programs.run_together([(damaged, i, change) for i, change in enumerate(changes)]), collections.Counter())
+    check(counts["refused"] > counts["damaged"] / 5, "the damage does not test much", counts)
+    return counts
+
+
 def damage(folder):
     """Damage gives an error, and never a crash or an endless loop."""
     good = folder / "good.db"
@@ -400,23 +422,7 @@ def damage(folder):
         start = (rng.choice([root, *children]) - 1) * size
         changes.append({start + (rng.randrange(60) if rng.random() < 0.5 else rng.randrange(size)): rng.choice([0, 1, 2, 4, 5, 10, 127, 128, 255, rng.randrange(256)]) for _ in range(rng.choice([1, 1, 2]))})
 
-    def damaged(number, change):
-        db, bytes_ = folder / f"damaged{number}.db", bytearray(data)
-        for at, byte in change.items():
-            bytes_[at] = byte
-        db.write_bytes(bytes_)
-        try:
-            done = subprocess.run([programs.bqlite, "shell", str(db)], input=asks.encode(), capture_output=True, timeout=30, env=programs.settings(str(number)))
-        except subprocess.TimeoutExpired:
-            check(False, "a damaged index makes a query endless", change)
-        errors = done.stderr.decode().splitlines()
-        check(done.returncode in (0, 1) and all(re.match(r"error near line \d+: .*(damaged|is not in|does not)", line) for line in errors), "a damaged index gives another error, or a crash", change, done.returncode, *errors[:3])
-        db.unlink()
-        return collections.Counter(damaged=1, refused=bool(errors), other=not errors and done.stdout != healthy)
-
-    counts = sum(programs.run_together([(damaged, i, change) for i, change in enumerate(changes)]), collections.Counter())
-    check(counts["refused"] > counts["damaged"] / 5, "the damage does not test much", counts)
-    return counts
+    return with_damage(folder, data, changes, asks, healthy)
 
 
 def main():

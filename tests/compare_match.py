@@ -316,7 +316,7 @@ class Case:
     def for_sqlite3(self, sql):
         def call(found):
             left, right = found[1], found[2]
-            if left in ("p", "q"):
+            if left in ("p", "q", "r"):
                 return f"finds('table', {right}, {', '.join(f'{left}.{column}' for column in self.columns)})"
             what = {"p.title": "title", "q.title": "title", "p.body": "title", "headline": "headline", "t": "t"}.get(left, "")
             return f"finds('{what}', {right}, {left})"

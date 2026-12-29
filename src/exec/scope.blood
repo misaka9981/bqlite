@@ -42,6 +42,10 @@ pub struct ScopeTable {
     pub is_wanted: bool,
     /// The name in the file, if this is a table there.
     pub table: str = "",
+    /// Which indexes the query allows for it.
+    indexing: Indexing = .Any,
+    /// The searches that `rank` and the others are about. See search_names.blood.
+    searches: Vec<TableSearch> = [],
 }
 
 pub struct ScopeColumn {
@@ -160,7 +164,7 @@ fn Planner.here(p: Planner) -> u64 {
     level
 }
 
-/// Finds a name, from the innermost query outwards. In each query a column comes first, then the rowid, then an alias.
+/// Finds a name, from the innermost query outwards. In each query a column comes first, then the rowid, then an alias, and then `rank`.
 /// The special meanings come last.
 fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound fails { Refused } {
     let level = p.scopes.len()
@@ -175,12 +179,15 @@ fn Planner.bind_name(mut p: Planner, prefix: Option<Name>, name: Name) -> Bound 
             if p.as_sqlite3 { bound.labels = .None }
             return bound
         }
-        if prefix.is_some() { continue }
-        for i in 0..p.scopes[level].aliases.len() {
-            if std.text.eq_ignore_ascii_case(p.scopes[level].aliases[i].name, name.text) { return p.bind_alias(level, i)? }
+        if prefix.is_none() {
+            for i in 0..p.scopes[level].aliases.len() {
+                if std.text.eq_ignore_ascii_case(p.scopes[level].aliases[i].name, name.text) { return p.bind_alias(level, i)? }
+            }
         }
+        if is_rank_name(name.text) { if p.bind_rank_name(level, prefix)? is .Some(bound) { return bound } }
     }
     if p.search.is_on && p.note_other_name(prefix, name) { return plain(.Constant(.Null), []) }
+    if is_rank_name(name.text) && name.quotes != .Double { p.no_rank(prefix, name)? }
     if prefix is .Some(table) { fail Refused { reason: "there is no column ${table.text}.${name.text}" } }
     if name.quotes == .Double && !p.search.is_strict { return plain(.Constant(.Text(name.text.clone())), []) }
     if truth_word(name) is .Some(truth) { return plain(.Constant(.Integer(if truth { 1 } else { 0 })), []) }

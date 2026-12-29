@@ -1,0 +1,137 @@
+namespace bqlite
+
+// Shows what a search found in a text: `highlight` marks it in the whole text, and `snippet` cuts out a short piece with much of it.
+//
+//   highlight(title, '<b>', '</b>')          Heavy <b>rain</b> in Rome
+//   snippet(body, '[', ']', '...', 5)        ...the [rain] stopped. Then more...
+
+/// A phrase that stands in a text. The words are counted from 0, and `start` and `end` are bytes of the text.
+@derive(Copy)
+pub struct FoundPhrase { phrase: u64, word: u64, size: u64, start: u64, end: u64 }
+
+/// Adds all places where the phrase stands in the text. `phrase` is its number in the query or queries.
+pub fn Phrase.push_places(phrase: Phrase, words: Words, number: u64, mut found: Vec<FoundPhrase>) {
+    if phrase.words.is_empty() { return }
+    let last = phrase.words[phrase.words.len() - 1]
+    for i in 0..words.list.len() {
+        if !phrase.starts_at(words, i) { continue }
+        let at = i + last.offset
+        // One character of a script without spaces also finds a pair that starts with it, and then only the character is marked. The next
+        // word starts where the second one of the pair starts.
+        let is_half = is_one_of_pairs(last.letters) && words.text(words.list[at]).len() > last.letters.len()
+        found.push(FoundPhrase { phrase: number, word: i, size: last.offset + 1, start: words.list[i].start, end: if is_half { words.list[at + 1].start } else { words.list[at].end } })
+    }
+}
+
+/// Puts the places in the order of the text.
+pub fn sort_places(mut found: Vec<FoundPhrase>) { found.sort_by { a, b => if a.word != b.word { a.word.cmp(b.word) } else { a.phrase.cmp(b.phrase) } } }
+
+/// Which piece of a text to show: the words `first` to, but without, `end`.
+@derive(Copy)
+pub struct ShownWords { first: u64, end: u64 }
+
+/// Adds the text with marks. Phrases that share a byte get one pair of marks. `found` must be in order.
+pub fn push_marked(mut out: std.bytes.Bytes, text: [u8], words: Words, found: Vec<FoundPhrase>, piece: ShownWords, open: [u8], close: [u8], dots: [u8]) {
+    let count = words.list.len()
+    if piece.first > 0 { out.push_bytes(dots) }
+    // What was copied so far, and where the piece ends.
+    let done = if piece.first > 0 { words.list[piece.first].start } else { 0 }
+    // The last pair of a script without spaces has the last character too, and then nothing is left out.
+    let is_cut = piece.end < count && words.list[piece.end - 1].end < words.list[count - 1].end
+    let end = if is_cut { words.list[piece.end - 1].end } else { text.len() }
+    let i: u64 = 0
+    while i < found.len() {
+        let mark = found[i]
+        i += 1
+        while i < found.len() && found[i].start < mark.end { mark.end = std.num.max(mark.end, found[i].end); i += 1 }
+        // As in FTS5, what starts before the piece is not marked in it.
+        if mark.word < piece.first { continue }
+        if mark.word >= piece.end { break }
+        let stop = std.num.min(mark.end, end)
+        out.push_bytes(text[done..mark.start])
+        out.push_bytes(open)
+        out.push_bytes(text[mark.start..stop])
+        out.push_bytes(close)
+        done = stop
+    }
+    out.push_bytes(text[done..end])
+    if is_cut { out.push_bytes(dots) }
+}
+
+// --- The best piece ---
+
+/// Where a piece of `size` words of a text should start, and how good it is.
+@derive(Copy)
+pub struct Choice { pub first: u64, pub score: u64 }
+
+/// As in FTS5, the best piece starts at one of the phrases, and then moves so that they stand in its middle. Or it starts with the sentence
+/// of a phrase, if this is as good. `None` if the text has no phrase.
+pub fn best_piece(text: [u8], words: Words, found: Vec<FoundPhrase>, size: u64) -> Option<Choice> {
+    let count = words.list.len()
+    let best: Option<Choice> = .None
+    // The start of the sentence with the phrase, and the first phrase that is not before it.
+    let (sentence, in_sentence): (u64, u64) = (0, 0)
+    let next: u64 = 1
+    for i in 0..found.len() {
+        let word = found[i].word
+        // If several phrases start at the same word, the first one has the best score, because the others leave it out.
+        let (score, from, to) = score_of(found, i, word + size)
+        // This can be less than 0, and as in C, the division goes to 0.
+        let middle = word.cast_signed() - (size.cast_signed() - (to.cast_signed() - from.cast_signed())) / 2
+        let start = std.num.max(std.num.min(middle, count.cast_signed() - size.cast_signed()), 0).to_u64()
+        if best is .Some(other) && other.score >= score {} else { best = .Some(Choice { first: start, score }) }
+        if count <= size { continue }
+        while next <= word { if starts_sentence(text, words.list[next]) { sentence = next }; next += 1 }
+        while found[in_sentence].word < sentence { in_sentence += 1 }
+        if sentence == word { continue }
+        let better = score_of(found, in_sentence, sentence + size).0 + (if sentence == 0 { 120 } else { 100 })
+        if best is .Some(other) && better > other.score { best = .Some(Choice { first: sentence, score: better }) }
+    }
+    best
+}
+
+/// What the phrases from number `first` on, up to the word `end`, are worth together, where the first one starts, and where the last one ends.
+fn score_of(found: Vec<FoundPhrase>, first: u64, end: u64) -> (u64, u64, u64) {
+    let (score, from, to): (u64, u64, u64) = (0, 0, 0)
+    let i = first
+    while i < found.len() && found[i].word < end {
+        // A phrase that comes again counts little.
+        let again = found.view_of()[first..i].any { other => other.phrase == found[i].phrase }
+        score += if again { 1 } else { 1000 }
+        if i == first { from = found[i].word }
+        to = found[i].word + found[i].size
+        i += 1
+    }
+    (score, from, to)
+}
+
+/// Whether the word comes after a point or a colon, with some space between them.
+fn starts_sentence(text: [u8], word: Word) -> bool {
+    let at = word.start
+    while at > 0 && (text[at - 1] == ' ' || text[at - 1] == '\t' || text[at - 1] == '\n' || text[at - 1] == '\r') { at -= 1 }
+    at > 0 && at < word.start && (text[at - 1] == '.' || text[at - 1] == ':')
+}
+
+// --- From a query to its places ---
+
+/// Adds the places of the phrases that count, in one text. `there` is as after `count_phrases`, and empty if all of them count. `at` is
+/// the number of the first phrase of this part, and `before` is how many phrases other queries have.
+pub fn WordQuery.push_places(query: WordQuery, words: Words, there: Vec<bool>, before: u64, mut at: u64, mut found: Vec<FoundPhrase>) {
+    match query {
+        .Phrase(phrase) => {
+            if there.is_empty() || there[at] { phrase.push_places(words, before + at, mut found) }
+            at += 1
+        }
+        .All(parts) | .Any(parts) => for part in parts { part.push_places(words, there, before, mut at, mut found) },
+        .Without { wanted, unwanted } => { wanted.push_places(words, there, before, mut at, mut found); unwanted.push_places(words, there, before, mut at, mut found) }
+    }
+}
+
+/// Says for each phrase whether a row with these words has it.
+pub fn WordQuery.push_there(query: WordQuery, words: Words, mut there: Vec<bool>) {
+    match query {
+        .Phrase(_) => there.push(query.finds(words)),
+        .All(parts) | .Any(parts) => for part in parts { part.push_there(words, mut there) },
+        .Without { wanted, unwanted } => { wanted.push_there(words, mut there); unwanted.push_there(words, mut there) }
+    }
+}

@@ -1,0 +1,380 @@
+namespace bqlite
+
+// `rank` and `bm25(posts)`: how well a row fits the searches of its table. For the formula, see src/search/rank.blood.
+//
+// It needs numbers about all rows: how many there are, how long their texts are, and which of them have each phrase. So the first row
+// costs much, and all others cost almost nothing. The numbers stay in memory:
+//
+//   lengths    how many words each text has. The index has them in `s_docs`. They stay as long as nobody changes the index.
+//   phrases    the rows with each phrase of a query. They stay until the statement is over.
+//
+// Without an index, one pass over the table finds both. Then the same numbers give the same rank.
+
+@derive(Eq)
+pub struct Rank {
+    /// The position of the rowid. It is NULL if an outer join found no row, and then the rank is NULL too.
+    rowid: u64,
+    /// The rank is the sum of these.
+    searches: Vec<RankedSearch>,
+    /// How much a word counts in each column of the index. Those that are missing are 1.
+    weights: Vec<Formula>,
+}
+
+struct RankedSearch {
+    search: Match,
+    /// The index that has the numbers, or the table if there is none. A list, so that a formula stays small.
+    indexes: Vec<FullText>,
+    tables: Vec<Table>,
+    /// For an index, see `SearchedIndex.texts`. For a table, the texts have the numbers 0, 1, and so on.
+    texts: Vec<(u64, u64)>,
+    /// The position of the first value of the table.
+    first: u64,
+}
+
+/// Where the numbers come from makes no difference for the rank.
+impl Eq for RankedSearch { fn eq(a: Self, b: Self) -> bool { a.search == b.search } }
+
+/// What a session knows about all rows.
+struct KnownTexts {
+    /// `Pager.schema_version` when they were read. It changes with each step back and with each change by somebody else.
+    version: u64,
+    /// The first pages of `s_docs` and of `s_words`, or both times that of the table. If this session changes one of them, see
+    /// `Pager.forget_texts`.
+    docs: u32,
+    words: u32,
+    /// How many texts a row has, and the words of each one, row after row.
+    width: u64,
+    rows: Vec<i64>,
+    lengths: Vec<u32>,
+    totals: Vec<u64>,
+    searches: Vec<KnownSearch>,
+}
+
+struct KnownSearch {
+    query: WordQuery,
+    /// For an index as in `RankedSearch`. For a table, the texts themselves.
+    texts: Vec<(u64, u64)>,
+    values: Vec<SearchedText>,
+    phrases: Vec<PhraseRows>,
+    /// Where the last row was in the lists of the phrases, and which phrases it had. The next one is mostly close to it.
+    at: Vec<u64>,
+    there: Vec<bool>,
+    /// The words of all texts of a row, on average.
+    average: f64,
+    /// The last answer, because a query often asks twice for the same row.
+    last: Option<(i64, f64)>,
+    weights: Vec<f64>,
+}
+
+/// Enough for a statement with several searches.
+const MOST_KNOWN: u64 = 8
+
+// --- The rank of one row ---
+
+@inline(never)
+fn Rank.value(rank: Rank, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Integer(doc) = here.at(rank.rowid) else { return .Null }
+    let row = doc + 0
+    let weights = rank.weights_for(here, mut pager, mut queries)?
+    let sum: Option<f64> = .None
+    for one in rank.searches {
+        let (i, k) = one.numbers(here, mut pager, mut queries)? ?? return .Null
+        let score = pager.facts.texts[i].score(k, row, weights)?.0
+        sum = .Some(if sum is .Some(before) { before + score } else { score })
+    }
+    real_or_null(sum ?? 0.0)
+}
+
+fn Rank.weights_for(rank: Rank, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<f64> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } { [real_of(weight.value(here, mut pager, mut queries)?) for weight in rank.weights] }
+
+/// The rank of a row for search number `k`, and whether the row fulfils it.
+fn KnownTexts.score(mut known: KnownTexts, k: u64, row: i64, weights: Vec<f64>) -> (f64, bool) fails { Refused } {
+    let search = std.mem.replace(mut known.searches[k], KnownSearch.none())
+    defer { known.searches[k] = search }
+    if search.last is .Some((other, score)) && other == row && search.weights == weights { return (score, true) }
+    // Mostly no rowid is missing, and then its distance from the first one is its place.
+    let first = if known.rows.is_empty() || row < known.rows[0] { 0 } else { row.cast_unsigned().wrapping_sub(known.rows[0].cast_unsigned()) }
+    let at = place_from(known.rows, row, first)
+    if at == known.rows.len() || known.rows[at] != row { fail wrong_lengths(row) }
+
+    search.there.clear()
+    for i in 0..search.phrases.len() {
+        let rows = search.phrases[i].docs
+        let place = place_from(rows, row, search.at[i])
+        search.there.push(place < rows.len() && rows[place] == row)
+        search.at[i] = place
+    }
+    let next: u64 = 0
+    let fits = search.query.count_phrases(mut search.there, mut next)
+    let length: u64 = 0
+    for (_, column) in search.texts { length += known.lengths[at * known.width + column].to_u64() }
+    let score = 0.0
+    for i in 0..search.phrases.len() {
+        if !search.there[i] { continue }
+        // Each place adds the weight of its column. To multiply instead could change the last digit.
+        let often: f64 = 0.0
+        for t in 0..search.texts.len() {
+            let count = search.phrases[i].counts[search.at[i] * search.texts.len() + t]
+            if count > known.lengths[at * known.width + search.texts[t].1] { fail wrong_lengths(row) }
+            let weight = if t < weights.len() { weights[t] } else { 1.0 }
+            if weight == 1.0 && often == 0.0 { often = count.to_f64() } else { for _ in 0..count { often += weight } }
+        }
+        score += phrase_score(search.phrases[i].weight, often, length.to_f64(), search.average)
+    }
+    score = -1.0 * score
+    if fits { search.last = .Some((row, score)); search.weights = weights.clone() }
+    (score, fits)
+}
+
+fn wrong_lengths(row: i64) -> Refused { damaged("a full-text index has a wrong number of words for row $row, or none") }
+
+/// The place of the first row that is not before `row`, in a list in order. It is near `guess` if the caller goes from row to row.
+fn place_from(rows: [i64], row: i64, guess: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, rows.len())
+    if guess < high {
+        if rows[guess] == row { return guess }
+        if rows[guess] > row { high = guess } else {
+            // Each step is twice as long as the one before.
+            low = guess + 1
+            let step: u64 = 1
+            while low + step < high && rows[low + step] < row { low += step; step = step * 2 }
+            high = std.num.min(high, low + step + 1)
+        }
+    }
+    while low < high {
+        let middle = (low + high) / 2
+        if rows[middle] < row { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+// --- The best rows first ---
+
+/// A row and its rank, for a heap that gives the smallest rank first. Of two rows with the same rank, the smaller rowid comes first.
+@derive(Copy, Eq)
+struct RankedRow { rank: f64, row: i64 }
+
+impl Ord for RankedRow {
+    fn cmp(a: Self, b: Self) -> Ordering { if a.rank < b.rank { .Greater } else if a.rank > b.rank { .Less } else { b.row.cmp(a.row) } }
+    /// `best_rows` lets no NaN in.
+    fn unordered(one: Self) -> bool { false }
+}
+
+/// All rows in the range that fulfil the searches. A heap is ready faster than a sorted list, and mostly somebody wants only ten rows.
+fn Rank.best_rows(rank: Rank, range: Range, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> std.BinaryHeap<RankedRow> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let here = Here { outer, row: [] }
+    let weights = rank.weights_for(here, mut pager, mut queries)?
+    let found: Vec<RankedRow> = []
+    for s in 0..rank.searches.len() {
+        let .Some((i, k)) = rank.searches[s].numbers(here, mut pager, mut queries)? else { return std.BinaryHeap.new<RankedRow>() }
+        let left: Vec<RankedRow> = if s == 0 { [RankedRow { rank: 0.0, row } for row in pager.facts.texts[i].searches[k].candidates() if row >= range.from && row <= range.to] } else { std.mem.take(mut found) }
+        for one in left {
+            let (score, fits) = pager.facts.texts[i].score(k, one.row, weights)?
+            // SQL has nothing that is not a number. NULL comes before all numbers.
+            if fits { found.push(RankedRow { rank: if s == 0 { score } else { one.rank + score }, row: one.row }) }
+        }
+    }
+    for one in mut found { if one.rank.is_nan() { one.rank = std.f64.NEG_INFINITY } }
+    std.BinaryHeap.from_vec(found)
+}
+
+/// Rows that can fulfil the query, in order. If it needs a phrase, only the rows with this phrase can.
+fn KnownSearch.candidates(search: KnownSearch) -> Vec<i64> {
+    let needed: Vec<u64> = []
+    let next: u64 = 0
+    search.query.push_needed(mut next, mut needed)
+    if needed.is_empty() { needed = [i for i in 0..search.phrases.len()] } else {
+        let shortest = needed[0]
+        for i in needed { if search.phrases[i].docs.len() < search.phrases[shortest].docs.len() { shortest = i } }
+        needed = [shortest]
+    }
+    if needed.len() == 1 { return search.phrases[needed[0]].docs.clone() }
+    let all: Vec<i64> = []
+    for i in needed { all.append_copy(search.phrases[i].docs) }
+    all.sort()
+    let once: Vec<i64> = []
+    for row in all { if once.is_empty() || once[once.len() - 1] != row { once.push(row) } }
+    once
+}
+
+/// Whether this is the order of the rows that these conditions find. Then the scan can give them in this order.
+fn Rank.is_of(rank: Rank, parts: Vec<WordCondition>) -> bool {
+    let all_there = rank.searches.view_of().all { one => parts.view_of().any { part => part.search == one.search } } && parts.view_of().all { part => rank.searches.view_of().any { one => part.search == one.search } }
+    all_there && rank.weights.view_of().all { weight => weight.is_constant() }
+}
+
+// --- The numbers ---
+
+/// Finds or reads the numbers for the query as it is for this row. Returns the places in `SessionFacts.texts` and in `KnownTexts.searches`,
+/// or `None` if the query is NULL.
+fn RankedSearch.numbers(one: RankedSearch, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Option<(u64, u64)> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if one.search.ready is .Some(query) { return .Some(one.numbers_of(query, mut pager, mut queries)?) }
+    let query = one.search.query_for(here, mut pager, mut queries)? ?? return .None
+    .Some(one.numbers_of(query, mut pager, mut queries)?)
+}
+
+fn RankedSearch.numbers_of(one: RankedSearch, query: WordQuery, mut pager: Pager, mut queries: Vec<Subquery>) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let version = pager.schema_version
+    let (docs, words) = if one.indexes.is_empty() { (one.tables[0].tree.root, one.tables[0].tree.root) } else { (one.indexes[0].docs().root, one.indexes[0].words().root) }
+    for i in 0..pager.facts.texts.len() {
+        let known = pager.facts.texts[i]
+        if known.version != version || known.docs != docs { continue }
+        for k in 0..known.searches.len() { if known.searches[k].texts == one.texts && known.searches[k].query == query && (!one.indexes.is_empty() || known.searches[k].values == one.search.texts) { return (i, k) } }
+        if one.indexes.is_empty() { continue }
+        if known.searches.len() == MOST_KNOWN { pager.facts.texts[i].searches = [] }
+        let search = one.read_index(query, pager.facts.texts[i].rows.len(), mut pager)?
+        search.set_average(pager.facts.texts[i])
+        pager.facts.texts[i].searches.push(search)
+        return (i, pager.facts.texts[i].searches.len() - 1)
+    }
+    if pager.facts.texts.len() == MOST_KNOWN { pager.facts.texts = [] }
+    let known = KnownTexts { version, docs, words, width: one.texts.len(), rows: [], lengths: [], totals: [], searches: [] }
+    if one.indexes.is_empty() { one.read_table(query, mut known, mut pager, mut queries)? } else { one.indexes[0].read_lengths(mut known, mut pager)? }
+    pager.facts.texts.push(known)
+    if one.indexes.is_empty() { (pager.facts.texts.len() - 1, 0) } else { one.numbers_of(query, mut pager, mut queries)? }
+}
+
+fn KnownSearch.none() -> KnownSearch { KnownSearch.new(.Phrase(Phrase { words: [], columns: .None }), [], []) }
+
+fn KnownSearch.new(query: WordQuery, texts: Vec<(u64, u64)>, values: Vec<SearchedText>) -> KnownSearch { KnownSearch { query: query.clone(), texts: texts.clone(), values: values.clone(), phrases: [], at: [], there: [], average: 0.0, last: .None, weights: [] } }
+
+fn KnownSearch.set_average(mut search: KnownSearch, known: KnownTexts) {
+    let words: u64 = 0
+    for (_, column) in search.texts { words += known.totals[column] }
+    search.average = words.to_f64() / known.rows.len().to_f64()
+}
+
+/// Reads `s_docs`.
+fn FullText.read_lengths(index: FullText, mut known: KnownTexts, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    known.width = index.columns.len()
+    known.totals = Vec.filled<u64>(known.width, 0)
+    let cursor = index.docs().rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
+    while cursor.next_cell(mut pager)? is .Some(cell) {
+        let page = cursor.page()
+        if cell.is_whole() { known.push_row(cell.rowid, page.record(cell))? } else { known.push_row(cell.rowid, pager.whole_record(page, cell)?)? }
+    }
+}
+
+/// Reads what `docs_record` wrote: NULL for the rowid, and then a blob with one number for each column.
+fn KnownTexts.push_row(mut known: KnownTexts, row: i64, record: [u8]) fails { Refused } {
+    let header = header_of(record)?
+    let id = read_varint(record, header.next)?
+    let blob = read_varint(record, id.next)?
+    if id.value != 0 || blob.next != header.value || blob.value < 12 || blob.value % 2 == 1 { fail wrong_lengths(row) }
+    let at = header.value
+    let end = at + size_of(blob.value, record.len() - at)?
+    for column in 0..known.width {
+        if at >= end { fail wrong_lengths(row) }
+        let length = read_varint(record[..end], at)?
+        if length.value > std.u32.MAX.to_u64() { fail wrong_lengths(row) }
+        known.lengths.push(length.value.to_u32())
+        known.totals[column] += length.value
+        at = length.next
+    }
+    if at != end { fail wrong_lengths(row) }
+    known.rows.push(row)
+}
+
+/// Finds the rows of each phrase in the index.
+fn RankedSearch.read_index(one: RankedSearch, query: WordQuery, rows: u64, mut pager: Pager) -> KnownSearch needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let search = KnownSearch.new(query, one.texts, [])
+    let phrases: Vec<Phrase> = []
+    query.push_phrases(mut phrases)
+    let index = SearchedIndex { words: one.indexes[0].words(), width: one.indexes[0].columns.len(), texts: one.texts.clone() }
+    // The words that can wait: at first, only the number of their rows matters. The phrase that decides is the rarest one that a row needs.
+    // In a row without it, no phrase counts, so the others need only its rows.
+    let words: Vec<Option<str>> = [if phrases.len() > 1 { phrase.whole_word(index) } else { .None } for phrase in phrases]
+    let found = [if words[i].is_some() { PhraseRows.new() } else { phrases[i].rows_with_counts(index, mut pager)? } for i in 0..phrases.len()]
+    let counts = [if words[i] is .Some(word) { rows_with_word(word, index, mut pager)? } else { found[i].docs.len() } for i in 0..phrases.len()]
+    let needed: Vec<u64> = []
+    let next: u64 = 0
+    query.push_needed(mut next, mut needed)
+    let decides: Option<u64> = .None
+    for i in needed { if decides is .Some(other) && counts[other] <= counts[i] {} else { decides = .Some(i) } }
+    if decides is .Some(i) && words[i] is .Some(word) { found[i] = count_word(word, index, mut pager)? }
+    for i in 0..phrases.len() {
+        let .Some(word) = words[i] else { continue }
+        if decides == .Some(i) { continue }
+        if decides is .Some(other) && counts[other] < counts[i] / MANY_TIMES {
+            found[i] = count_word_in(found[other].docs, word, index, mut pager)?
+        } else { found[i] = count_word(word, index, mut pager)? }
+    }
+    for i in 0..phrases.len() { search.push_phrase(std.mem.replace(mut found[i], PhraseRows.new()), counts[i], rows) }
+    search
+}
+
+/// To look for one row in the list of a word takes about as long as reading so many entries of it.
+const MANY_TIMES: u64 = 30
+
+fn KnownSearch.push_phrase(mut search: KnownSearch, move phrase: PhraseRows, count: u64, rows: u64) {
+    phrase.weight = phrase_weight(rows, count)
+    search.phrases.push(phrase)
+    search.at.push(0)
+}
+
+/// Reads the whole table, and cuts its texts into words.
+fn RankedSearch.read_table(one: RankedSearch, query: WordQuery, mut known: KnownTexts, mut pager: Pager, mut queries: Vec<Subquery>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let table = one.tables[0]
+    let schema = table.schema
+    let texts = one.search.texts
+    let first = one.first
+    let search = KnownSearch.new(query, one.texts, texts)
+    let phrases: Vec<Phrase> = []
+    query.push_phrases(mut phrases)
+    let found = [PhraseRows.new() for _ in phrases]
+    known.width = texts.len()
+    known.totals = Vec.filled<u64>(known.width, 0)
+    let wanted: Vec<u64> = [at for at in 0..schema.columns.len() + 1 if !(texts.view_of().all { text => text.value.avoids(first + at, first + at + 1, false) })]
+    let rows = Rows { cursor: table.tree.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?, wanted }
+    let values = unread(schema.columns.len() + 1)
+    while rows.read_next(mut pager, schema, mut values)? is .Some(row) {
+        let words = Words.new()
+        // Where the words of each text end.
+        let ends: Vec<u64> = []
+        for text in texts {
+            let before = words.list.len()
+            words.cut_value(text.value.value(Here { outer: [], row: values, first }, mut pager, mut queries)?, text.column)
+            ends.push(words.list.len())
+            known.lengths.push((words.list.len() - before).to_u32())
+            known.totals[ends.len() - 1] += words.list.len() - before
+        }
+        known.rows.push(row)
+        for i in 0..phrases.len() { found[i].count_in(phrases[i], row, words, ends) }
+    }
+    for phrase in move found { let count = phrase.docs.len(); search.push_phrase(phrase, count, known.rows.len()) }
+    search.set_average(known)
+    known.searches.push(search)
+}
+
+/// Adds the row if it has the phrase. The words of text number `t` go up to `ends[t]`.
+fn PhraseRows.count_in(mut rows: PhraseRows, phrase: Phrase, row: i64, words: Words, ends: Vec<u64>) {
+    if phrase.words.is_empty() { return }
+    let from: u64 = 0
+    let before = rows.counts.len()
+    let all: u64 = 0
+    for end in ends {
+        let count: u64 = 0
+        for i in from..end { if phrase.starts_at(words, i) { count += 1 } }
+        rows.counts.push(count.to_u32())
+        all += count
+        from = end
+    }
+    if all > 0 { rows.docs.push(row) } else { rows.counts.truncate(before) }
+}
+
+// --- When the numbers are not right any more ---
+
+/// This session changes a tree with this first page. If a row gets other words but has as many as before, `s_docs` stays, and some of its
+/// words are new. So for the words it is enough that `IndexTree.insert` calls this.
+fn Pager.forget_texts(mut p: Pager, root: u32) {
+    if p.facts.texts.is_empty() { return }
+    p.facts.texts.retain { known => known.docs != root }
+    for known in mut p.facts.texts { if known.words == root { known.searches = [] } }
+}
+
+/// The statement is over. The next one mostly searches for something else. The lengths are the same for all searches.
+fn SessionFacts.forget_searches(mut session: SessionFacts) {
+    if session.texts.is_empty() { return }
+    session.texts.retain { known => known.docs != known.words }
+    for known in mut session.texts { known.searches = [] }
+}

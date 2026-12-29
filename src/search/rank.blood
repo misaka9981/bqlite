@@ -1,0 +1,194 @@
+namespace bqlite
+
+// How well a row fits a search: BM25, as FTS5 computes it.
+//
+//   weather rain          each phrase of the query adds something. A row counts more
+//                           if it has the phrase more often,
+//                           if few other rows have the phrase,
+//                           if the row is short.
+//
+// The length is that of the searched texts. So after `title MATCH 'rain'` only the title counts, and after `posts MATCH 'title : rain'` the
+// whole row. FTS5 takes the whole row for both, but there the first is only another way to write the second.
+//
+// The sum gets a minus, so the best row has the smallest number, and ORDER BY needs no DESC.
+
+const K1: f64 = 1.2
+const B: f64 = 0.75
+/// What a phrase counts that half of all rows have, or more. It is not 0, so that such rows still have an order.
+const LEAST_WEIGHT: f64 = 0.000001
+
+/// Which rows have a phrase, in the order of the rowids, and how often. `counts` has `width` numbers for each row: one for each text.
+pub struct PhraseRows {
+    pub docs: Vec<i64>,
+    pub counts: Vec<u32>,
+    /// How much the phrase counts: see `phrase_weight`.
+    pub weight: f64,
+}
+
+pub fn PhraseRows.new() -> PhraseRows { PhraseRows { docs: [], counts: [], weight: 0.0 } }
+
+/// A phrase that few of the rows have counts more.
+pub fn phrase_weight(rows: u64, with_phrase: u64) -> f64 {
+    let (all, some) = (rows.to_f64(), with_phrase.to_f64())
+    let weight = std.f64.ln((all - some + 0.5) / (some + 0.5))
+    if weight <= 0.0 { LEAST_WEIGHT } else { weight }
+}
+
+/// What one phrase adds. `often` is how often the row has it, `length` how many words the row has, and `average` how many a row has on average.
+pub fn phrase_score(weight: f64, often: f64, length: f64, average: f64) -> f64 { weight * ((often * (K1 + 1.0)) / (often + K1 * (1.0 - B + B * length / average))) }
+
+// --- The phrases of a query ---
+
+/// Adds all phrases, in the order of the text. Those behind NOT count too.
+pub fn WordQuery.push_phrases(query: WordQuery, mut phrases: Vec<Phrase>) {
+    match query {
+        .Phrase(phrase) => phrases.push(phrase.clone()),
+        .All(parts) | .Any(parts) => for part in parts { part.push_phrases(mut phrases) },
+        .Without { wanted, unwanted } => { wanted.push_phrases(mut phrases); unwanted.push_phrases(mut phrases) }
+    }
+}
+
+/// Decides which phrases count in a row. `there` says for each phrase whether the row has it. As in FTS5, a phrase counts only if the row
+/// fulfils the part of the query around it: in `(rain AND snow) OR wind`, a row with only rain and wind fits because of the wind, and rain
+/// does not count. This takes the others out of `there`. `at` is the number of the first phrase of this part, and then the one behind it.
+/// Returns whether the row fulfils this part.
+pub fn WordQuery.count_phrases(query: WordQuery, mut there: Vec<bool>, mut at: u64) -> bool {
+    let first = at
+    let found = match query {
+        .Phrase(_) => { at += 1; there[first] }
+        .Any(parts) => {
+            let some = false
+            for part in parts { if part.count_phrases(mut there, mut at) { some = true } }
+            some
+        }
+        .All(parts) => {
+            let all = true
+            for part in parts { if !part.count_phrases(mut there, mut at) { all = false } }
+            all
+        }
+        .Without { wanted, unwanted } => {
+            let has_wanted = wanted.count_phrases(mut there, mut at)
+            !unwanted.count_phrases(mut there, mut at) && has_wanted
+        }
+    }
+    if !found { for i in first..at { there[i] = false } }
+    found
+}
+
+/// Whether a phrase can stand in a row and still not count. Then `count_phrases` must look at the whole row, and not only at the phrase.
+/// `fits` says that the row is known to fulfil this part.
+pub fn WordQuery.has_idle_phrases(query: WordQuery, fits: bool) -> bool {
+    match query {
+        .Phrase(_) => false,
+        .Any(parts) => parts.view_of().any { part => part.has_idle_phrases(false) },
+        .All(parts) => !fits || parts.view_of().any { part => part.has_idle_phrases(true) },
+        // If the row fits, it has nothing of a phrase behind NOT, or of several with OR.
+        .Without { wanted, unwanted } => !fits || wanted.has_idle_phrases(true) || !unwanted.is_only_phrases(),
+    }
+}
+
+fn WordQuery.is_only_phrases(query: WordQuery) -> bool {
+    match query { .Phrase(_) => true, .Any(parts) => parts.view_of().all { part => part.is_only_phrases() }, _ => false }
+}
+
+/// Adds the numbers of phrases without which no row fulfils the query.
+fn WordQuery.push_needed(query: WordQuery, mut at: u64, mut needed: Vec<u64>) {
+    match query {
+        .Phrase(_) => { needed.push(at); at += 1 }
+        .All(parts) => for part in parts { part.push_needed(mut at, mut needed) },
+        .Any(parts) => for part in parts { part.push_needed(mut at, mut []) },
+        .Without { wanted, unwanted } => { wanted.push_needed(mut at, mut needed); unwanted.push_needed(mut at, mut []) }
+    }
+}
+
+// --- Counting in an index ---
+
+/// All rows with the phrase, and how often each searched text has it.
+fn Phrase.rows_with_counts(phrase: Phrase, index: SearchedIndex, mut p: Pager) -> PhraseRows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if phrase.whole_word(index) is .Some(word) { return count_word(word, index, mut p)? }
+    let counted = PhraseRows.new()
+    let rows = phrase.rows(SearchedIndex { wants_places: true, ..index.clone() }, .Forward, mut p)?
+    let places: Vec<u64> = []
+    // For each column of the index: how often it has the phrase in this row.
+    let counts = Vec.filled<u32>(index.width, 0)
+    let next = std.i64.MIN
+    while rows.find(mut p, next)? is .Some(doc) {
+        std.slice.fill(mut counts.slice_mut(0, index.width), 0)
+        if rows.kind is .Phrase { .. } { std.mem.swap(mut places, mut rows.places) } else { places.clear(); rows.push_places(.None, mut places)? }
+        for place in places {
+            let column = place >> PLACE_BITS
+            if column >= counts.len() { fail wrong_places() }
+            counts[column] += 1
+        }
+        counted.docs.push(doc)
+        for (_, column) in index.texts { counted.counts.push(counts[column]) }
+        next = Direction.Forward.behind(doc) ?? break
+    }
+    counted
+}
+
+/// The word, if the phrase is one whole word that can stand in every column. Then each entry of the word in the index is a row.
+fn Phrase.whole_word(phrase: Phrase, index: SearchedIndex) -> Option<str> {
+    let is_everywhere = index.texts.len() == index.width && phrase.columns.is_none()
+    if phrase.words.len() == 1 && !phrase.words[0].is_start && is_everywhere { .Some(phrase.words[0].letters.clone()) } else { .None }
+}
+
+/// The same as `rows_with_counts` for one word, which can stand in almost all rows. So this goes through its entries without anything between.
+fn count_word(word: str, index: SearchedIndex, mut p: Pager) -> PhraseRows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let counted = PhraseRows.new()
+    let letters = std.bytes.of_str(word)
+    let counts = Vec.filled<u32>(index.width, 0)
+    let cursor = WordCursor.new(index.words, .Forward)
+    cursor.jump(mut p, [.Text(word.clone())])?
+    while cursor.next(mut p)? && cursor.word() == letters.view_of() {
+        let doc = cursor.entry.doc
+        if !counted.docs.is_empty() && counted.docs[counted.docs.len() - 1] >= doc { fail not_in_order() }
+        for i in 0..counts.len() { counts[i] = 0 }
+        count_places(cursor.places(), mut counts)?
+        counted.docs.push(doc)
+        for (_, column) in index.texts { counted.counts.push(counts[column]) }
+    }
+    if p.concurrent { p.reads.add(index.words, Place { key: [.Text(word.clone())], side: .Before }, Place { key: [.Text(word.clone())], side: .After }) }
+    counted
+}
+
+/// The same, but only for these rows. If they are few, this does not go through all entries of a word that is in most rows.
+fn count_word_in(docs: Vec<i64>, word: str, index: SearchedIndex, mut p: Pager) -> PhraseRows needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let counted = PhraseRows.new()
+    let counts = Vec.filled<u32>(index.width, 0)
+    let list = WordList.new(index.words, word, .Forward)
+    for doc in docs {
+        if list.find(mut p, doc)? != .Some(doc) { continue }
+        for i in 0..counts.len() { counts[i] = 0 }
+        count_places(list.cursor.places(), mut counts)?
+        counted.docs.push(doc)
+        for (_, column) in index.texts { counted.counts.push(counts[column]) }
+    }
+    counted
+}
+
+/// How many rows have the word.
+fn rows_with_word(word: str, index: SearchedIndex, mut p: Pager) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let letters = std.bytes.of_str(word)
+    let cursor = WordCursor.new(index.words, .Forward)
+    cursor.jump(mut p, [.Text(word.clone())])?
+    let count: u64 = 0
+    while cursor.next(mut p)? && cursor.word() == letters.view_of() { count += 1 + cursor.skip_page(letters) }
+    if p.concurrent { p.reads.add(index.words, Place { key: [.Text(word.clone())], side: .Before }, Place { key: [.Text(word.clone())], side: .After }) }
+    count
+}
+
+/// Reads only how many places each column has, from what `RowWords.push_places` wrote.
+fn count_places(blob: [u8], mut counts: Vec<u32>) fails { Refused } {
+    let (at, column, last): (u64, u64, u64) = (0, 0, 0)
+    while at < blob.len() {
+        let count = read_varint(blob, at)?
+        at = count.next
+        last = count.value
+        if column >= counts.len() || last > blob.len() { fail wrong_places() }
+        for _ in 0..last { at = read_varint(blob, at)?.next }
+        counts[column] = last.to_u32()
+        column += 1
+    }
+    if last == 0 { fail wrong_places() }
+}

@@ -139,6 +139,7 @@ fn Planner.stored_index(mut p: Planner, create: CreateIndex, schema: Schema) -> 
 /// Every DEFAULT and every CHECK of a table with its text, and the labels in them that became numbers.
 fn Planner.conditions_of(mut p: Planner, schema: Schema, as_sqlite3: bool) -> (Vec<(str, Formula)>, Vec<(u64, i64)>) fails { Refused } {
     p.start_reading(as_sqlite3)
+    let spot = std.mem.replace(mut p.spot, .Default)
     let found: Vec<(str, Formula)> = []
     for i in 0..schema.columns.len() {
         let .Some(value) = schema.columns[i].default else { continue }
@@ -146,7 +147,9 @@ fn Planner.conditions_of(mut p: Planner, schema: Schema, as_sqlite3: bool) -> (V
         found.push(("DEFAULT $value", if as_sqlite3 { bound.formula.clone() } else { p.value_for(bound, schema, i)? }))
     }
     p.scopes[0].add_table(schema.name, schema)
+    p.spot = .Check
     for check in schema.checks { found.push((check.name.clone(), p.bind_truth(check.condition)?.formula.clone())) }
+    p.spot = spot
     p.scopes = []
     (found, p.numbers.clone())
 }

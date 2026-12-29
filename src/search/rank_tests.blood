@@ -1,0 +1,53 @@
+namespace bqlite
+
+/// Which phrases of the query count in a row with this text: their numbers.
+priv fn counting(query: str, text: str) -> Vec<u64> fails { Refused } {
+    let words = Words.new()
+    words.cut(std.bytes.of_str(text), 0)
+    let parts = read_word_query(std.bytes.of_str(query), ["t"])?
+    let there: Vec<bool> = []
+    parts.push_there(words, mut there)
+    let next: u64 = 0
+    assert parts.count_phrases(mut there, mut next) == parts.finds(words)
+    assert next == there.len()
+    // If no phrase can be idle, then all phrases that the row has count.
+    if parts.finds(words) && !parts.has_idle_phrases(true) {
+        let all: Vec<bool> = []
+        parts.push_there(words, mut all)
+        assert all == there
+    }
+    [i for i in 0..there.len() if there[i]]
+}
+
+test "a phrase counts only if the row fulfils the part around it" {
+    assert counting("a b", "a b")? == [0, 1]
+    assert counting("a b", "a")? == []
+    assert counting("a OR b", "b")? == [1]
+    assert counting("(a AND b) OR c", "a c")? == [2]
+    assert counting("(a NOT b) OR c", "a b c")? == [2]
+    assert counting("(a NOT b) OR c", "a c")? == [0, 2]
+    assert counting("a NOT (b NOT c)", "a b c")? == [0]
+    assert counting("a NOT (b AND c)", "a b")? == [0]
+}
+
+test "a rare phrase counts more, and one that half of the rows have counts almost nothing" {
+    assert phrase_weight(100, 1) > phrase_weight(100, 2)
+    assert phrase_weight(100, 49) > 0.0
+    assert phrase_weight(100, 50) == LEAST_WEIGHT
+    assert phrase_weight(100, 100) == LEAST_WEIGHT
+    // ln(5.5 / 1.5), and a row of average length with the phrase once.
+    assert (phrase_weight(6, 1) - 1.2992829841302609).abs() < 0.000000000000001
+    assert (phrase_score(2.0, 1.0, 7.0, 7.0) - 2.0).abs() < 0.000000000000001
+    assert phrase_score(1.0, 2.0, 7.0, 7.0) > phrase_score(1.0, 1.0, 7.0, 7.0)
+    assert phrase_score(1.0, 1.0, 5.0, 7.0) > phrase_score(1.0, 1.0, 7.0, 7.0)
+}
+
+test "a row must have the phrases between ANDs" {
+    let cases: Vec<(str, Vec<u64>)> = [("a b", [0, 1]), ("a OR b", []), ("a AND (b OR c) AND d", [0, 3]), ("a NOT b", [0]), ("(a NOT b) AND c", [0, 2]), ("a", [0])]
+    for (query, wanted) in cases {
+        let needed: Vec<u64> = []
+        let next: u64 = 0
+        read_word_query(std.bytes.of_str(query), ["t"])?.push_needed(mut next, mut needed)
+        assert needed == wanted
+    }
+}
