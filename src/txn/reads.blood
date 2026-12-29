@@ -58,6 +58,8 @@ fn Reads.add(mut reads: Reads, tree: IndexTree, move low: Place, move high: Plac
     // A scan only makes its last span longer, so a scan of a million rows is one span.
     let last = reads.trees[at].spans.len()
     if last > 0 && grow(mut reads.trees[at].spans[last - 1], low, high, tree.order) { return }
+    // The range of `x > 13 AND x < 3` ends before it starts. Among the others, it would hide the span before it from `span_of`.
+    if compare_places(low, high, tree.order) == .Greater { return }
     reads.trees[at].spans.push(Span { low, high })
     if reads.trees[at].spans.len() >= reads.trees[at].limit {
         reads.trees[at].merge()

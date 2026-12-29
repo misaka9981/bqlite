@@ -15,6 +15,16 @@ test "spans that touch or overlap become one" {
     assert read_rows(reads) == "rows 1 to 3, rows 5 to 6, rows 9 to 12, row 20"
 }
 
+test "a search that can find nothing hides no other span" {
+    let reads = Reads.new()
+    reads.add(NUMBERS.with_keys(), after_row(13), after_row(std.i64.MAX))
+    // As in `WHERE id > 13 AND id <= 3`.
+    reads.add(NUMBERS.with_keys(), after_row(13), after_row(3))
+    let spans = reads.trees[0].clone()
+    spans.merge()
+    assert spans.span_of([.Integer(20)]) is .Some(_) && spans.span_of([.Integer(5)]) is .None
+}
+
 test "the largest rowid has a place too" {
     let reads = Reads.new()
     reads.add(NUMBERS.with_keys(), before_row(std.i64.MAX), after_row(std.i64.MAX))
