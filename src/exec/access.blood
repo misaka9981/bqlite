@@ -164,6 +164,17 @@ fn column_limits(schema: Schema, first: u64, conditions: Vec<Condition>) -> Vec<
     limits
 }
 
+/// Whether the scan finds exactly the rows that fulfil the condition, although each call of `random()` in it gives another number.
+/// The scan computes its limits once, as in SQLite, so `id = abs(random()) % 10` is one row. Checked again, it would be another one.
+/// For all other conditions the answer is no: checking them again costs little.
+fn Access.decides(access: Access, condition: Condition) -> bool {
+    if condition.formula.is_as_steady_as(.InStatement) { return false }
+    let found: u64 = 0
+    for limit in access.equal { if limit.text == condition.text { found += 1 } }
+    for limit in access.range { if limit.text == condition.text { found += 1 } }
+    found == (if condition.formula is .Between { .. } { 2 } else { 1 })
+}
+
 /// Whether a scan can start with this limit: it uses no value of the table, from `first` to `end`. `<>` finds almost
 /// everything, so it does not help.
 fn Wanted.known_outside(wanted: Wanted, first: u64, end: u64) -> bool {

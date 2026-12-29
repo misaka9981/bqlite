@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// A table with two enums whose labels have another order than their texts, and one row for each size.
-priv fn shirts() -> Pager needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn shirts() -> Pager needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let db = new_database()?
     errdefer db.close()
     for sql in [
@@ -13,7 +13,7 @@ priv fn shirts() -> Pager needs { std.sys.Fs } fails { std.sys.IoError, Refused 
 }
 
 test "a value of an enum is stored as a number, and everything follows the order of the labels" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shirts()?
         defer db.close()
         for index in ["", "CREATE INDEX by_s ON shirts(s)"] {
@@ -35,7 +35,7 @@ test "a value of an enum is stored as a number, and everything follows the order
 }
 
 test "a label in quotes becomes its number while the statement is planned, so an index finds the rows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shirts()?
         defer db.close()
         let _ = run(mut db, "CREATE INDEX by_s ON shirts(s)")?
@@ -47,7 +47,7 @@ test "a label in quotes becomes its number while the statement is planned, so an
 }
 
 test "the type goes with the value to every place, and the result has the label" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shirts()?
         defer db.close()
         for (query, wanted) in [
@@ -70,7 +70,7 @@ test "the type goes with the value to every place, and the result has the label"
 }
 
 test "what needs a text gets the label" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shirts()?
         defer db.close()
         for (value, wanted) in [("CAST(s AS TEXT)", "large"), ("s || '!'", "large!"), ("'<' || s", "<large"), ("s || c", "largered"), ("concat(s, 1)", "large1"), ("concat_ws('-', s, c)", "large-red"), ("quote(s)", "'large'"), ("length(CAST(s AS TEXT))", "5")] {
@@ -87,7 +87,7 @@ test "what needs a text gets the label" {
 }
 
 test "a place that does not know enums refuses them, and never uses the number" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shirts()?
         defer db.close()
         for value in ["s + 1", "-s", "+s", "~s", "s % 2", "s & 1", "length(s)", "upper(s)", "abs(s)", "round(s)", "typeof(s)", "hex(s)", "substr(s, 1)", "instr(x, s)", "s LIKE 'l%'", "x LIKE s", "s GLOB 'l*'", "sum(s)", "avg(s)", "total(s)", "group_concat(s)", "string_agg(x, s)", "s COLLATE NOCASE", "CAST(s AS INTEGER)", "CAST(s AS BLOB)"] {
@@ -107,7 +107,7 @@ test "a place that does not know enums refuses them, and never uses the number" 
 }
 
 test "a wrong label is an error, even if no row would be compared" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = shirts()?
         defer db.close()
         for query in ["SELECT 1 FROM shirts WHERE s = 'big'", "SELECT 1 FROM shirts WHERE 'Small' < s AND 0", "SELECT 1 FROM shirts WHERE s IN ('small', 'big')", "SELECT 1 FROM shirts WHERE s BETWEEN 'big' AND 'large'", "SELECT coalesce(s, 'red') FROM shirts WHERE 0", "SELECT CAST('big' AS size)", "SELECT CAST(x AS size) FROM shirts", "INSERT INTO shirts(s) VALUES ('small'), ('')", "UPDATE shirts SET s = 'big' WHERE 0"] {

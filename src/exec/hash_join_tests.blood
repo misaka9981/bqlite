@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// Runs the query in each way to join, and in some random ones. All must give these rows, in any order.
-priv fn check_joins(mut db: Pager, query: str, wanted: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn check_joins(mut db: Pager, query: str, wanted: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let ways: Vec<TestJoins> = [.Cheapest, .Loops, .Hashes]
     for seed in 0u64..8 { ways.push(.Random(seed)) }
     for joins in ways {
@@ -14,7 +14,7 @@ priv fn check_joins(mut db: Pager, query: str, wanted: str) needs { std.sys.Fs }
 }
 
 /// Values that are almost equal, in columns that compare them in different ways.
-priv fn make_lookalikes(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_lookalikes(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for sql in [
         "CREATE TABLE l(n INTEGER PRIMARY KEY, i INT, x, t TEXT, c TEXT COLLATE NOCASE, d TEXT COLLATE RTRIM)",
         "INSERT INTO l VALUES (1, 1, 1, '1', 'Ab', 'ab '), (2, NULL, NULL, NULL, NULL, NULL), (3, 9007199254740993, 9007199254740992.0, '1.0', 'b', 'b'), (4, 0, 0.0, '0', 'c ', 'c'), (5, 'a', x'61', 'a', 'A', 'a ')",
@@ -24,7 +24,7 @@ priv fn make_lookalikes(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 test "a hash join finds the partners that = and IS find" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_lookalikes(mut db)?
@@ -44,7 +44,7 @@ test "a hash join finds the partners that = and IS find" {
 }
 
 test "an outer hash join keeps the rows without a partner" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_lookalikes(mut db)?
@@ -64,7 +64,7 @@ test "an outer hash join keeps the rows without a partner" {
 }
 
 test "a hash join reads the kept input again only if it can be different" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_numbers(mut db)?
@@ -90,7 +90,7 @@ test "a hash join reads the kept input again only if it can be different" {
 }
 
 test "EXPLAIN shows the key of a hash join and the input that it keeps" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_numbers(mut db)?

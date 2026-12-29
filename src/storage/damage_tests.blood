@@ -21,7 +21,7 @@ priv struct Answers {
 priv const DAMAGED: str = "/data/damaged.db"
 
 /// 30 rows with an index, in pages of 512 bytes. One row is so long that the table and the index need more pages for it.
-priv fn make_small_file() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_small_file() -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let db = new_tree_file(512, 0)?
     defer db.close()
     let _ = run(mut db, "CREATE TABLE t(a TEXT)")?
@@ -134,7 +134,7 @@ priv fn damage_pairs(good: std.bytes.Bytes, count: u64, mut lines: std.bytes.Byt
 }
 
 /// Checks the damage of one page, or of random pairs if `page` is 0, against what the code at the tag block-11 answered.
-priv fn check_damage(page: u32, read: u64, refused: u64, sum: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn check_damage(page: u32, read: u64, refused: u64, sum: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let good = make_small_file()?
     // Another file would have other answers. Then run this test in a copy of the old version to get them.
     assert std.hash.xxh64(good, 0) == 17196009416089475990
@@ -145,7 +145,7 @@ priv fn check_damage(page: u32, read: u64, refused: u64, sum: u64) needs { std.s
 }
 
 test "damage in a table gives the same rows or the same refusal as at block 11" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         check_damage(2, 968, 56, 6055300572769620625)?
         check_damage(7, 953, 71, 3490793612679128838)?
         // An overflow page.
@@ -154,14 +154,14 @@ test "damage in a table gives the same rows or the same refusal as at block 11" 
 }
 
 test "damage in an index gives the same rows or the same refusal as at block 11" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         check_damage(3, 891, 133, 14281461843189401904)?
         check_damage(9, 470, 554, 3648360405518610598)?
     }
 }
 
 test "damage in two places gives the same rows or the same refusal as at block 11" {
-    provide { std.sys.MemFs } { check_damage(0, 402, 598, 10859812635485177095)? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { check_damage(0, 402, 598, 10859812635485177095)? }
 }
 
 /// What a new session reads.
@@ -173,7 +173,7 @@ priv fn read_damaged() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError,
 }
 
 test "a damaged page is refused wherever it comes from" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let good = make_small_file()?
         let refused: u64 = 0
         for page in [2u32, 3, 5, 7, 9] {
@@ -215,7 +215,7 @@ test "a damaged page is refused wherever it comes from" {
 
 /// tests/damage_pages.py sets BQLITE_DAMAGE to a folder. Then this writes down every answer. Otherwise it does nothing.
 test "all damage" {
-    let good = provide { std.sys.MemFs } { make_small_file()? }
+    let good = provide { std.sys.MemFs, std.sys.Clock.Fixed } { make_small_file()? }
     provide { std.sys.Host } {
         let .Some(folder) = std.sys.Env.var("BQLITE_DAMAGE") else { return }
         let all = std.sys.Env.var("BQLITE_DAMAGE_ALL").is_some()

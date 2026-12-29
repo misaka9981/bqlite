@@ -24,7 +24,7 @@ test "the largest rowid has a place too" {
 }
 
 test "what was read needs little memory" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let db = Pager.open(DB)?

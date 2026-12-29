@@ -10,7 +10,7 @@ namespace bqlite
 pub struct Range { pub from: i64, pub to: i64 }
 
 /// The ranges that a scan of the table reads, in the order of the rowids. IN gives one for each value.
-fn Access.rowid_ranges(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<Range> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Access.rowid_ranges(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<Range> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if access.equal.is_empty() || !access.equal[0].is_list() { return [access.rowid_range(false, outer, mut pager, mut queries)?] }
     let rowids: Vec<i64> = []
     for v in move access.equal[0].values(outer, mut pager, mut queries)? {
@@ -26,7 +26,7 @@ fn Access.rowid_ranges(access: Access, outer: [Value], mut pager: Pager, mut que
 }
 
 /// The range that all comparisons leave. With `only_constant`, it does not use those that need an outer row or a query.
-fn Access.rowid_range(access: Access, only_constant: bool, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Range needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Access.rowid_range(access: Access, only_constant: bool, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Range needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let range = Range { from: std.i64.MIN, to: std.i64.MAX }
     // The rowid is the only part, so either its value is known or it has a range.
     for limit in if access.equal.is_empty() { access.range.view_of() } else { access.equal.view_of() } {
@@ -39,10 +39,12 @@ fn Access.rowid_range(access: Access, only_constant: bool, outer: [Value], mut p
 /// Whether the limit gives a range that is known before the statement runs.
 fn ColumnLimit.is_constant(limit: ColumnLimit) -> bool { limit.wanted is .Compare { value, .. } && value.is_constant() }
 
-/// Applies `rowid op value`.
+/// Applies `rowid op value`. Exactly the rowids that fulfil it stay, because `Access.decides` relies on it.
 fn Range.narrow(mut range: Range, op: BinaryOp, move v: Value) {
     let (from, to) = (range.from, range.to)
-    match number_if_whole(move v) {
+    let wanted = number_if_whole(move v)
+    if wanted is .Real(r) && exact_integer(r) is .Some(n) { wanted = .Integer(n) }
+    match wanted {
         .Integer(n) => match op {
             .Equal | .Is => { from = n; to = n }
             // Without a rowid on this side, the range becomes empty.
@@ -52,9 +54,10 @@ fn Range.narrow(mut range: Range, op: BinaryOp, move v: Value) {
             _ => from = n,
         },
         .Real(r) => match op {
-            .Equal | .Is => if exact_integer(r) is .Some(n) { from = n; to = n } else { from = 1; to = 0 },
-            .Less | .LessOrEqual => to = r.ceil().to_i64(),
-            _ => from = r.floor().to_i64(),
+            // Between two rowids, or outside of all of them.
+            .Equal | .Is => { from = 1; to = 0 }
+            .Less | .LessOrEqual => if r < std.i64.MIN.to_f64() { from = 1; to = 0 } else { to = r.floor().to_i64() },
+            _ => if r >= std.i64.MAX.to_f64() { from = 1; to = 0 } else { from = r.ceil().to_i64() },
         },
         // A comparison with NULL is never true.
         .Null => { from = 1; to = 0 }
@@ -90,7 +93,7 @@ impl Show for Range {
 struct End { value: Value, included: bool }
 
 /// The values that a limit allows for its column, as the index compares them. NULL is only here for IS.
-fn ColumnLimit.values(limit: ColumnLimit, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<Value> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn ColumnLimit.values(limit: ColumnLimit, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Vec<Value> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let here = Here { outer, row: [] }
     let found: Vec<Value> = match limit.wanted {
         .Compare { value, .. } => [value.value(here, mut pager, mut queries)?],
@@ -104,7 +107,7 @@ fn ColumnLimit.values(limit: ColumnLimit, outer: [Value], mut pager: Pager, mut 
 
 /// The smallest and the largest value that the limits allow for the next part of an index. `None` if nothing can fulfil them.
 /// An end that is `None` is the end of the index.
-fn Access.value_range(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Option<(Option<End>, Option<End>)> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Access.value_range(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> Option<(Option<End>, Option<End>)> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if access.range.is_empty() { return .Some((.None, .None)) }
     // NULL is smaller than all values, and no comparison finds it.
     let low = End { value: .Null, included: false }

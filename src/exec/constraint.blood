@@ -43,11 +43,12 @@ fn Planner.rules(mut p: Planner, schema: Schema, indexes: Vec<Index>) -> Rules f
         types.push(TypeRule { column, user_type: user_type.clone(), checks })
     }
     p.scopes[0].add_table(schema.name, schema)
+    let spot = std.mem.replace(mut p.spot, .Check)
     let checks = [p.ready_check(check.name, check.condition)? for check in schema.checks]
-    let now = std.mem.replace(mut p.now, .None)
+    p.spot = .Index
     let partial: Vec<Option<ReadyCheck>> = []
     for index in indexes { partial.push(if index.where is .Some(condition) { .Some(p.ready_check(index.name, condition)?) } else { .None }) }
-    p.now = now
+    p.spot = spot
     if p.queries.len() > queries { fail Refused { reason: "a CHECK, a DEFAULT, or an index of ${schema.name} has a query inside, and that is not allowed" } }
     p.scopes = scopes
     p.as_sqlite3 = as_sqlite3
@@ -61,7 +62,9 @@ fn Planner.domain_checks(mut p: Planner, domain: CreateDomain) -> Vec<ReadyCheck
     scope.end = 1
     let scopes = std.mem.replace(mut p.scopes, [scope])
     let queries = p.queries.len()
+    let spot = std.mem.replace(mut p.spot, .Check)
     let checks = [p.ready_check(check.name, check.condition)? for check in domain.checks]
+    p.spot = spot
     if p.queries.len() > queries { fail Refused { reason: "a CHECK of the domain ${domain.name.text} has a query inside, and that is not allowed" } }
     p.scopes = scopes
     checks
@@ -84,7 +87,7 @@ fn Planner.ready_check(mut p: Planner, name: str, condition: Expr) -> ReadyCheck
 }
 
 /// The truth of the condition for a row. `None` is unknown, because of a NULL.
-fn ReadyCheck.truth(check: ReadyCheck, row: Row, mut pager: Pager) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn ReadyCheck.truth(check: ReadyCheck, row: Row, mut pager: Pager) -> Option<bool> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let values = row.values.clone()
     values.push(.Integer(row.rowid))
     truth_of(check.condition.value(Here { outer: [], row: values }, mut pager, mut [])?)
@@ -107,7 +110,7 @@ fn targets(schema: Schema, columns: Vec<u64>) -> Vec<u64> { [if schema.rowid_col
 // The first broken rule names the error, so the order is the one of SQLite.
 
 /// Looks for NULL where it may not be.
-fn Rules.fill(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
+fn Rules.fill(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
     for i in 0..schema.columns.len() {
         let .Some(declared) = schema.columns[i].not_null else { continue }
         if !(row.values[i] is .Null) || schema.rowid_column == .Some(i) || !is_set(set, i) { continue }
@@ -122,7 +125,7 @@ fn Rules.fill(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>,
 }
 
 /// Converts the values as their columns want, and checks the other rules.
-fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
+fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>, chosen: Option<OnConflict>, mut pager: Pager) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } {
     for i in 0..schema.columns.len() {
         let column = schema.columns[i]
         if row.values[i] is .Null && column.not_null.is_some() && schema.rowid_column != .Some(i) && is_set(set, i) {
@@ -153,7 +156,7 @@ fn Rules.admit(rules: Rules, schema: Schema, mut row: Row, set: Option<Vec<u64>>
 
 /// Why the type does not allow the value. The planner lets no wrong label through, but sqlite3 can have written a wrong
 /// number, and this stops bqlite from copying it.
-fn TypeRule.broken_by(rule: TypeRule, v: Value, mut pager: Pager) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn TypeRule.broken_by(rule: TypeRule, v: Value, mut pager: Pager) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     match rule.user_type {
         .Enum(labels) => if v is .Null || labels.has(v) { .None } else { .Some("$v is not the number of a label. The type ${labels.name} has the numbers 1 to ${labels.labels.len()}") },
         .Domain(domain) => {
@@ -170,7 +173,7 @@ fn TypeRule.broken_by(rule: TypeRule, v: Value, mut pager: Pager) -> Option<str>
     }
 }
 
-fn Rules.default(rules: Rules, i: u64, mut pager: Pager) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Rules.default(rules: Rules, i: u64, mut pager: Pager) -> Value needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     rules.defaults[i].value(Here { outer: [], row: [] }, mut pager, mut [])?
 }
 

@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// People with the ids 1 to 3, and one pet for each of them.
-priv fn make_pets(mut db: Pager, rule: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_pets(mut db: Pager, rule: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY)")?
     let _ = run(mut db, "INSERT INTO people VALUES (1), (2), (3)")?
     let _ = run(mut db, "CREATE TABLE pets(id INTEGER PRIMARY KEY, owner DEFAULT 3 REFERENCES people $rule)")?
@@ -11,7 +11,7 @@ priv fn make_pets(mut db: Pager, rule: str) needs { std.sys.Fs } fails { std.sys
 const BROKEN: str = "FOREIGN KEY constraint failed: pets.owner refers to a row that people does not have"
 
 test "a foreign key is checked on both sides" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_pets(mut db, "")?
@@ -28,7 +28,7 @@ test "a foreign key is checked on both sides" {
 test "a foreign key can refer to unique columns" {
     // The key of the parent, its columns in the child, and whether the child has an index.
     for (key, columns, index) in [("UNIQUE (a, b)", "(a, b)", ""), ("UNIQUE (b DESC, a)", "(a, b)", "CREATE INDEX i ON child(y, x, z)"), ("PRIMARY KEY (a, b)", "", "CREATE INDEX i ON child(x)")] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let db = new_database()?
             defer db.close()
             let _ = run(mut db, "CREATE TABLE parent(a TEXT COLLATE NOCASE, b INT, $key)")?
@@ -49,7 +49,7 @@ test "a foreign key can refer to unique columns" {
 }
 
 test "without a unique index, a parent cannot be found" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE people(name COLLATE NOCASE)")?
@@ -66,7 +66,7 @@ test "without a unique index, a parent cannot be found" {
 }
 
 test "an index on the child finds the children of a parent without a scan" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY)")?
@@ -98,7 +98,7 @@ test "ON DELETE and ON UPDATE change the children" {
     ]
     for (action, deleted, updated) in cases {
         for (statement, wanted) in [("DELETE FROM people WHERE id = 1", deleted.clone()), ("UPDATE people SET id = 10 WHERE id = 1", updated.clone()), ("UPDATE people SET id = id", "1|1 2|2 3|3")] {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                 let db = new_database()?
                 defer db.close()
                 make_pets(mut db, "ON DELETE $action ON UPDATE $action")?
@@ -110,7 +110,7 @@ test "ON DELETE and ON UPDATE change the children" {
 }
 
 test "an action can start another one, down to 1000 levels" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, parent REFERENCES t ON DELETE CASCADE)")?
@@ -128,7 +128,7 @@ test "an action can start another one, down to 1000 levels" {
 }
 
 test "REPLACE deletes the old row with its children" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_pets(mut db, "ON DELETE CASCADE")?
@@ -141,7 +141,7 @@ test "REPLACE deletes the old row with its children" {
 }
 
 test "a deferred key is checked at the commit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_pets(mut db, "DEFERRABLE INITIALLY DEFERRED")?
@@ -170,7 +170,7 @@ test "a deferred key is checked at the commit" {
 
 // sqlite3 3.54 gets these two wrong, so tests/compare_constraints.py leaves them out.
 test "no way around a foreign key" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         // sqlite3 accepts this row, although there is no row 6.

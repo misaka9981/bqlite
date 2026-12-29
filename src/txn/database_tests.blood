@@ -11,7 +11,7 @@ priv fn Two.close(move two: Two) needs { std.sys.Fs } {
 }
 
 /// People with the rowids 1, 5, and 9 and the ages 30, 40, and 50. The file uses a log.
-priv fn two_sessions() -> Two needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn two_sessions() -> Two needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     std.sys.Fs.make_dir_all("/data")?
     create("/data", "school.db")?
     let database = Database.new(SCHOOL)
@@ -27,7 +27,7 @@ priv fn two_sessions() -> Two needs { std.sys.Fs } fails { std.sys.IoError, Refu
 }
 
 /// A concurrent transaction from its begin to its commit.
-priv fn commit_alone(mut p: Pager, statements: [str]) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn commit_alone(mut p: Pager, statements: [str]) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.begin_concurrent()?
     errdefer p.rollback()
     for sql in statements { let _ = run(mut p, sql)? }
@@ -39,14 +39,14 @@ priv fn why_no_commit(mut p: Pager) -> str needs { std.sys.Fs } fails { std.sys.
     try { p.commit()?; "" } catch { Refused { reason } => reason, _ => ? }
 }
 
-priv fn rows_now(mut p: Pager, query: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn rows_now(mut p: Pager, query: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.begin()?
     defer p.rollback()
     run(mut p, query)?
 }
 
 /// Session a reads and writes a note. Before its commit, session b makes one. Returns why the commit of a fails.
-priv fn meet(from_a: str, from_b: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn meet(from_a: str, from_b: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let two = two_sessions()?
     defer two.close()
     two.a.begin_concurrent()?
@@ -125,14 +125,14 @@ test "a commit in between is a conflict only if it touches something that was re
         ("ALTER TABLE people RENAME TO staff", "ALTER TABLE people RENAME name TO full_name", "creates, changes, or drops a table"),
     ]
     for (from_a, from_b, wanted) in cases {
-        let reason = provide { std.sys.MemFs } { meet(from_a, from_b)? }
+        let reason = provide { std.sys.MemFs, std.sys.Clock.Fixed } { meet(from_a, from_b)? }
         dbg("$from_a / $from_b: $reason")
         assert if wanted == "" { reason == "" } else { reason.contains(wanted) }
     }
 }
 
 test "a transaction that plans with the numbers of ANALYZE still writes down what it reads" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         commit_alone(mut two.a, ["ANALYZE"])?
@@ -148,7 +148,7 @@ test "a transaction that plans with the numbers of ANALYZE still writes down wha
 }
 
 test "ANALYZE can be a part of a concurrent transaction" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         // The first one makes the table for the numbers, and the second one replaces them.
@@ -171,7 +171,7 @@ test "no column loses its type when one transaction drops the type and another o
     let make = "CREATE TABLE shirts(s size)"
     let drop = "DROP TYPE size"
     for (first, second) in [(make.clone(), drop.clone()), (drop, make)] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let two = two_sessions()?
             defer two.close()
             commit_alone(mut two.a, ["CREATE TYPE size AS ENUM ('small', 'medium')"])?
@@ -187,7 +187,7 @@ test "no column loses its type when one transaction drops the type and another o
 }
 
 test "a commit on newer pages keeps the table and its indexes together" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.begin_concurrent()?
@@ -210,7 +210,7 @@ test "a commit on newer pages keeps the table and its indexes together" {
 /// Each session remembers the leaf page of its last new row. Both add rows between the same rows, so each one splits the pages
 /// that the other one remembers.
 test "two sessions that add rows in order to the same pages lose none" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         let ids: Vec<i64> = [1, 5, 9]
@@ -237,7 +237,7 @@ test "two sessions that add rows in order to the same pages lose none" {
 }
 
 test "a statement that failed is not made again at the commit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.begin_concurrent()?
@@ -251,7 +251,7 @@ test "a statement that failed is not made again at the commit" {
 }
 
 test "a transaction sees its snapshot and its own changes, and one that only reads never fails" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.begin_concurrent()?
@@ -264,7 +264,7 @@ test "a transaction sees its snapshot and its own changes, and one that only rea
 }
 
 test "a commit while somebody else writes is refused, and the transaction stays open" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.begin_concurrent()?
@@ -278,13 +278,13 @@ test "a commit while somebody else writes is refused, and the transaction stays 
     }
 }
 
-priv fn begin_with_note(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn begin_with_note(mut p: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.begin_concurrent()?
     let _ = run(mut p, "INSERT INTO notes VALUES (1)")?
 }
 
 test "a commit that waited for too long goes on with its snapshot, or says that it is gone" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.busy_timeout = 1
@@ -341,7 +341,7 @@ test "a commit that waited for too long goes on with its snapshot, or says that 
 }
 
 test "a commit of another program is a conflict for everybody" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.begin_concurrent()?
@@ -356,7 +356,7 @@ test "a commit of another program is a conflict for everybody" {
 }
 
 test "a checkpoint that empties the log is not a commit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         let _ = two.b.checkpoint(.Passive)?
@@ -369,7 +369,7 @@ test "a checkpoint that empties the log is not a commit" {
 }
 
 test "old commits are kept as long as a transaction needs them, and not longer" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         let known: fn(Two) -> u64 = { two => std.sync.Shared.with_mutex(two.database.common.recent) { mut recent => recent.commits.len() } }
@@ -384,7 +384,7 @@ test "old commits are kept as long as a transaction needs them, and not longer" 
 }
 
 test "each session chooses other rowids for new rows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         defer two.close()
         two.a.begin_concurrent()?
@@ -420,7 +420,7 @@ test "BEGIN CONCURRENT needs a log" {
 }
 
 /// Session 2 makes a commit, and then session 1 makes its changes again on the new pages. `done` counts the commits.
-priv fn two_commits(mut done: i64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn two_commits(mut done: i64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let database = Database.new(SCHOOL)
     defer database.close()
     let a = database.open_session(1)?
@@ -436,12 +436,12 @@ priv fn two_commits(mut done: i64) needs { std.sys.Fs } fails { std.sys.IoError,
 }
 
 test "a power loss during a commit on newer pages leaves the old state or the new one" {
-    let file = provide { std.sys.MemFs } {
+    let file = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let two = two_sessions()?
         two.close()
         std.sys.Fs.read(SCHOOL)?
     }
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         let losses: Vec<u64> = [0, 0, 0]
         let step: u64 = 1
         loop {
@@ -472,7 +472,7 @@ test "a power loss during a commit on newer pages leaves the old state or the ne
 
 test "a session does not see the changes in place of another one" {
     for concurrent in [false, true] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let two = two_sessions()?
             defer two.close()
             commit_alone(mut two.a, ["DELETE FROM people"])?
@@ -512,7 +512,7 @@ test "a session does not see the changes in place of another one" {
 
 /// Each new log counts its commits from 0 again, so an old commit can look like one of the new log.
 test "the commits of a deleted log are not mixed with those of the next log" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         two_sessions()?.close()
         let database = Database.new(SCHOOL)
         defer database.close()

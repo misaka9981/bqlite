@@ -455,7 +455,7 @@ def compare_files(folder):
         ("CREATE TABLE b(x REFERENCES nobody);", "b", "There must be a table nobody with a PRIMARY KEY"),
         ("CREATE TABLE b(x, y REFERENCES p(x));", "b", 'mismatch - "b" referencing "p". There must be a table p with a unique index on x'),
         ("CREATE TABLE b(x CHECK (json_valid(x)));", "b", "json_valid"),
-        ("CREATE TABLE b(x DEFAULT (random()));", "b", "random"),
+        ("CREATE TABLE b(x DEFAULT (json_array(1)));", "b", "json_array"),
         ("CREATE TABLE b(x REFERENCES p, y UNIQUE); CREATE INDEX i ON b(abs(y));", "p", None),
     ]):
         db = folder / f"file {number}.db"

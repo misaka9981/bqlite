@@ -3,47 +3,121 @@ namespace bqlite
 /// The functions that compute one value from the values of one row.
 @derive(Copy, Eq)
 pub enum Function {
-    Abs, Char, Coalesce, Concat, ConcatWs, Glob, Hex, Instr, Length, Like, Lower, Ltrim, Max, Min, Nullif, OctetLength,
-    Quote, Replace, Round, Rtrim, Sign, Substr, Trim, Typeof, Unhex, Unicode, Upper, Zeroblob,
+    Abs, Changes, Char, Coalesce, Concat, ConcatWs, Format, Glob, Hex, Hint, Instr, LastInsertRowid, Length, Like, Lower, Ltrim, Max, Min,
+    Nullif, OctetLength, Quote, Random, RandomBlob, Replace, Round, Rtrim, Sign, Substr, TotalChanges, Trim, Typeof, Unhex, Unicode, Unistr,
+    UnistrQuote, Upper, Version, Zeroblob,
+    /// See date.blood.
+    Date(DateFunction),
+    /// See math.blood.
+    Math(MathFunction),
 }
 
-struct Signature { name: str, function: Function, least: u64, most: u64 }
+/// How long an answer stays right for the same arguments. Whoever keeps an answer, moves a call, or puts one into a rule asks this.
+/// The steadiest kind comes first.
+@derive(Copy, Eq, Ord)
+pub enum Steadiness {
+    /// The function gives back its argument. It only tells the planner how often a condition is true.
+    Hint,
+    Always,
+    /// Always, but a word such as 'now' or 'localtime' among the arguments means something else in the next statement. As in SQLite, a
+    /// rule of a table can use such a function, and only when it runs, it finds out that a word like this is there.
+    ByWord,
+    /// Until the end of the statement.
+    InStatement,
+    /// Each call can give another one.
+    OneCall,
+}
+
+struct Signature { name: str, function: Function, least: u64, most: u64, steady: Steadiness = .Always }
 
 const MANY: u64 = 1000
 
-const FUNCTIONS: [Signature; 30] = [
+const FUNCTIONS: [Signature; 79] = [
     Signature { name: "abs", function: .Abs, least: 1, most: 1 },
+    Signature { name: "acos", function: .Math(.Acos), least: 1, most: 1 },
+    Signature { name: "acosh", function: .Math(.Acosh), least: 1, most: 1 },
+    Signature { name: "asin", function: .Math(.Asin), least: 1, most: 1 },
+    Signature { name: "asinh", function: .Math(.Asinh), least: 1, most: 1 },
+    Signature { name: "atan", function: .Math(.Atan), least: 1, most: 1 },
+    Signature { name: "atan2", function: .Math(.Atan2), least: 2, most: 2 },
+    Signature { name: "atanh", function: .Math(.Atanh), least: 1, most: 1 },
+    Signature { name: "ceil", function: .Math(.Ceil), least: 1, most: 1 },
+    Signature { name: "ceiling", function: .Math(.Ceil), least: 1, most: 1 },
+    Signature { name: "changes", function: .Changes, least: 0, most: 0, steady: .InStatement },
     Signature { name: "char", function: .Char, least: 0, most: MANY },
     Signature { name: "coalesce", function: .Coalesce, least: 2, most: MANY },
     Signature { name: "concat", function: .Concat, least: 1, most: MANY },
     Signature { name: "concat_ws", function: .ConcatWs, least: 2, most: MANY },
+    Signature { name: "cos", function: .Math(.Cos), least: 1, most: 1 },
+    Signature { name: "cosh", function: .Math(.Cosh), least: 1, most: 1 },
+    Signature { name: "date", function: .Date(.Date), least: 0, most: MANY, steady: .ByWord },
+    Signature { name: "datetime", function: .Date(.DateTime), least: 0, most: MANY, steady: .ByWord },
+    Signature { name: "degrees", function: .Math(.Degrees), least: 1, most: 1 },
+    Signature { name: "exp", function: .Math(.Exp), least: 1, most: 1 },
+    Signature { name: "floor", function: .Math(.Floor), least: 1, most: 1 },
+    Signature { name: "format", function: .Format, least: 0, most: MANY },
     Signature { name: "glob", function: .Glob, least: 2, most: 2 },
     Signature { name: "hex", function: .Hex, least: 1, most: 1 },
     Signature { name: "ifnull", function: .Coalesce, least: 2, most: 2 },
     Signature { name: "instr", function: .Instr, least: 2, most: 2 },
+    Signature { name: "julianday", function: .Date(.JulianDay), least: 0, most: MANY, steady: .ByWord },
+    // An INSERT changes it with each row.
+    Signature { name: "last_insert_rowid", function: .LastInsertRowid, least: 0, most: 0, steady: .OneCall },
     Signature { name: "length", function: .Length, least: 1, most: 1 },
     Signature { name: "like", function: .Like, least: 2, most: 3 },
+    Signature { name: "likelihood", function: .Hint, least: 2, most: 2, steady: .Hint },
+    Signature { name: "likely", function: .Hint, least: 1, most: 1, steady: .Hint },
+    Signature { name: "ln", function: .Math(.Ln), least: 1, most: 1 },
+    Signature { name: "log", function: .Math(.Log), least: 1, most: 2 },
+    Signature { name: "log10", function: .Math(.Log10), least: 1, most: 1 },
+    Signature { name: "log2", function: .Math(.Log2), least: 1, most: 1 },
     Signature { name: "lower", function: .Lower, least: 1, most: 1 },
     Signature { name: "ltrim", function: .Ltrim, least: 1, most: 2 },
     // With one argument, max and min are aggregates.
     Signature { name: "max", function: .Max, least: 2, most: MANY },
     Signature { name: "min", function: .Min, least: 2, most: MANY },
+    Signature { name: "mod", function: .Math(.Mod), least: 2, most: 2 },
     Signature { name: "nullif", function: .Nullif, least: 2, most: 2 },
     Signature { name: "octet_length", function: .OctetLength, least: 1, most: 1 },
+    Signature { name: "pi", function: .Math(.Pi), least: 0, most: 0 },
+    Signature { name: "pow", function: .Math(.Pow), least: 2, most: 2 },
+    Signature { name: "power", function: .Math(.Pow), least: 2, most: 2 },
+    Signature { name: "printf", function: .Format, least: 0, most: MANY },
     Signature { name: "quote", function: .Quote, least: 1, most: 1 },
+    Signature { name: "radians", function: .Math(.Radians), least: 1, most: 1 },
+    Signature { name: "random", function: .Random, least: 0, most: 0, steady: .OneCall },
+    Signature { name: "randomblob", function: .RandomBlob, least: 1, most: 1, steady: .OneCall },
     Signature { name: "replace", function: .Replace, least: 3, most: 3 },
     Signature { name: "round", function: .Round, least: 1, most: 2 },
     Signature { name: "rtrim", function: .Rtrim, least: 1, most: 2 },
     Signature { name: "sign", function: .Sign, least: 1, most: 1 },
+    Signature { name: "sin", function: .Math(.Sin), least: 1, most: 1 },
+    Signature { name: "sinh", function: .Math(.Sinh), least: 1, most: 1 },
+    Signature { name: "sqlite_version", function: .Version, least: 0, most: 0, steady: .InStatement },
+    Signature { name: "sqrt", function: .Math(.Sqrt), least: 1, most: 1 },
+    Signature { name: "strftime", function: .Date(.Strftime), least: 0, most: MANY, steady: .ByWord },
     Signature { name: "substr", function: .Substr, least: 2, most: 3 },
     Signature { name: "substring", function: .Substr, least: 2, most: 3 },
+    Signature { name: "tan", function: .Math(.Tan), least: 1, most: 1 },
+    Signature { name: "tanh", function: .Math(.Tanh), least: 1, most: 1 },
+    Signature { name: "time", function: .Date(.Time), least: 0, most: MANY, steady: .ByWord },
+    Signature { name: "timediff", function: .Date(.Timediff), least: 2, most: 2, steady: .ByWord },
+    Signature { name: "total_changes", function: .TotalChanges, least: 0, most: 0, steady: .InStatement },
     Signature { name: "trim", function: .Trim, least: 1, most: 2 },
+    Signature { name: "trunc", function: .Math(.Trunc), least: 1, most: 1 },
     Signature { name: "typeof", function: .Typeof, least: 1, most: 1 },
     Signature { name: "unhex", function: .Unhex, least: 1, most: 2 },
     Signature { name: "unicode", function: .Unicode, least: 1, most: 1 },
+    Signature { name: "unistr", function: .Unistr, least: 1, most: 1 },
+    Signature { name: "unistr_quote", function: .UnistrQuote, least: 1, most: 1 },
+    Signature { name: "unixepoch", function: .Date(.UnixEpoch), least: 0, most: MANY, steady: .ByWord },
+    Signature { name: "unlikely", function: .Hint, least: 1, most: 1, steady: .Hint },
     Signature { name: "upper", function: .Upper, least: 1, most: 1 },
     Signature { name: "zeroblob", function: .Zeroblob, least: 1, most: 1 },
 ]
+
+/// The version of SQLite whose answers bqlite gives, also where an older one gives others.
+const SQLITE_VERSION: str = "3.55.0"
 
 // Both functions take the name in lower case.
 
@@ -56,25 +130,41 @@ pub fn is_aggregate(name: str, arguments: u64) -> bool {
     }
 }
 
+fn wrong_count(name: str, arguments: u64) -> Refused { Refused { reason: "the function $name does not take $arguments arguments" } }
+
 pub fn function_named(name: str, arguments: u64) -> Function fails { Refused } {
     for signature in FUNCTIONS {
         if signature.name != name { continue }
-        if arguments < signature.least || arguments > signature.most { fail Refused { reason: "the function $name does not take $arguments arguments" } }
+        if arguments < signature.least || arguments > signature.most { fail wrong_count(name, arguments) }
         return signature.function
     }
     fail Refused { reason: "bqlite does not know the function $name" }
 }
 
+/// Whether a function with this name only tells the planner something about its argument.
+fn is_hint(name: str) -> bool { FUNCTIONS.any { signature => signature.steady == .Hint && std.text.eq_ignore_ascii_case(signature.name, name) } }
+
+/// The name that the user knows. If there are two, it is the first one.
+fn Function.name(function: Function) -> str {
+    for signature in FUNCTIONS { if signature.function == function { return signature.name.clone() } }
+    ""
+}
+
+pub fn Function.steadiness(function: Function) -> Steadiness {
+    for signature in FUNCTIONS { if signature.function == function { return signature.steady } }
+    .Always
+}
+
 /// Runs a function. Coalesce is not here, because it does not need all its arguments.
-fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fails { Refused } {
+fn call(function: Function, args: Vec<Value>, collation: Collation, mut session: SessionFacts) -> Value fails { Refused } {
     // A wrong text after ESCAPE is an error, even if the rest is NULL.
     let escape = ""
     if function == .Like && args.len() == 3 && !(args[2] is .Null) {
-        escape = text_of(args[2])?
+        escape = up_to_zero(text_of(args[2])?).to_owned()
         if std.text.char_count(escape) != 1 { fail Refused { reason: "the text after ESCAPE must be one character" } }
     }
     // Most functions of NULL are NULL.
-    let takes_null = match function { .Char | .Concat | .ConcatWs | .Hex | .Nullif | .Quote | .Replace | .Typeof | .Zeroblob => true, _ => false }
+    let takes_null = match function { .Char | .Concat | .ConcatWs | .Format | .Hex | .Nullif | .Quote | .RandomBlob | .Replace | .Typeof | .UnistrQuote | .Zeroblob => true, _ => false }
     if !takes_null { for v in args { if v is .Null { return .Null } } }
     match function {
         .Abs => match args[0] {
@@ -92,18 +182,23 @@ fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fai
             }
             .Text(text)
         }
-        .Coalesce => .Null,
+        .Changes => .Integer(session.changes),
+        // The planner replaces a hint by its argument, and `Formula.value` runs the other two.
+        .Coalesce | .Date(_) | .Hint => { assert false; .Null }
         .Concat => concat("", args)?,
         .ConcatWs => if args[0] is .Null { .Null } else { concat(text_of(args[0])?, args.view_of()[1..])? },
+        .Format => formatted(args)?,
         .Glob => .Integer(if matches(text_of(args[1])?, glob_parts(text_of(args[0])?)) { 1 } else { 0 }),
         .Hex => .Text(std.text.ascii_upper_str(std.enc.hex_str(bytes_of(args[0])))),
         .Instr => instr(args[0], args[1]),
+        .LastInsertRowid => .Integer(session.last_rowid),
         .Length => .Integer(match args[0] {
             .Text(text) => std.text.char_count(up_to_zero(text)).to_i64(),
             _ => bytes_of(args[0]).len().to_i64(),
         }),
         .Like => truth_value(is_like(text_of(args[1])?, text_of(args[0])?, escape)),
         .Lower => .Text(std.text.ascii_lower_str(text_of(args[0])?)),
+        .Math(what) => compute(what, args),
         .Upper => .Text(std.text.ascii_upper_str(text_of(args[0])?)),
         .Max | .Min => {
             let best: u64 = 0
@@ -116,12 +211,17 @@ fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fai
         }
         .Nullif => if compare_values(args[0], args[1], collation) == .Equal { .Null } else { args[0].clone() },
         .OctetLength => .Integer(bytes_of(args[0]).len().to_i64()),
-        .Quote => .Text(match args[0] {
-            // Infinity has no text in SQL, but a number that is too large reads as infinity.
-            .Real(r) if !r.is_infinite() => real_text(r),
-            .Text(text) => quoted(up_to_zero(text), "'"),
-            _ => "${args[0]}",
-        }),
+        .Quote => .Text(if args[0] is .Text(text) { quoted(up_to_zero(text), "'") } else { quoted_value(args[0]) }),
+        .UnistrQuote => if args[0] is .Text(_) { formatted([.Text("%#Q"), args[0].clone()])? } else { .Text(quoted_value(args[0])) },
+        .Random => .Integer(session.next_random()),
+        .RandomBlob => {
+            let size = std.num.max(integer_of(args[0]), 1).to_u64()
+            check_size(size)?
+            let bytes = std.bytes.Bytes.new()
+            while bytes.len() < size { bytes.push_u64_le(session.random.next()) }
+            bytes.truncate(size)
+            .Blob(bytes.into_vec())
+        }
         .Replace => {
             if args[0] is .Null || args[1] is .Null { return .Null }
             let (text, old) = (text_of(args[0])?, text_of(args[1])?)
@@ -136,6 +236,7 @@ fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fai
             if v is .Integer(_) | .Real(_) { let r = real_of(v); .Integer(if r > 0.0 { 1 } else if r < 0.0 { -1 } else { 0 }) } else { .Null }
         }
         .Substr => substr(args)?,
+        .TotalChanges => .Integer(session.total_changes),
         .Trim | .Ltrim | .Rtrim => {
             let text = text_of(args[0])?
             let gone = if args.len() == 2 { characters(up_to_zero(text_of(args[1])?)) } else { characters(" ") }
@@ -155,12 +256,53 @@ fn call(function: Function, args: Vec<Value>, collation: Collation) -> Value fai
             for c in up_to_zero(text_of(args[0])?).chars() { return .Integer(c.to_i64()) }
             .Null
         }
+        .Unistr => unistr(text_of(args[0])?)?,
+        .Version => .Text(SQLITE_VERSION.clone()),
         .Zeroblob => {
             let size = std.num.max(integer_of(args[0]), 0).to_u64()
-            if size > LONGEST_RECORD { fail Refused { reason: "a value can have at most $LONGEST_RECORD bytes" } }
+            check_size(size)?
             .Blob(Vec.filled<u8>(size, 0))
         }
     }
+}
+
+/// What the functions about a session answer. Each session has its own.
+pub struct SessionFacts {
+    /// How many rows the last INSERT, UPDATE, or DELETE changed. Rows that an action of a foreign key changed do not count, and neither do
+    /// those that REPLACE deleted.
+    changes: i64,
+    /// How many rows all of them changed so far. This counts the actions too, and ROLLBACK does not take anything back.
+    total_changes: i64,
+    /// The rowid of the last new row, even if its statement failed later.
+    last_rowid: i64,
+    /// How many rows the running statement changed so far. `None` if it is not one of the three. The functions do not see it yet.
+    running: Option<u64>,
+    random: std.rand.Rng,
+}
+
+pub fn SessionFacts.new(seed: u64) -> SessionFacts { SessionFacts { changes: 0, total_changes: 0, last_rowid: 0, running: .None, random: std.rand.seeded(seed) } }
+
+/// An INSERT, UPDATE, or DELETE begins, or a DROP TABLE that deletes the rows first.
+fn SessionFacts.start_counting(mut session: SessionFacts) { session.running = .Some(0) }
+
+fn SessionFacts.count(mut session: SessionFacts, outcome: Outcome) { if outcome is .Changed(_) && session.running is .Some(rows) { session.running = .Some(rows + 1) } }
+
+/// The statement is over, and its commit too if it was alone. If it failed, it changed nothing.
+pub fn SessionFacts.finish_counting(mut session: SessionFacts, worked: bool) {
+    let .Some(rows) = std.mem.take(mut session.running) else { return }
+    session.changes = if worked { rows.to_i64() } else { 0 }
+    session.total_changes += session.changes
+}
+
+/// As in SQLite, never the smallest integer, because `abs` cannot make a positive one from it.
+fn SessionFacts.next_random(mut session: SessionFacts) -> i64 {
+    let n = session.random.next().cast_signed()
+    if n < 0 { -(n & std.i64.MAX) } else { n }
+}
+
+/// Refuses a value that no row could hold, before it takes the memory.
+fn check_size(bytes: u64) fails { Refused } {
+    if bytes > LONGEST_RECORD { fail Refused { reason: "a value can have at most $LONGEST_RECORD bytes" } }
 }
 
 /// The value as text. For NULL, this is the empty text.
@@ -218,6 +360,42 @@ fn substr(args: Vec<Value>) -> Value fails { Refused } {
     let low = std.num.clamp(std.num.min(begin, end), 0, size).to_u64()
     let high = std.num.clamp(std.num.max(begin, end), 0, size).to_u64()
     if args[0] is .Blob(_) { .Blob(bytes.view_of()[low..high].to_vec()) } else { .Text(text_from(chars.view_of()[low..high])) }
+}
+
+/// The value in SQL, if it is no text.
+fn quoted_value(v: Value) -> str {
+    // Infinity has no text in SQL, but a number that is too large reads as infinity.
+    if v is .Real(r) && !r.is_infinite() { real_text(r) } else { "$v" }
+}
+
+/// Replaces each `\XXXX`, `\uXXXX`, `\+XXXXXX`, and `\UXXXXXXXX` by the character with this number, and `\\` by one backslash.
+fn unistr(text: str) -> Value fails { Refused } {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        // As in SQLite, nothing is replaced behind a zero byte.
+        if bytes[i] == 0 { out.push_bytes(bytes[i..]); break }
+        if bytes[i] != '\\' { out.push_byte(bytes[i]); i += 1; continue }
+        let next: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        if next == '\\' { out.push_byte(next); i += 2; continue }
+        let (from, digits): (u64, u64) = match next { '+' => (i + 2, 6), 'u' => (i + 2, 4), 'U' => (i + 2, 8), _ => (i + 1, 4) }
+        i = from + digits
+        let code = (if i <= bytes.len() { hex_number(bytes[from..i]) } else { Option<u32>.None }) ?? fail Refused { reason: "invalid Unicode escape" }
+        if code > 0x10FFFF || code >= 0xD800 && code <= 0xDFFF { fail Refused { reason: "invalid Unicode escape: no character has the number ${std.text.ascii_upper_str(std.bytes.to_str(bytes[from..i]) ?? "")}" } }
+        let _ = out.push_scalar(code)
+    }
+    text_value(move out)?
+}
+
+/// `None` if there is anything else than hexadecimal digits.
+fn hex_number(digits: [u8]) -> Option<u32> {
+    let n: u32 = 0
+    for d in digits {
+        if !std.text.is_ascii_hexdigit(d) { return .None }
+        n = n << 4 | (if std.text.is_ascii_digit(d) { d - '0' } else { (d | 32) - 'a' + 10 }).to_u32()
+    }
+    .Some(n)
 }
 
 /// The bytes that hex digits stand for. `ignored` holds characters that may stand between two bytes.

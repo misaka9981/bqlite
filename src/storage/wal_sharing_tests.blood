@@ -203,7 +203,7 @@ test "two programs see the right state in every order of five steps" {
     let choices: Vec<u64> = []
     loop {
         // A new file system each time: one that has seen many files gets slow.
-        provide { std.sys.MemFs } { play_order(order, mut choices, mut seen)? }
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } { play_order(order, mut choices, mut seen)? }
         // The next order: like a number whose digits have different limits.
         let at = order.len()
         while at > 0 && order[at - 1] + 1 == choices[at - 1] {
@@ -220,7 +220,7 @@ test "two programs see the right state in every order of five steps" {
 test "three programs see the right state in long random orders" {
     let seen = Seen {}
     for seed in 0..200 {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             make_number()?
             let rng = std.rand.seeded(seed)
             let one = Pager.open(SCHOOL)?
@@ -370,7 +370,7 @@ test "another program can come between any two calls of a step" {
         for step in [VisitedAction.Read, .Commit, .Checkpoint, .Truncate, .Leave] {
             for visit in [Visit.Commit, .Commits, .Checkpoint, .CommitAndTruncate, .Leave] {
                 let at: u64 = 1
-                provide { std.sys.MemFs } { while play_visit(before, step, visit, at, mut stopped)? { at += 1 } }
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } { while play_visit(before, step, visit, at, mut stopped)? { at += 1 } }
                 visits += at - 1
             }
         }
@@ -385,7 +385,7 @@ test "who gave its mark back gets its old snapshot again, or hears that it is go
     for visit in [Visit.Commit, .Commits, .Checkpoint, .CommitAndTruncate] {
         let at: u64 = 1
         loop {
-            let came = provide { std.sys.MemFs } {
+            let came = provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                 make_number()?
                 let other = Pager.open(SCHOOL)?
                 defer other.kill()
@@ -419,7 +419,7 @@ test "who gave its mark back gets its old snapshot again, or hears that it is go
 }
 
 test "nobody gets an old snapshot again while a checkpoint runs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         make_number()?
         let other = Pager.open(SCHOOL)?
         defer other.kill()
@@ -442,7 +442,7 @@ test "nobody gets an old snapshot again while a checkpoint runs" {
 test "a checkpoint notices that the log started again while it began" {
     let restarts: u64 = 0
     let at: u64 = 1
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         loop {
             make_number()?
             let db = Pager.open(SCHOOL)?
@@ -495,7 +495,7 @@ test "a program that is killed at any call does not disturb the others" {
             let at: u64 = 1
             loop {
                 let finished = false
-                provide { std.sys.MemFs } {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                     make_number()?
                     let db = Pager.open(SCHOOL)?
                     defer db.kill()
@@ -541,7 +541,7 @@ test "a program that is killed at any call does not disturb the others" {
 // --- Rules of the index ---
 
 test "the log grows while a reader needs it, and starts again after that" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         make_number()?
         let db = Pager.open(SCHOOL)?
         defer db.kill()
@@ -567,7 +567,7 @@ test "the log grows while a reader needs it, and starts again after that" {
 }
 
 test "the log of a program that still reads is not deleted" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         make_number()?
         let db = Pager.open(SCHOOL)?
         defer db.kill()
@@ -595,7 +595,7 @@ test "the log of a program that still reads is not deleted" {
 
 test "the index finds pages in a log of several blocks" {
     // Two commits with 5000 pages each: the first block has 4062 frames, and each later one has 4096.
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         make_number()?
         let db = Pager.open(SCHOOL)?
         defer db.kill()
@@ -624,7 +624,7 @@ test "the first program that needs a damaged index makes it again" {
     let index = "/data/school.db-shm"
     for damage in 0u64..100 {
         for others in [false, true] {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                 make_number()?
                 let db = Pager.open(SCHOOL)?
                 defer db.kill()

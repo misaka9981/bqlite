@@ -3,7 +3,7 @@ namespace bqlite
 priv const STORED: str = "SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY 1, 2"
 
 test "ANALYZE counts how many rows have the same values" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in [
@@ -34,7 +34,7 @@ test "ANALYZE counts how many rows have the same values" {
 }
 
 test "wrong numbers change neither the answer nor whether there is one" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TABLE t(a, b)", "CREATE INDEX ab ON t(a, b)", "CREATE INDEX b ON t(b) WHERE a > 0", "INSERT INTO t VALUES (1, 5), (2, 4), (3, 3), (4, NULL)", "ANALYZE"] { let _ = run(mut db, sql)? }
@@ -52,7 +52,7 @@ test "wrong numbers change neither the answer nor whether there is one" {
 }
 
 test "without numbers, planning reads only the list of tables" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_spread(mut db)?

@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// The names after `scan` in EXPLAIN, from top to bottom. This is the order in which the tables are joined.
-priv fn order_of(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn order_of(mut db: Pager, sql: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let names: Vec<str> = []
     for line in steps(mut db, sql)? {
         let parts = line.split("scan ")
@@ -11,7 +11,7 @@ priv fn order_of(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { st
 }
 
 /// A chain from a to d. Each table has 10 times as many rows as the one before.
-priv fn make_chain(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_chain(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let before = "0"
     for (name, count) in [("a", 3u64), ("b", 30), ("c", 300), ("d", 3000)] {
         let _ = run(mut db, "CREATE TABLE $name(${name}1 INTEGER PRIMARY KEY, ${name}2 INT)")?
@@ -21,7 +21,7 @@ priv fn make_chain(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, 
 }
 
 test "the order in FROM does not change the plan or the rows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_chain(mut db)?
@@ -52,7 +52,7 @@ test "the order in FROM does not change the plan or the rows" {
 }
 
 test "nothing moves over an outer join or a CROSS JOIN" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_chain(mut db)?
@@ -78,7 +78,7 @@ test "nothing moves over an outer join or a CROSS JOIN" {
 }
 
 test "a join order that saves the sort can win" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_chain(mut db)?
@@ -105,7 +105,7 @@ test "a join order that saves the sort can win" {
 }
 
 test "64 tables can be joined, and not one more" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TABLE t(a INTEGER PRIMARY KEY, b INT)", "INSERT INTO t VALUES (1, 2), (2, 3), (3, 1), (4, 9)"] { let _ = run(mut db, sql)? }

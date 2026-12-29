@@ -26,7 +26,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 13, and 14a to 14c.
+Done: blocks 1 to 13, and 14a to 14d.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -219,7 +219,7 @@ Built in three parts: 5a reads SQL, 5b runs it on one table, 5c adds joins, aggr
 - **A table whose rules bqlite cannot keep is read-only,** as before: constraints (block 6), indexes (block 7), triggers.
 - **A failed statement** changes nothing, even after many rows.
 - **Measured:** 119,309 of the 154,705 public queries are right, none is wrong, and the rest is refused by name. A scan of 1,000,000 rows with a `WHERE` takes 0.3 seconds, against 0.07 in sqlite3.
-- **Not covered:** functions for dates, JSON, mathematics, and `printf`. `ORDER BY` on the rowid still sorts, although the scan already gives that order.
+- **Not covered:** functions for JSON. Those for dates, mathematics, and `printf` came with block 14d. `ORDER BY` on the rowid still sorts, although the scan already gives that order.
 
 ### 5c: joins, aggregates, and subqueries
 
@@ -764,7 +764,7 @@ first part --> queue --> take one row out --> the row is part of the answer
 - **A name of `WITH` that is read twice runs once** and keeps its rows in memory. `NOT MATERIALIZED` changes this. A view is planned again at each place. Both are as in sqlite3.
 - **Only the queue is in memory.** Counting to a million takes no more than counting to ten. `UNION` also remembers every row that was there, and this ends the walk through a circle. `ORDER BY` in the recursive query says which row leaves the queue next, and does not sort the answer.
 - **A query in `FROM` that uses nothing of the outer row runs once,** even if the query around it runs again for each row. It keeps its rows until the file changes.
-- **The stack has a budget.** Planning calls itself for each part that is inside another one. A chain such as `a OR b OR c` may have 1000 parts, as in sqlite3. Queries and other expressions inside each other share 5.5 of the 8 MB, and what needs more is refused (`MOST_KB` in `src/exec/bind.blood`).
+- **The stack has a budget.** Planning calls itself for each part that is inside another one. A chain such as `a OR b OR c` may have 1000 parts, as in sqlite3. Queries and other expressions inside each other share 5.5 of the 8 MB, and what needs more is refused (`MOST_KB` in `src/exec/bind.blood`). A test runs the deepest statements with a stack of 5 MB, so it fails before a user could see a crash.
 - **Known differences from sqlite3:** at most 64 queries and views can be inside each other. sqlite3 3.54 gives wrong rows when the recursive table is on the right side of a `LEFT JOIN`.
 - **Not covered:** `CREATE TEMP VIEW`, triggers on views.
 
@@ -798,3 +798,33 @@ read all texts --> find the positions --> change the texts --> read them all aga
 - **A row has at least one value.** SQLite takes a cell of less than 4 bytes for damage. If `DROP COLUMN` takes the only value of a short row, the row gets the default of the next column.
 - **Known differences from sqlite3 3.54:** three mistakes that SQLite 3.55 does not make either (`excluded` after `RENAME TO`, `SELECT * ... ORDER BY` after `RENAME COLUMN`, and a new column that ends in a comment). An error in a table of `WITH` that nobody reads is an error here.
 - **Not covered:** tables that bqlite cannot open, such as those with generated columns or `WITHOUT ROWID`.
+
+### 14d: functions for dates, text, and numbers
+
+```text
+date('2026-01-31', '+1 month', 'floor')
+
+read the text      2026-01-31, as year, month, day
+'+1 month'         2026-02-31: no such day, 3 days behind the end of the month. As a number of days it is March 3
+'floor'            go back these 3 days: February 28
+write              '2026-02-28'
+```
+
+| File | Owns |
+|---|---|
+| `src/exec/function.blood` | The table of all functions with how steady each one is, and what a session knows about its last change (`SessionFacts`) |
+| `src/exec/date.blood` | The calendar, reading a time, the modifiers, and writing it |
+| `src/exec/format.blood` | `printf` |
+| `src/exec/math.blood` | Mathematics |
+| `tests/compare_functions.py` | Every function with chosen and with random arguments, next to the SQLite of Python |
+
+- **How steady is an answer?** Each function has one of five kinds (`Steadiness`): a hint to the planner, always the same, the same unless a word such as `'now'` is among the arguments, the same within a statement, and another one in each call. Whoever keeps an answer, moves a condition, or puts a call into a rule asks this one place. So an index cannot use `random()`, and `ORDER BY random()` gets a number for each row.
+- **`'now'` is found out only when it runs,** as in SQLite. `CHECK (date(x) IS NOT NULL)` is a good rule until somebody inserts the text `'now'`. The plan knows where a call stands (`Spot`), so the function can refuse the word there.
+- **The time belongs to the statement.** It is taken once and stands in the plan. A plan that is kept for the next statement gets the new time, or it is not kept.
+- **A time is a number of milliseconds** since noon of the first Julian day. But a text such as `2026-02-31` stays a year, a month, and a day until something needs the number, because `'start of month'` must still see February.
+- **`likely(x)` disappears when the query is planned.** So `likely(a = 1)` still finds the row by an index.
+- **A condition with `random()` is checked once.** `id = abs(random()) % 10` picks one rowid, as in SQLite. Checking the row again would use another number and lose it.
+- **3.54 or 3.55:** bqlite follows 3.55, and `sqlite_version()` says so. In two places it follows 3.54: the text `'inf'` is no number in arithmetic, and -0.0 is stored as 0 in columns for whole numbers.
+- **Measured:** `strftime('%Y-%m', c)` for 1,000,000 rows takes 0.23 seconds, against 0.13 in sqlite3, and `printf('%05d', n)` 0.17 against 0.05. No other query got slower.
+- **Known differences:** the last digit of functions such as `sin` and `log` can differ, because bqlite uses the library of Blood and SQLite that of the system. A value has at most 100,000,000 bytes. `SELECT 1 FROM (SELECT random() AS x) WHERE x = x` finds a row, but in SQLite `x` is another number on each side, and it finds none.
+- **Not covered:** functions for JSON and window functions.

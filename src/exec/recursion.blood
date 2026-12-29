@@ -81,7 +81,7 @@ struct Recursion { keys: Vec<SortKey>, distinct: Option<Vec<Collation>> }
 
 /// The next row of a recursion. The first input gives the first rows, and each other one is a recursive part. `state.partner` holds what
 /// these see as outer values: the real ones, and behind them, from position `first` on, the row that left last.
-fn Recursion.next(recursion: Recursion, first: u64, mut inputs: Vec<Operator>, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Recursion.next(recursion: Recursion, first: u64, mut inputs: Vec<Operator>, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !state.ended {
         state.ended = true
         while inputs[0].next(mut state.input, mut pager, mut queries, outer)? { recursion.admit(mut state) }

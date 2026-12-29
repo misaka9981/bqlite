@@ -11,7 +11,7 @@ const ROUNDS: [u64; 9] = [1, 2, 3, 1, 2, 3, 1, 2, 3]
 /// Three sessions commit again and again, and share their syncs. After each round, the log is long, and the first commit of the next round
 /// starts it again. With `concurrent`, that is a transaction that began in the round before. `answers` counts the answers. Returns how
 /// often the log started again.
-priv fn write_in_rounds(concurrent: bool, mut answers: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn write_in_rounds(concurrent: bool, mut answers: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let database = Database.new(SCHOOL)
     defer database.close()
     database.many_frames = FEW
@@ -60,7 +60,7 @@ test "a power loss around a log that starts again under a group loses no commit 
         let not_answered: u64 = 0
         while restarts == 0 {
             for seed in 0..8u64 {
-                provide { std.sim.SimDisk, std.sys.SimFs } {
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
                     prepare(file, false)?
                     let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
                     let answers: u64 = 0
@@ -81,7 +81,7 @@ test "if the disk fails while the log is shortened, the commits stay, and the ne
     for concurrent in [false, true] {
         let hidden: u64 = 0
         for at in 1..90u64 {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                 put_back(file)?
                 let answers: u64 = 0
                 let restarts = provide { BreaksAt(at, false) } { try { write_in_rounds(concurrent, mut answers)? } catch { std.sys.IoError { .. } | Refused { .. } => 0 } }
@@ -97,7 +97,7 @@ test "if the disk fails while the log is shortened, the commits stay, and the ne
 }
 
 test "a long read makes the log grow, nobody is refused, and after it the log is small again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(make_counters())?
         let database = Database.new(SCHOOL)
         defer database.close()
@@ -132,7 +132,7 @@ test "a long read makes the log grow, nobody is refused, and after it the log is
 }
 
 test "a reader holds up the writers only for a moment, also if they have much patience" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(make_counters())?
         let database = Database.new(SCHOOL)
         defer database.close()
@@ -156,7 +156,7 @@ test "a reader holds up the writers only for a moment, also if they have much pa
 
 test "with one session alone, each COMMIT after BEGIN CONCURRENT can start the log again" {
     for busy_timeout in [0u64, 20] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             put_back(make_counters())?
             let database = Database.new(SCHOOL)
             defer database.close()
@@ -177,7 +177,7 @@ test "with one session alone, each COMMIT after BEGIN CONCURRENT can start the l
 }
 
 /// A statement without BEGIN, from its begin to its answer.
-priv fn change_alone(mut p: Pager, session: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn change_alone(mut p: Pager, session: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.begin_statement()?
     errdefer p.rollback()
     change_counters(mut p, session)?

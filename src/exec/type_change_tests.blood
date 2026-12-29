@@ -1,7 +1,7 @@
 namespace bqlite
 
 test "the stored text of a table has numbers for the labels, and the same meaning for sqlite3" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TYPE size AS ENUM ('small', 'it''s')")?
@@ -29,7 +29,7 @@ test "the stored text of a table has numbers for the labels, and the same meanin
 }
 
 test "the default and the CHECK of an enum work with labels" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TYPE size AS ENUM ('small', 'medium', 'large')")?
@@ -44,7 +44,7 @@ test "the default and the CHECK of an enum work with labels" {
 }
 
 test "a foreign key joins only columns of the same enum" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TYPE size AS ENUM ('small', 'large')", "CREATE TYPE other AS ENUM ('small', 'large')", "CREATE TABLE early(n INTEGER REFERENCES sizes)", "CREATE TABLE sizes(s size PRIMARY KEY)"] { let _ = run(mut db, sql)? }
@@ -62,7 +62,7 @@ test "a foreign key joins only columns of the same enum" {
 }
 
 test "the rules of a domain run for each new value, and the error names the domain and the column" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE DOMAIN email AS TEXT CHECK (VALUE LIKE '%_@_%')")?
@@ -91,7 +91,7 @@ test "the rules of a domain run for each new value, and the error names the doma
 }
 
 test "a type gets only a name that leaves sqlite3 the right affinity" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for (name, base) in [("point", "TEXT"), ("point", "REAL"), ("tint", "BLOB"), ("charly", "BLOB"), ("text1", "NUMERIC"), ("really", "NUMERIC")] { assert why_not(mut db, "CREATE DOMAIN $name AS $base")?.contains("sqlite3 finds the type of a column by such letters") }
@@ -109,7 +109,7 @@ test "a type gets only a name that leaves sqlite3 the right affinity" {
 }
 
 test "a label can be added at the end, and a type is dropped only if no column uses it" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TYPE size AS ENUM ('small', 'large')")?

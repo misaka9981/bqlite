@@ -1,7 +1,7 @@
 namespace bqlite
 
 test "aggregate functions skip NULL" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(g, x, y TEXT COLLATE NOCASE)")?
@@ -43,7 +43,7 @@ test "aggregate functions skip NULL" {
 }
 
 test "UNION and the like compare whole rows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE a(x, t TEXT COLLATE NOCASE)")?

@@ -1,0 +1,112 @@
+namespace bqlite
+
+test "each function has one kind, and the table is sorted by name" {
+    for i in 1..79 { assert FUNCTIONS[i - 1].name < FUNCTIONS[i].name }
+    for (name, count, kind) in [
+        ("abs", 1u64, Steadiness.Always), ("printf", 1, .Always), ("date", 1, .ByWord), ("strftime", 1, .ByWord), ("changes", 0, .InStatement), ("sqlite_version", 0, .InStatement),
+        ("random", 0, .OneCall), ("randomblob", 1, .OneCall), ("last_insert_rowid", 0, .OneCall), ("likely", 1, .Hint), ("likelihood", 2, .Hint),
+    ] { assert function_named(name, count)?.steadiness() == kind }
+}
+
+test "math functions refuse nothing, but what has no answer is NULL" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { check_values([
+        ("ceil(2.1)", "3.0"), ("ceil(5)", "5"), ("floor('-0.5')", "-1.0"), ("trunc(-2.7)", "-2.0"), ("sqrt(16)", "4.0"), ("sqrt(-1)", "NULL"), ("sqrt('x')", "NULL"), ("ln(0)", "NULL"), ("log(100)", "2.0"), ("log(2, 8)", "3.0"), ("log2(8)", "3.0"),
+        ("pow(2, 10)", "1024.0"), ("mod(-7, 3)", "-1.0"), ("mod(7, 0)", "NULL"), ("acos(2)", "NULL"), ("acosh(0.5)", "NULL"), ("atanh(0)", "0.0"), ("exp(0)", "1.0"), ("atan2(0, 1)", "0.0"), ("radians(NULL)", "NULL"), ("pi()", "3.1415926535897931"),
+    ])? }
+}
+
+test "a choice computes only what it needs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { check_values([
+        ("iif(1, 2, abs(-9223372036854775808))", "2"), ("if(0, abs(-9223372036854775808), 5)", "5"), ("iif(0, 1)", "NULL"), ("iif(0, 1, 1, 2, 3)", "2"), ("iif(1)", "error: the function iif does not take 1 arguments"),
+        ("likely(5)", "5"), ("unlikely('a')", "'a'"), ("likelihood(NULL, 0.5)", "NULL"), ("likelihood(1, 1.5)", "error: second argument to likelihood() must be a constant between 0.0 and 1.0"),
+        ("likelihood(1, 1)", "error: second argument to likelihood() must be a constant between 0.0 and 1.0"), ("likely(1, 2)", "error: the function likely does not take 2 arguments"),
+    ])? }
+}
+
+test "random bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } { check_values([
+        ("length(randomblob(-5))", "1"), ("length(randomblob(1000))", "1000"), ("typeof(randomblob(NULL))", "'blob'"), ("randomblob(1000000000)", "error: a value can have at most $LONGEST_RECORD bytes"), ("random() = random()", "0"),
+        ("unistr('\\u0041\\\\')", "'A\\'"), ("unistr('\\x')", "error: invalid Unicode escape"), ("unistr_quote('a' || char(10))", "'unistr(''a\\u000a'')'"),
+    ])? }
+    let facts = SessionFacts.new(5)
+    let same = SessionFacts.new(5)
+    for _ in 0..1000 { let n = facts.next_random(); assert n != std.i64.MIN && n == same.next_random() }
+}
+
+test "a function that gives another answer each time runs once for each row, and once in a query that is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        let _ = run(mut db, "CREATE VIEW v AS SELECT id, random() AS r FROM numbers")?
+        for (query, wanted) in [
+            ("SELECT count(DISTINCT random()) FROM numbers", "1000"), ("SELECT count(DISTINCT (SELECT random())) FROM numbers", "1"), ("SELECT sum(r = r) FROM v", "0"), ("SELECT r = r FROM (SELECT random() AS r)", "1"),
+            ("SELECT count(*) FROM numbers WHERE id = abs(random()) % 1000 + 1", "1"), ("SELECT count(*) IN (0, 1000) FROM numbers WHERE id > random()", "1"), ("SELECT count(*) FROM v AS a JOIN v AS b ON a.id = b.id AND a.r = b.r", "0"),
+            ("WITH w AS MATERIALIZED (SELECT id, random() AS r FROM numbers) SELECT count(*) FROM w AS a JOIN w AS b ON a.id = b.id AND a.r = b.r", "1000"),
+            ("WITH w AS (SELECT id, random() AS r FROM numbers) SELECT count(*) FROM w AS a JOIN w AS b ON a.id = b.id AND a.r = b.r", "0"),
+        ] {
+            let found = std.text.join(run(mut db, query)?, " ")
+            if found != wanted { dbg("$query gives $found") }
+            assert found == wanted
+        }
+    }
+}
+
+test "a hint does not hide a column from an index" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = new_database()?
+        defer db.close()
+        make_numbers(mut db)?
+        let _ = run(mut db, "CREATE INDEX words ON numbers(word)")?
+        for (hinted, plain) in [("likely(id = 5)", "id = 5"), ("unlikely(word = 'a')", "word = 'a'"), ("likelihood(word = 'a' AND id < 9, 0.1)", "word = 'a' AND id < 9"), ("likely(likely(id > 5))", "id > 5")] {
+            assert steps(mut db, "SELECT * FROM numbers WHERE $hinted")? == steps(mut db, "SELECT * FROM numbers WHERE $plain")?
+        }
+        // This compares a value, and not the column.
+        assert run(mut db, "EXPLAIN SELECT * FROM numbers WHERE likely(id) = 5")?[2].contains("all rows")
+        // EXPLAIN names a rowid only if the query will look for the same one.
+        assert steps(mut db, "SELECT * FROM numbers WHERE id = unixepoch('1970-01-01 00:00:05')")?[2].contains("only rowid 5")
+        assert steps(mut db, "SELECT * FROM numbers WHERE id = abs(random()) % 9")?[1].contains("only where (id = ")
+        assert steps(mut db, "SELECT * FROM numbers WHERE id = changes()")?[2].contains("only where (id = ")
+    }
+}
+
+test "changes, total_changes, and last_insert_rowid" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "school.db")?
+        let facts = "SELECT changes(), total_changes(), last_insert_rowid();"
+        let story = [
+            ("CREATE TABLE p(id INTEGER PRIMARY KEY, x UNIQUE);", "0|0|0"), ("CREATE TABLE c(p REFERENCES p ON DELETE CASCADE);", "0|0|0"), ("INSERT INTO p VALUES (5, 5), (7, 7);", "2|2|7"), ("INSERT INTO c VALUES (5), (5), (7);", "3|5|3"),
+            // A new row that is not there after all still counts for the last one.
+            ("INSERT INTO p VALUES (9, 9), (10, 5);", "0|5|9"), ("INSERT OR FAIL INTO p VALUES (11, 11), (12, 5);", "1|6|11"), ("INSERT OR IGNORE INTO p VALUES (12, 5);", "0|6|11"), ("INSERT INTO p VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET x = 6;", "1|7|11"),
+            ("SELECT * FROM p;", "1|7|11"), ("INSERT INTO nobody VALUES (1);", "1|7|11"),
+            // The rows that ON DELETE CASCADE deletes are only in the total.
+            ("DELETE FROM p WHERE id = 5;", "1|10|11"), ("REPLACE INTO p VALUES (13, 11);", "1|11|13"), ("BEGIN; DELETE FROM p; ROLLBACK;", "2|14|13"), ("DROP TABLE c;", "2|14|13"),
+        ]
+        let lines: Vec<str> = []
+        for (statement, _) in story { lines.push(statement.clone()); lines.push(facts.clone()) }
+        let found = [line.clone() for line in std.text.split(typed_lines(SCHOOL, lines), "\n") if line.contains("|") && line.split("|").len() == 3]
+        assert found == [wanted.clone() for (_, wanted) in story]
+    }
+}
+
+test "the rows of an INSERT can ask for the row before" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/data")?
+        create("/data", "school.db")?
+        let lines = ["CREATE TABLE t(id INTEGER PRIMARY KEY, x);", "INSERT INTO t VALUES (10, 0);", "INSERT INTO t VALUES (20, last_insert_rowid()), (30, last_insert_rowid()), (40, last_insert_rowid());", "SELECT x FROM t;", "INSERT INTO t SELECT id + 100, last_insert_rowid() FROM t;", "SELECT DISTINCT x FROM t WHERE id > 100;"]
+        assert typed_lines(SCHOOL, lines) == "0\n10\n20\n30\n40\n"
+    }
+}
+
+test "functions know enums and domains" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = new_database()?
+        defer db.close()
+        for sql in ["CREATE TYPE size AS ENUM ('small', 'large')", "CREATE DOMAIN past AS TEXT CHECK (VALUE < date('now'))", "CREATE DOMAIN day AS TEXT CHECK (date(VALUE) IS VALUE)", "CREATE TABLE t(s size, d day)", "CREATE TABLE old(p past)", "INSERT INTO t(s, d) VALUES ('large', '2024-02-29')"] { let _ = run(mut db, sql)? }
+        assert run(mut db, "SELECT printf('%s %5s', s, s), unistr_quote(s), iif(s = 'large', s, 'small'), likely(s), date(d, '+1 day') FROM t")? == ["large large|'large'|large|large|2024-03-01"]
+        assert why_not(mut db, "INSERT INTO t(d) VALUES ('2024-02-30')")?.contains("day")
+        // The rule would say something else tomorrow.
+        assert why_not(mut db, "INSERT INTO old VALUES ('2000-01-01')")?.starts_with("non-deterministic use of date() in a CHECK constraint")
+    }
+}

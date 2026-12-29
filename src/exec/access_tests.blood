@@ -1,13 +1,13 @@
 namespace bqlite
 
 /// 2000 rows on about 120 pages: `n` has the numbers 0 to 1999 in another order than the rowids, `g` has 0 to 9, and `half` is n / 2.
-priv fn make_spread(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_spread(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let _ = run(mut db, "CREATE TABLE spread(id INTEGER PRIMARY KEY, n INT, g INT, half REAL, word TEXT)")?
     for i in 1..=2000 { let _ = run(mut db, "INSERT INTO spread VALUES ($i, $i * 777 % 2000, $i % 10, $i * 777 % 2000 / 2.0, '${"x".repeat(200)}' || $i)")? }
 }
 
 /// The line of EXPLAIN that says how the first table is read, without `scan` and the name of the table.
-priv fn way(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn way(mut db: Pager, sql: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for line in steps(mut db, sql)? {
         let parts = line.split("scan ")
         if parts.len() < 2 { continue }
@@ -17,7 +17,7 @@ priv fn way(mut db: Pager, sql: str) -> str needs { std.sys.Fs } fails { std.sys
     ""
 }
 
-priv fn check_ways(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn check_ways(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for (sql, wanted) in cases {
         let found = way(mut db, sql)?
         if found != wanted { dbg("$sql: $found") }
@@ -26,7 +26,7 @@ priv fn check_ways(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs } f
 }
 
 test "a condition uses an index only if the index has the same rules" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in [
@@ -50,7 +50,7 @@ test "a condition uses an index only if the index has the same rules" {
 }
 
 test "the cheapest of several ways wins, also without statistics" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in [
@@ -76,7 +76,7 @@ test "the cheapest of several ways wins, also without statistics" {
 }
 
 test "a query with an index reads only the pages that it needs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_spread(mut db)?
@@ -116,7 +116,7 @@ test "a query with an index reads only the pages that it needs" {
 }
 
 test "an index gives the order, or the rows are sorted" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in [
@@ -159,7 +159,7 @@ test "an index gives the order, or the rows are sorted" {
 }
 
 test "an index does not change what UPDATE does" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         // The index finds the rows from the largest id to the smallest. In this order, 3 could not become 2.
@@ -170,7 +170,7 @@ test "an index does not change what UPDATE does" {
 }
 
 test "the values from an index are the values of the table" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in [

@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// The values of the first column, in one line.
-priv fn column(mut db: Pager, query: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } { std.text.join(run(mut db, query)?, " ") }
+priv fn column(mut db: Pager, query: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } { std.text.join(run(mut db, query)?, " ") }
 
 test "a statement with 10 rows ends as its action says if row 5 is wrong" {
     let cases = [
@@ -13,7 +13,7 @@ test "a statement with 10 rows ends as its action says if row 5 is wrong" {
     for (action, wanted, open) in cases {
         // The word can stand in the statement or in the table. The one in the statement wins.
         for (in_table, in_statement) in [("", " OR $action"), (" ON CONFLICT $action", ""), (" ON CONFLICT FAIL", " OR $action")] {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                 let db = new_database()?
                 defer db.close()
                 let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a NOT NULL$in_table DEFAULT 7)")?
@@ -32,7 +32,7 @@ test "a statement with 10 rows ends as its action says if row 5 is wrong" {
 }
 
 test "a CHECK refuses a row only if its condition is false" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a INT CHECK (a > 5), b TEXT COLLATE NOCASE, CONSTRAINT not_x CHECK (b <> 'x' OR a = 7))")?
@@ -46,7 +46,7 @@ test "a CHECK refuses a row only if its condition is false" {
 }
 
 test "a STRICT table takes only values of the declared type" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(i INTEGER, r REAL, t TEXT, b BLOB, x ANY) STRICT")?
@@ -70,7 +70,7 @@ test "a STRICT table takes only values of the declared type" {
 }
 
 test "a default is computed for each row, and the time is the same for a whole statement" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a, b DEFAULT (1 + 2), c TEXT DEFAULT CURRENT_TIMESTAMP, d DEFAULT CURRENT_DATE, e DEFAULT CURRENT_TIME)")?
@@ -81,7 +81,7 @@ test "a default is computed for each row, and the time is the same for a whole s
 }
 
 test "EXPLAIN shows the checks of a change" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE people(id INTEGER PRIMARY KEY, name NOT NULL ON CONFLICT IGNORE, age CHECK (age > 0))")?
@@ -101,7 +101,7 @@ test "EXPLAIN shows the checks of a change" {
 
 // Which rule comes first matters here, because OR IGNORE skips a row whose rowid is taken, but not one with a wrong type.
 test "an UPDATE checks only the rules for the columns that it sets" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT CHECK (b < 5)) STRICT")?

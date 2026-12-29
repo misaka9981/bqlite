@@ -1,7 +1,7 @@
 namespace bqlite
 
 test "a changed row is found under its new rowid" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_numbers(mut db)?
@@ -26,7 +26,7 @@ test "a statement that fails changes nothing" {
         "INSERT INTO numbers SELECT CASE id WHEN 500 THEN 1 ELSE id + 1000 END, half, word FROM numbers",
     ]
     for commit_first in [true, false] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let db = new_database()?
             defer db.close()
             make_numbers(mut db)?
@@ -50,7 +50,7 @@ test "a statement that fails changes nothing" {
 }
 
 test "INSERT fills the columns that it does not name" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'none', n INT)")?
@@ -65,7 +65,7 @@ test "INSERT fills the columns that it does not name" {
 }
 
 test "DROP TABLE gives all pages back" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_table(mut db, "other", ["a"])?
@@ -88,7 +88,7 @@ test "DROP TABLE gives all pages back" {
 }
 
 test "a table with rules that bqlite does not check is not created" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for columns in ["a INTEGER PRIMARY KEY AUTOINCREMENT", "a, b AS (a + 1)", "a UNIQUE ON CONFLICT FAIL, UNIQUE (a) ON CONFLICT IGNORE", "a, UNIQUE (b)", "a PRIMARY KEY) WITHOUT ROWID, (a"] {

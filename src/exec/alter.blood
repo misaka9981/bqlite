@@ -33,7 +33,7 @@ enum OldRows {
     DropValue(Table, u64),
 }
 
-fn Alteration.run(change: Alteration, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+fn Alteration.run(change: Alteration, mut pager: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     match change.rows {
         .Refuse(reason) => if table_has_rows(mut pager, change.listed[0])? { fail Refused { reason: reason.clone() } },
         .Check { table, rules, set, one_is_enough } => {
@@ -269,9 +269,7 @@ fn Planner.with_text_and_rules(mut p: Planner, table: Table, move sql: str) -> (
 /// Without `when`, the change can only break the table itself. For `is_strict` see `Search`.
 fn Planner.with_list(p: Planner, move list: Vec<Listed>, name: str, when: str, is_strict: bool) -> (Alteration, Table, Rules) fails { Refused } {
     let changed = p.catalog.with_list(list)
-    // Only the condition of an index has no clock.
-    let .Some(now) = p.now else { fail not_yet("ALTER TABLE here") }
-    let again = Planner.new(changed, now)
+    let again = Planner.new(changed, p.now)
     if !when.is_empty() { let _ = again.search_all(Search { is_strict, ..Search.new("", .None) }, when)? }
     let table = changed.open(name)?
     for rule in again.create_of(name)?.foreign_keys() { let _ = rule.columns_in(table.schema)? }

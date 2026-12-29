@@ -55,6 +55,7 @@ pub fn Planner.bind(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
 
 /// A chain such as `a OR b OR c` is one level deep for each part, and a statement can have 1000. So this must need little of the stack, and
 /// it is not a part of `bind_other`, which needs `BIND_KB` for each level.
+@inline(never)
 fn Planner.bind_binary(mut p: Planner, op: BinaryOp, left: Expr, right: Expr, expr: Expr) -> Bound fails { Refused } {
     if op == .Is && p.is_truth(right) is .Some(truth) {
         let value = p.bind_truth(left)?
@@ -116,51 +117,8 @@ fn Planner.bind_other(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             let (low_rule, high_rule) = (rule_for(parts[0], parts[1]), rule_for(parts[0], parts[2]))
             plain(.Between { value: parts[0].formula.clone(), low: parts[1].formula.clone(), high: parts[2].formula.clone(), low_rule, high_rule }, parts)
         }
-        .InList { value, list } => {
-            let items: Vec<Bound> = [p.bind(value)?]
-            for item in p.bind_all(list)? { items.push(item.clone()) }
-            let _ = p.same_type(mut items, expr)?
-            let v = items[0].clone()
-            items = items.view_of()[1..].to_vec()
-            // As in SQLite, `x IN (5)` is `x = 5`, so the collation of the one constant counts. Else only the left side decides.
-            if items.len() == 1 && !items[0].named && items[0].formula.is_constant() {
-                items[0].affinity = .None
-                return plain(.Compare { op: .Equal, left: v.formula.clone(), right: items[0].formula.clone(), rule: rule_for(v, items[0]) }, [v, items[0].clone()])
-            }
-            let rule = Rule { affinity: v.affinity ?? .Blob, collation: v.collation() }
-            let bound = plain(.InList { value: v.formula.clone(), list: formulas_of(items), rule }, items)
-            if v.chosen.is_some() { bound.chosen = v.chosen }
-            bound
-        }
-        .Case { base, branches, otherwise } => {
-            // With a base, it is compared with each `when`, so it comes last here. The results are of one type too.
-            let (whens, results): (Vec<Bound>, Vec<Bound>) = ([], [])
-            for branch in branches {
-                whens.push(if base.is_some() { p.bind(branch.when)? } else { p.bind_truth(branch.when)? })
-                results.push(p.bind(branch.then)?)
-            }
-            if otherwise is .Some(e) { results.push(p.bind(e)?) }
-            if base is .Some(e) {
-                whens.push(p.bind(e)?)
-                let _ = p.same_type(mut whens, expr)?
-            }
-            let labels = p.same_type(mut results, expr)?
-
-            let count = branches.len()
-            let parts: Vec<Bound> = []
-            if base.is_some() { parts.push(whens[count].clone()) }
-            let ready: Vec<CaseBranch> = []
-            for i in 0..count {
-                let rule = if base.is_some() { rule_for(whens[count], whens[i]) } else { Rule { affinity: .Blob, collation: .Binary } }
-                ready.push(CaseBranch { when: whens[i].formula.clone(), rule, then: results[i].formula.clone() })
-                parts.push(whens[i].clone())
-                parts.push(results[i].clone())
-            }
-            if otherwise.is_some() { parts.push(results[count].clone()) }
-            let first: Option<Formula> = if base.is_some() { .Some(whens[count].formula.clone()) } else { .None }
-            let last: Option<Formula> = if otherwise.is_some() { .Some(results[count].formula.clone()) } else { .None }
-            Bound { labels, ..plain(.Case { base: first, branches: ready, otherwise: last }, parts) }
-        }
+        .InList { value, list } => p.bind_list(value, list, expr)?,
+        .Case { base, branches, otherwise } => p.bind_case(base, branches, otherwise, expr)?,
         .Cast { value, type_name } => {
             let inner = p.bind(value)?
             if !p.as_sqlite3 && p.catalog.type_in(type_name)? is .Some((wanted, _)) { return p.cast_to(inner, wanted, expr)? }
@@ -173,35 +131,16 @@ fn Planner.bind_other(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             bound.declared = declared
             bound
         }
-        .Function { name, distinct, arguments } => {
-            if is_clock(name) {
-                let .Some(now) = p.now else { fail Refused { reason: "an index cannot use $name in its WHERE, because the answer would change with the time" } }
-                p.used_clock = true
-                return plain(.Constant(.Text(clock_text(name, now))), [])
-            }
-            let word = std.text.ascii_lower_str(name.text)
-            if p.search.is_on && !is_aggregate(word, arguments.len()) {
-                // Only the names in it matter, so it can also be a function that bqlite does not have.
-                let _ = p.bind_all(arguments)?
-                return plain(.Constant(.Null), [])
-            }
-            if is_aggregate(word, arguments.len()) {
-                // The query computed it already for a whole group of rows.
-                let text = "$expr"
-                for call in p.scopes[p.here()].calls { if call.0 == text { return call.1.clone() } }
-                fail Refused { reason: "misuse of aggregate function $word(). It needs a group of rows, so it can stand only in the result columns, in HAVING, or in ORDER BY of the query that reads the rows" }
-            }
-            if distinct { fail Refused { reason: "DISTINCT is only for aggregate functions, and $word is not one" } }
-            // `iif(a, b, c, d, e)` is `CASE WHEN a THEN b WHEN c THEN d ELSE e END`.
-            if (word == "iif" || word == "if") && arguments.len() >= 2 {
-                let branches = [Branch { when: arguments[2 * i].clone(), then: arguments[2 * i + 1].clone() } for i in 0..arguments.len() / 2]
-                return p.bind(.Case { base: .None, branches, otherwise: if arguments.len() % 2 == 1 { .Some(arguments[arguments.len() - 1].clone()) } else { .None } })?
-            }
-            let function = function_named(word, arguments.len())?
-            let bound = p.bind_all(arguments)?
-            let labels = p.enum_arguments(function, mut bound, expr)?
-            Bound { labels, ..call_of(function, bound) }
-        }
+        .Function { name, distinct, arguments } => p.bind_function(name, distinct, arguments, expr)?,
+        .Subquery(_) | .Exists(_) | .InSelect { .. } => p.bind_inner_query(expr)?,
+    }
+}
+
+// The next four are not in `bind_other`, because each level there would need the stack for them too.
+
+@inline(never)
+fn Planner.bind_inner_query(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
+    match expr {
         .Subquery(select) => {
             let (query, column) = p.one_column(select)?
             // As in SQLite, the value keeps the affinity of the column, but not its collation.
@@ -221,12 +160,100 @@ fn Planner.bind_other(mut p: Planner, expr: Expr) -> Bound fails { Refused } {
             let .Subquery { number, correlated } = p.subquery(move query, .In(rule), "$select") else { return v }
             plain(.InSubquery { value: v.formula.clone(), number, correlated, rule }, [v])
         }
+        _ => { assert false; plain(.Constant(.Null), []) }
     }
 }
 
+@inline(never)
+fn Planner.bind_list(mut p: Planner, value: Expr, list: Vec<Expr>, expr: Expr) -> Bound fails { Refused } {
+    let items: Vec<Bound> = [p.bind(value)?]
+    for item in p.bind_all(list)? { items.push(item.clone()) }
+    let _ = p.same_type(mut items, expr)?
+    let v = items[0].clone()
+    items = items.view_of()[1..].to_vec()
+    // As in SQLite, `x IN (5)` is `x = 5`, so the collation of the one constant counts. Else only the left side decides.
+    if items.len() == 1 && !items[0].named && items[0].formula.is_constant() {
+        items[0].affinity = .None
+        return plain(.Compare { op: .Equal, left: v.formula.clone(), right: items[0].formula.clone(), rule: rule_for(v, items[0]) }, [v, items[0].clone()])
+    }
+    let rule = Rule { affinity: v.affinity ?? .Blob, collation: v.collation() }
+    let bound = plain(.InList { value: v.formula.clone(), list: formulas_of(items), rule }, items)
+    if v.chosen.is_some() { bound.chosen = v.chosen }
+    bound
+}
+
+@inline(never)
+fn Planner.bind_case(mut p: Planner, base: Option<Expr>, branches: Vec<Branch>, otherwise: Option<Expr>, expr: Expr) -> Bound fails { Refused } {
+    // With a base, it is compared with each `when`, so it comes last here. The results are of one type too.
+    let (whens, results): (Vec<Bound>, Vec<Bound>) = ([], [])
+    for branch in branches {
+        whens.push(if base.is_some() { p.bind(branch.when)? } else { p.bind_truth(branch.when)? })
+        results.push(p.bind(branch.then)?)
+    }
+    if otherwise is .Some(e) { results.push(p.bind(e)?) }
+    if base is .Some(e) {
+        whens.push(p.bind(e)?)
+        let _ = p.same_type(mut whens, expr)?
+    }
+    let labels = p.same_type(mut results, expr)?
+
+    let count = branches.len()
+    let parts: Vec<Bound> = []
+    if base.is_some() { parts.push(whens[count].clone()) }
+    let ready: Vec<CaseBranch> = []
+    for i in 0..count {
+        let rule = if base.is_some() { rule_for(whens[count], whens[i]) } else { Rule { affinity: .Blob, collation: .Binary } }
+        ready.push(CaseBranch { when: whens[i].formula.clone(), rule, then: results[i].formula.clone() })
+        parts.push(whens[i].clone())
+        parts.push(results[i].clone())
+    }
+    if otherwise.is_some() { parts.push(results[count].clone()) }
+    let first: Option<Formula> = if base.is_some() { .Some(whens[count].formula.clone()) } else { .None }
+    let last: Option<Formula> = if otherwise.is_some() { .Some(results[count].formula.clone()) } else { .None }
+    Bound { labels, ..plain(.Case { base: first, branches: ready, otherwise: last }, parts) }
+}
+
+@inline(never)
+fn Planner.bind_function(mut p: Planner, name: Name, distinct: bool, arguments: Vec<Expr>, expr: Expr) -> Bound fails { Refused } {
+    if is_clock(name) {
+        if p.spot == .Index { fail not_in_index("$name") }
+        p.used_clock = true
+        return plain(.Constant(.Text(clock_text(name, p.now))), [])
+    }
+    let word = std.text.ascii_lower_str(name.text)
+    if p.search.is_on && !is_aggregate(word, arguments.len()) {
+        // Only the names in it matter, so it can also be a function that bqlite does not have.
+        let _ = p.bind_all(arguments)?
+        return plain(.Constant(.Null), [])
+    }
+    if is_aggregate(word, arguments.len()) {
+        // The query computed it already for a whole group of rows.
+        let text = "$expr"
+        for call in p.scopes[p.here()].calls { if call.0 == text { return call.1.clone() } }
+        fail Refused { reason: "misuse of aggregate function $word(). It needs a group of rows, so it can stand only in the result columns, in HAVING, or in ORDER BY of the query that reads the rows" }
+    }
+    if distinct { fail Refused { reason: "DISTINCT is only for aggregate functions, and $word is not one" } }
+    // `iif(a, b, c, d, e)` is `CASE WHEN a THEN b WHEN c THEN d ELSE e END`.
+    if word == "iif" || word == "if" {
+        if arguments.len() < 2 { fail wrong_count(word, arguments.len()) }
+        let branches = [Branch { when: arguments[2 * i].clone(), then: arguments[2 * i + 1].clone() } for i in 0..arguments.len() / 2]
+        return p.bind(.Case { base: .None, branches, otherwise: if arguments.len() % 2 == 1 { .Some(arguments[arguments.len() - 1].clone()) } else { .None } })?
+    }
+    if hinted(expr)? is .Some(argument) {
+        // This is as `+a`: the value of the argument, but not a column.
+        let inner = p.bind(argument)?
+        return Bound { labels: inner.labels.clone(), ..plain(.Unary { op: .Plus, operand: inner.formula.clone() }, [inner]) }
+    }
+    let function = function_named(word, arguments.len())?
+    let bound = p.bind_all(arguments)?
+    let labels = p.enum_arguments(function, mut bound, expr)?
+    Bound { labels, ..p.call_in_place(function, bound)? }
+}
+
 /// The date, the time, or both, as SQLite writes them. They are in UTC.
-fn clock_text(name: Name, now: std.time.DateTime) -> str {
-    let (date, time) = (std.time.format_date(now.date), std.time.format_time(now.time))
+fn clock_text(name: Name, now: std.time.Timestamp) -> str {
+    let at = std.time.utc(now)
+    let (date, time) = (std.time.format_date(at.date), std.time.format_time(at.time))
     match std.text.ascii_upper_str(name.text) { "CURRENT_DATE" => date, "CURRENT_TIME" => time, _ => "$date $time" }
 }
 
@@ -238,6 +265,27 @@ fn Planner.one_column(mut p: Planner, select: Select) -> (QueryPlan, Bound) fail
     if columns.len() != 1 { fail Refused { reason: "a query inside an expression must have 1 column, but this one has ${columns.len()}" } }
     // A text in quotes is a label only next to an enum, and not inside a query there.
     (query, Bound { literal: .None, ..columns[0].clone() })
+}
+
+fn not_in_index(what: str) -> Refused { Refused { reason: "an index cannot use $what in its WHERE, because the answer would change later" } }
+
+/// What stands inside `likely`, `unlikely`, or `likelihood`. `None` if this is none of them.
+fn hinted(expr: Expr) -> Option<Expr> fails { Refused } {
+    let .Function { name, distinct: false, arguments } = expr else { return .None }
+    if !is_hint(name.text) { return .None }
+    let _ = function_named(std.text.ascii_lower_str(name.text), arguments.len())?
+    if arguments.len() == 2 && !(arguments[1] is .Literal { value: .Real(r), .. } && r >= 0.0 && r <= 1.0) { fail Refused { reason: "second argument to likelihood() must be a constant between 0.0 and 1.0" } }
+    .Some(arguments[0].clone())
+}
+
+/// The call of a function, if it is allowed where it stands.
+fn Planner.call_in_place(mut p: Planner, function: Function, arguments: Vec<Bound>) -> Bound fails { Refused } {
+    if p.spot == .Index && function.steadiness() >= .InStatement { fail not_in_index("${function.name()}()") }
+    if function.steadiness() == .OneCall { p.chances += 1 }
+    let .Date(date) = function else { return call_of(function, arguments) }
+    if p.spot == .Statement { p.used_clock = true }
+    let now: Now = match p.spot { .Statement => Now.of(p.now), .Check => .InCheck, .Index => .InIndex }
+    plain(.DateCall { function: date, arguments: [argument.formula.clone() for argument in arguments], now }, arguments)
 }
 
 fn call_of(function: Function, arguments: Vec<Bound>) -> Bound {

@@ -218,7 +218,7 @@ fn Writer.children(w: Writer, mut pager: Pager, key: ForeignKey, parent: Row) ->
 
 /// Does what ON DELETE and ON UPDATE say after a parent row changed from `old` to `new`, or was deleted.
 /// The newest key comes first, as in SQLite. The order matters if one key deletes a child and another one sets it to NULL.
-fn Writer.act_on_children(mut w: Writer, mut pager: Pager, at: u64, old: Row, new: Option<Row>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+fn Writer.act_on_children(mut w: Writer, mut pager: Pager, at: u64, old: Row, new: Option<Row>, depth: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     for i in 0..w.keys.len() {
         let key = w.keys[i].clone()
         let action = if new.is_none() { key.on_delete } else { key.on_update }
@@ -229,6 +229,7 @@ fn Writer.act_on_children(mut w: Writer, mut pager: Pager, at: u64, old: Row, ne
             if !children.is_empty() { fail Broken { reason: "FOREIGN KEY constraint failed: ${key.name} still refers to this row of ${key.parent_name}", action: .Abort } }
             continue
         }
+        let done: i64 = 0
         let set: Option<Vec<u64>> = .Some(targets(w.tables[key.child].table.schema, key.columns))
         for rowid in children {
             // An earlier action can have deleted the row.
@@ -245,7 +246,8 @@ fn Writer.act_on_children(mut w: Writer, mut pager: Pager, at: u64, old: Row, ne
                 changed = .Some(after)
             }
             // The words of the statement, such as OR IGNORE, do not count for its actions.
-            let _ = w.change_row(mut pager, key.child, .Some(row), changed, set, .Some(.Abort), depth + 1)?
+            if w.change_row(mut pager, key.child, .Some(row), changed, set, .Some(.Abort), depth + 1)? is .Changed(_) { done += 1 }
         }
+        pager.facts.total_changes += done
     }
 }

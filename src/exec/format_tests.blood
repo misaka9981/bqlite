@@ -1,0 +1,46 @@
+namespace bqlite
+
+priv fn check_formats(cases: Vec<(Vec<Value>, str)>) {
+    for (args, wanted) in cases {
+        let found = try { match formatted(args)? { .Text(text) => text, _ => "NULL" } } catch { Refused { reason } => "error: $reason" }
+        if found != wanted { dbg("${[quoted_value(arg) for arg in args]} is $found, not $wanted") }
+        assert found == wanted
+    }
+}
+
+test "printf writes integers" {
+    check_formats([
+        ([.Text("%d %i"), .Integer(5), .Integer(-5)], "5 -5"), ([.Text("%05d|%-5d|%+d|% d"), .Integer(-42), .Integer(42), .Integer(5), .Integer(5)], "-0042|42   |+5| 5"), ([.Text("%,d"), .Integer(-1234567)], "-1,234,567"),
+        ([.Text("%x %X %#x %o"), .Integer(255), .Integer(255), .Integer(255), .Integer(8)], "ff FF 0xff 10"), ([.Text("%u"), .Integer(-1)], "18446744073709551615"), ([.Text("%lld"), .Integer(std.i64.MIN)], "-9223372036854775808"),
+        ([.Text("%.5d|%*d|%-*d|"), .Integer(42), .Integer(5), .Integer(42), .Integer(5), .Integer(42)], "00042|   42|42   |"), ([.Text("%r %r %r %r"), .Integer(1), .Integer(12), .Integer(22), .Integer(103)], "1st 12th 22nd 103rd"),
+        // What is no number counts as 0, and so does an argument that is not there.
+        ([.Text("%d %d %d"), .Text("12abc"), .Null], "12 0 0"),
+    ])
+}
+
+test "printf writes reals" {
+    check_formats([
+        ([.Text("%f %.2f %.0f"), .Real(2.5), .Real(2.675), .Real(0.5)], "2.500000 2.67 1"), ([.Text("%e %E"), .Real(12345.678), .Real(0.0)], "1.234568e+04 0.000000E+00"), ([.Text("%g %g %g"), .Real(100000.0), .Real(1000000.0), .Real(0.00001)], "100000 1e+06 1e-05"),
+        ([.Text("%08.2f|%-8.2f|%+.1f"), .Real(-3.14159), .Real(3.14159), .Real(1.0)], "-0003.14|3.14    |+1.0"), ([.Text("%,.2f"), .Real(1234567.891)], "1,234,567.89"), ([.Text("%f %5.1f"), .Real(std.f64.INFINITY), .Real(-std.f64.INFINITY)], "Inf  -Inf"),
+        // With `!`, there are up to 20 digits. Without it, SQLite never shows more than 16.
+        ([.Text("%.20f"), .Real(0.1)], "0.10000000000000000000"), ([.Text("%!.17g"), .Real(0.1)], "0.1"), ([.Text("%!g"), .Real(1.0)], "1.0"),
+    ])
+}
+
+test "printf writes texts" {
+    check_formats([
+        ([.Text("%s|%5s|%-5s|%.2s"), .Text("a"), .Text("ab"), .Text("ab"), .Text("abc")], "a|   ab|ab   |ab"), ([.Text("%s%z"), .Null, .Integer(5)], "5"), ([.Text("%!.2s|%!4s"), .Text("日本語"), .Text("日本")], "日本|  日本"),
+        ([.Text("%q %Q %w"), .Text("it's"), .Text("it's"), .Text("a\"b")], "it''s 'it''s' a\"\"b"), ([.Text("%q %Q"), .Null, .Null], "(NULL) NULL"), ([.Text("%#Q"), .Text("a\nb")], "unistr('a\\u000ab')"), ([.Text("%c%.3c"), .Text("xyz"), .Text("é")], "xééé"),
+        ([.Text("%j %J"), .Text("a\"b"), .Null], "a\\\"b null"), ([.Text("100%% %")], "100% %"), ([.Text("a%yb")], "a"), ([.Null, .Integer(1)], "NULL"), ([], "NULL"),
+        ([.Text("%.1s"), .Text("é")], "error: the result of printf is not UTF-8, and bqlite does not support that. A precision counts bytes, and with ! it counts characters, as in '%!.1s'"),
+    ])
+}
+
+test "a width or a precision that no row could hold is refused before it takes the memory" {
+    let too_long = "error: a value can have at most $LONGEST_RECORD bytes"
+    check_formats([
+        ([.Text("%2147483647d"), .Integer(5)], too_long.clone()), ([.Text("%-2147483647d"), .Integer(5)], too_long.clone()), ([.Text("%.*c"), .Integer(1000000000), .Text("x")], too_long.clone()), ([.Text("%.2147483647d"), .Integer(5)], too_long.clone()), ([.Text("%*s"), .Integer(1000000000), .Text("x")], too_long.clone()),
+        // SQLite keeps 31 bits of the width.
+        ([.Text("%2147483649d"), .Integer(5)], "5"),
+    ])
+}

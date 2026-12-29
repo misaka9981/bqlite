@@ -98,7 +98,7 @@ enum Outcome {
 /// Changes one row of table `at`. Without `old` this inserts, without `new` it deletes, and with both it updates.
 ///
 /// `set` has the columns that an UPDATE names. `chosen` is the word after OR in the statement. `depth` counts the actions of foreign keys that led here.
-fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<Row>, move new: Option<Row>, set: Option<Vec<u64>>, chosen: Option<OnConflict>, depth: u64) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+fn Writer.change_row(mut w: Writer, mut pager: Pager, at: u64, move old: Option<Row>, move new: Option<Row>, set: Option<Vec<u64>>, chosen: Option<OnConflict>, depth: u64) -> Outcome needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     let indexes = w.tables[at].table.indexes.len()
     // The entries of the old and of the new row, one for each index.
     let before: Vec<Option<Vec<Value>>> = if old is .Some(row) { w.tables[at].entries(mut pager, row)? } else { Vec.filled(indexes, .None) }
@@ -184,16 +184,26 @@ fn Writer.add_entries(mut w: Writer, mut pager: Pager, at: u64, before: Vec<Opti
 /// Refuses the statement if it leaves a broken reference. Those of deferred keys can wait until `Pager.commit`.
 fn Writer.finish(w: Writer) fails { Refused } { for rule in w.unmet.keys() { fail Refused { reason: rule.clone() } } }
 
+fn Writer.leaves_broken(w: Writer) -> bool { !w.unmet.is_empty() }
+
+/// Whether SQLite would look for the parents of a row before it inserts it, and not after. It does so for an INSERT with the values of
+/// one row, unless REPLACE could delete other rows first. If a parent is missing, `last_insert_rowid()` then does not change.
+fn Writer.looks_for_parents_first(w: Writer, targets: Vec<u64>, chosen: Option<OnConflict>) -> bool {
+    let table = w.tables[0].table
+    chosen != .Some(.Replace) || !targets.contains(table.schema.columns.len()) && !(table.indexes.view_of().any { index => index.unique })
+}
+
 /// Deletes all rows of a table before it is dropped, if a foreign key could notice.
-fn Writer.empty_table(mut w: Writer, mut pager: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
-    if !(w.keys.view_of().any { key => key.parent == .Some(0) || !pager.unmet.is_empty() }) { return }
+fn Writer.empty_table(mut w: Writer, mut pager: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+    if !(w.keys.view_of().any { key => key.parent == .Some(0) || key.deferred && !pager.unmet.is_empty() }) { return }
+    pager.facts.start_counting()
     let rows = w.tables[0].table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?
     let rowids: Vec<i64> = []
     while rows.next(mut pager, w.tables[0].table.schema)? is .Some(row) { rowids.push(row.rowid) }
     for rowid in rowids {
         let row = w.tables[0].table.find_row(mut pager, rowid)?
         // An action can have deleted the row.
-        if row.is_some() { let _ = w.change_row(mut pager, 0, row, .None, .None, .None, 0)? }
+        if row.is_some() { pager.facts.count(w.change_row(mut pager, 0, row, .None, .None, .None, 0)?) }
     }
 }
 

@@ -21,6 +21,8 @@ pub enum Formula {
     Cast { value: Formula, affinity: Affinity },
     /// The collation is for the functions that compare their arguments.
     Call { function: Function, arguments: Vec<Formula>, collation: Collation },
+    /// A function that can ask for the time. The plan has the answer, so it is the same everywhere in the statement.
+    DateCall { function: DateFunction, arguments: Vec<Formula>, now: Now },
     /// The answer of the query with this number.
     Subquery { number: u64, correlated: bool },
     /// Whether the query with this number gives a row with this value.
@@ -58,8 +60,8 @@ fn Here.at(here: Here, i: u64) -> view Value {
     v
 }
 
-/// The value of an expression for one row. Only a query inside the expression needs the pager.
-pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+/// The value of an expression for one row. The pager is for a query inside the expression, and for the functions about the session.
+pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> Value needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     match formula {
         .Constant(v) => v.clone(),
         .Given(number) => here.outer[number].clone(),
@@ -141,8 +143,9 @@ pub fn Formula.value(formula: Formula, here: Here, mut pager: Pager, mut queries
             if function == .Like && arguments.len() == 2 {
                 if arguments[0].seen(here) is .Some(.Text(pattern)) && arguments[1].seen(here) is .Some(.Text(text)) { return truth_value(is_like(text, pattern, "")) }
             }
-            call(function, [argument.value(here, mut pager, mut queries)? for argument in arguments], collation)?
+            call(function, [argument.value(here, mut pager, mut queries)? for argument in arguments], collation, mut pager.facts)?
         }
+        .DateCall { function, arguments, now } => date_answer(function, [argument.value(here, mut pager, mut queries)? for argument in arguments], now)?,
         .Subquery { number, .. } => answer_of(number, .None, here, mut pager, mut queries)?,
         .InSubquery { value, number, .. } => {
             let v = value.value(here, mut pager, mut queries)?
@@ -165,29 +168,41 @@ fn Formula.seen(formula: Formula, here: Here) -> Option<view Value> {
     match formula { .Constant(v) => .Some(v), .Given(number) => .Some(here.outer[number]), .Column(i) => .Some(here.at(i)), _ => .None }
 }
 
+/// Whether `check` is true for each formula directly inside this one. A query inside is not looked at.
+fn Formula.parts_all(formula: Formula, check: Formula -> bool) -> bool {
+    match formula {
+        .Constant(_) | .Given(_) | .Column(_) | .Subquery { .. } => true,
+        .Unary { operand: part, .. } | .IsTruth { value: part, .. } | .Cast { value: part, .. } | .Label { value: part, .. } | .Number { value: part, .. } | .InSubquery { value: part, .. } => check(part),
+        .Binary { left, right, .. } | .Compare { left, right, .. } => check(left) && check(right),
+        .Between { value, low, high, .. } => check(value) && check(low) && check(high),
+        .InList { value, list, .. } => check(value) && list.view_of().all { part => check(part) },
+        .Case { base, branches, otherwise } => {
+            for branch in branches { if !check(branch.when) || !check(branch.then) { return false } }
+            (if base is .Some(part) { check(part) } else { true }) && (if otherwise is .Some(part) { check(part) } else { true })
+        }
+        .Call { arguments, .. } | .DateCall { arguments, .. } => arguments.view_of().all { part => check(part) },
+    }
+}
+
 /// Whether the formula uses no value from position `from` up to, but without, `to`. `may_ask` allows queries inside it that
 /// use nothing from outside. What the other queries use is not known here, so for them the answer is no.
 pub fn Formula.avoids(formula: Formula, from: u64, to: u64, may_ask: bool) -> bool {
     match formula {
-        .Constant(_) | .Given(_) => true,
         .Column(i) => i < from || i >= to,
-        .Unary { operand, .. } => operand.avoids(from, to, may_ask),
-        .Binary { left, right, .. } | .Compare { left, right, .. } => left.avoids(from, to, may_ask) && right.avoids(from, to, may_ask),
-        .IsTruth { value, .. } | .Cast { value, .. } | .Label { value, .. } | .Number { value, .. } => value.avoids(from, to, may_ask),
-        .Between { value, low, high, .. } => value.avoids(from, to, may_ask) && low.avoids(from, to, may_ask) && high.avoids(from, to, may_ask),
-        .InList { value, list, .. } => value.avoids(from, to, may_ask) && list.view_of().all { f => f.avoids(from, to, may_ask) },
-        .Case { base, branches, otherwise } => {
-            for branch in branches { if !branch.when.avoids(from, to, may_ask) || !branch.then.avoids(from, to, may_ask) { return false } }
-            (if base is .Some(f) { f.avoids(from, to, may_ask) } else { true }) && (if otherwise is .Some(f) { f.avoids(from, to, may_ask) } else { true })
-        }
-        .Call { arguments, .. } => arguments.view_of().all { f => f.avoids(from, to, may_ask) },
         .Subquery { correlated, .. } => may_ask && !correlated,
         .InSubquery { value, correlated, .. } => may_ask && !correlated && value.avoids(from, to, may_ask),
+        _ => formula.parts_all { part => part.avoids(from, to, may_ask) },
     }
 }
 
+/// Whether the formula calls no function that is less steady than this.
+fn Formula.is_as_steady_as(formula: Formula, least: Steadiness) -> bool {
+    if formula is .Call { function, .. } && function.steadiness() > least { return false }
+    formula.parts_all { part => part.is_as_steady_as(least) }
+}
+
 /// Whether the value is the same for every row, and known before the statement runs.
-pub fn Formula.is_constant(formula: Formula) -> bool { formula.avoids(0, std.u64.MAX, false) }
+pub fn Formula.is_constant(formula: Formula) -> bool { formula.avoids(0, std.u64.MAX, false) && formula.is_as_steady_as(.ByWord) }
 
 // --- Three-valued logic ---
 

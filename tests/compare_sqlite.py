@@ -279,7 +279,7 @@ def refusals(folder):
         ("SELECT id FROM people WHERE count(*) > 1;", "misuse of aggregate function count()"),
         ("SELECT (SELECT 1, 2);", "must have 1 column"),
         ("SELECT 1 UNION SELECT 2, 3;", "UNION"),
-        ("SELECT random();", "know the function random"),
+        ("SELECT json('1');", "know the function json"),
         ("SELECT abs(1, 2);", "does not take 2 arguments"),
         ("SELECT 1 LIMIT 'x';", "datatype mismatch"),
         ("SELECT 1 ORDER BY 2;", "does not name a result column"),

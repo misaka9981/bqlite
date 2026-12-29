@@ -101,17 +101,20 @@ fn skip_decimals(text: [u8], from: u64) -> u64 {
 struct Digits { digits: Vec<u8>, point: i64 }
 
 /// The first 18 or 19 digits, computed exactly as SQLite does. So the last digits are the same, even where SQLite's are not the best ones.
-fn Digits.of(r: f64) -> Digits {
+fn Digits.of(r: f64) -> Digits { Digits.first(r, 18) }
+
+/// The first `count` digits or one more. 18 are the most. With fewer, the last one is cut off and not rounded.
+fn Digits.first(r: f64, count: i64) -> Digits {
     // r = bits * 2^exponent, and the highest of the 64 bits is 1.
     let raw = r.to_bits()
     let bits = if raw >> 52 == 0 { raw } else { raw & 0xFFFFFFFFFFFFF | 0x10000000000000 }
     let exponent = std.num.max((raw >> 52).to_i64(), 1) - 1075 - bits.leading_zeros().to_i64()
     bits = bits << bits.leading_zeros()
-    // 78913 / 2^18 is the logarithm of 2 to the base 10. With this power of 10, 18 or 19 digits stand before the point.
-    let power = 17 - (((exponent + 63) * 78913) >> 18)
+    // 78913 / 2^18 is the logarithm of 2 to the base 10. With this power of 10, `count` digits or one more stand before the point.
+    let power = count - 1 - (((exponent + 63) * 78913) >> 18)
     let (ten, ten_exponent) = power_of_10(power)
     let twice = std.u64.mul_hi(bits, ten) >> (-(exponent + ten_exponent + 65)).to_u64()
-    let digits = [b - '0' for b in std.bytes.of_str("${(twice + 1) / 2}")]
+    let digits = [b - '0' for b in std.bytes.of_str("${if count == 18 { (twice + 1) / 2 } else { twice / 2 }}")]
     Digits { digits, point: digits.len().to_i64() - power }
 }
 

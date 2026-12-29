@@ -15,6 +15,7 @@ An embedded SQL database written in [Blood](https://blood-lang.org/). It runs in
 - **Changes that answer:** `RETURNING` after an `INSERT`, `UPDATE`, or `DELETE` shows the changed rows, for example the new `id`. Without `BEGIN`, nobody sees them before the commit is saved. With `ON CONFLICT (word) DO UPDATE SET n = n + excluded.n`, an `INSERT` changes the row that has this key already, and with `DO NOTHING` it leaves it alone.
 - **Names for queries:** `WITH young AS (SELECT ...)` gives a query a name for one statement, and `CREATE VIEW` for as long as you want. The file stores a view as `sqlite3` does, so both programs can use it. A view or a name that only picks rows and columns costs nothing: a condition outside of it uses the indexes of the tables inside. If a statement reads a name of `WITH` more than once, the query runs once and its rows stay in memory. See [below](#queries-with-a-name).
 - **Tables that change:** `ALTER TABLE` gives a table or a column another name, adds and drops columns, and adds and drops `NOT NULL` and `CHECK` rules. See [below](#changing-a-table).
+- **Functions:** dates (`date`, `strftime`, `julianday`, `timediff`, ...), `printf`, mathematics, `iif`, `random`, `changes()`, and the functions for texts, with the answers of SQLite 3.55. The time stands still during a statement. See [below](#functions).
 - **Foreign keys:** always checked. `sqlite3` checks them only after `PRAGMA foreign_keys = ON`.
 - **Status:** a learning project, built one block at a time. [docs/design.md](docs/design.md) lists the blocks and their limits. Do not keep important data in it.
 
@@ -108,6 +109,23 @@ SELECT sql FROM sqlite_master WHERE name = 'persons';     -- CREATE TABLE "perso
 
 Only `DROP COLUMN` writes the rows again. The other forms change the texts in the list of tables, and a new rule reads the rows once. The texts are those of `sqlite3`, with every space and comment. A change that would break something is refused, such as dropping a column that an index or a view uses. If a view or a trigger of `sqlite3` has something that bqlite cannot read, such as a window function, and also the name that would change, bqlite refuses too and says so. Then use `sqlite3`.
 
+### Functions
+
+```sql
+CREATE TABLE lessons(id INTEGER PRIMARY KEY, day TEXT, minutes INTEGER);
+INSERT INTO lessons(day, minutes) VALUES ('2026-01-31', 45), ('2026-02-14', 90), ('2026-02-15', 30);
+SELECT strftime('%Y-%m', day) AS month, sum(minutes) FROM lessons GROUP BY month;   -- 2026-01|45, 2026-02|120
+SELECT date(day, 'start of month', '+1 month', '-1 day') FROM lessons WHERE id = 2; -- 2026-02-28, the last day of the month
+SELECT printf('%05d %.1f h', id, minutes / 60.0) FROM lessons WHERE id = 2;         -- 00002 1.5 h
+SELECT iif(minutes > 60, 'long', 'short') FROM lessons WHERE id = 2;                -- long
+CREATE INDEX by_month ON lessons(day) WHERE strftime('%d', day) = '01';
+CREATE INDEX new_ones ON lessons(day) WHERE day > date('now');                      -- error: tomorrow, other rows would fulfil this
+```
+
+In a statement, `date('now')` is the same for each row, and `random()` is another number in each call. The condition of an index can use neither of them, and a `CHECK` cannot use the time, because the answer for a row would change later. Both can be a `DEFAULT`. `likely(x)` and `unlikely(x)` give `x`, and an index still works for the condition inside.
+
+The last digit of a number can differ for functions such as `sin` and `log`, because they come from another library. A text or blob of more than 100,000,000 bytes is an error, and also a text that is not UTF-8. Functions for JSON and window functions do not exist yet.
+
 ## Test it
 
 ```sh
@@ -134,6 +152,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_statistics.py` | `ANALYZE` of both programs writes the same numbers, and each one uses those of the other. Random queries on 100,000 rows give the same rows with every index that can be forced. The plan that bqlite chooses seldom reads more than twice the pages of the best one, and the script prints the worst case |
 | `tests/compare_types.py` | Random statements on tables with enums and domains give the rows that `sqlite3` gives for plain numbers and texts, with and without indexes and with every kind of join. `sqlite3` finds the same rules in the files of bqlite, and changes them in the same way |
 | `tests/compare_alter.py` | Random `ALTER TABLE` statements, some of them wrong, on random tables with indexes, foreign keys, views, and triggers, with odd names, comments, and spaces. After each one, the list of tables, all rows, and the reason of an error are the same, and `sqlite3` finds no damage. The programs go on with the file of the other one. Fixed cases cover what random tables reach too seldom |
+| `tests/compare_functions.py` | Each function gives the same value of the same type, for fixed corners in several time zones and for random arguments. The script runs a second judge, the SQLite of Python, because old and new versions differ. It also tries the functions in indexes, `CHECK`, `DEFAULT`, views, and `ALTER TABLE`, compares `changes()` and its relatives after random changes, and checks that the time stands still in a statement. `--full` tries more |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

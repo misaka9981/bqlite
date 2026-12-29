@@ -9,7 +9,7 @@ const LONG_TIMEOUT: u64 = 60000
 const SECOND: u64 = 1000000000
 
 /// A table for the numbers of the sessions, in the order in which they wrote.
-priv fn make_visits(has_log: bool) -> Database needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_visits(has_log: bool) -> Database needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     std.sys.Fs.make_dir_all("/data")?
     create("/data", "school.db")?
     let database = Database.new(SCHOOL)
@@ -24,21 +24,21 @@ priv fn make_visits(has_log: bool) -> Database needs { std.sys.Fs } fails { std.
     database
 }
 
-priv fn visits(database: Database) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn visits(database: Database) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let p = database.open_session(98)?
     defer p.close()
     rows_now(mut p, "SELECT session FROM visits ORDER BY id")?
 }
 
 /// A concurrent transaction chooses its rowid long before its commit, and then another one could have the same. So it gets a free one.
-priv fn visit(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } { let _ = run(mut p, "INSERT INTO visits VALUES (${if p.concurrent { "-${p.session}" } else { "NULL" }}, ${p.session})")? }
+priv fn visit(mut p: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } { let _ = run(mut p, "INSERT INTO visits VALUES (${if p.concurrent { "-${p.session}" } else { "NULL" }}, ${p.session})")? }
 
 /// Why a visit failed, or an empty text. With a log, also the number of its commit.
 @derive(Eq, Show)
 priv struct VisitAnswer { error: str, made: Option<u32> }
 
 /// A thread with its own session. It writes its number once, as BEGIN IMMEDIATE, BEGIN CONCURRENT, or a statement alone do.
-priv fn visit_in_thread(move database: Database, session: u64, how: Want, busy_timeout: u64) -> VisitAnswer needs { std.sys.Fs } {
+priv fn visit_in_thread(move database: Database, session: u64, how: Want, busy_timeout: u64) -> VisitAnswer needs { std.sys.Clock, std.sys.Fs } {
     defer database.close()
     let made: Option<u32> = .None
     let error = try {
@@ -70,7 +70,7 @@ priv fn wait_for_line(database: Database, length: u64) {
 
 test "who asks first writes first, also between commits that share a sync" {
     for has_log in [true, false] {
-        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
             let database = make_visits(has_log)?
             defer database.close()
             // A transaction keeps a list of its changes only if there is another session when it begins. Without it, others must try again.
@@ -102,7 +102,7 @@ test "who asks first writes first, also between commits that share a sync" {
 
 test "a session that gives up leaves the line, and the next one does not wait for it" {
     for has_log in [true, false] {
-        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
             let database = make_visits(has_log)?
             defer database.close()
             let first = database.open_session(1)?
@@ -137,7 +137,7 @@ test "a session that gives up leaves the line, and the next one does not wait fo
 }
 
 test "a session that gives up because of another program does not keep the turn" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let database = make_visits(true)?
         defer database.close()
         let stranger = Pager.open(SCHOOL)?
@@ -165,13 +165,13 @@ test "a session that gives up because of another program does not keep the turn"
     }
 }
 
-priv fn visits_in_thread(move database: Database) -> Vec<str> needs { std.sys.Fs } {
+priv fn visits_in_thread(move database: Database) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
     defer database.close()
     try { visits(database)? } catch { Refused { reason } => [reason], std.sys.IoError { kind, .. } => ["$kind"] }
 }
 
 test "with a journal, a reader gets in between two commits" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let database = make_visits(false)?
         defer database.close()
         let old_reader = database.open_session(4)?
@@ -207,7 +207,7 @@ priv layer NoWrites: std.sys.Fs needs { std.sys.Fs } {
 test "whatever ends the transaction that writes, the next session goes on" {
     for has_log in [true, false] {
         for how in ["ROLLBACK", "a commit that fails", "close", "a commit without changes"] {
-            provide { std.sys.MemFs, std.tasks.PoolTasks } {
+            provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
                 let database = make_visits(has_log)?
                 defer database.close()
                 let first = database.open_session(1)?
@@ -241,13 +241,13 @@ priv layer CountLocks(count: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs 
 /// The same as `visit_in_thread` without a time limit, and it counts the calls for locks.
 priv fn counted_visit(move database: Database, session: u64, move count: std.sync.Shared<std.sync.Atomic<u64>>) -> VisitAnswer needs { std.sys.Fs } {
     defer std.sync.Shared.release(move count)
-    provide { CountLocks(count) } { visit_in_thread(move database, session, .Write, LONG_TIMEOUT) }
+    provide { CountLocks(count), std.sys.Clock.Fixed } { visit_in_thread(move database, session, .Write, LONG_TIMEOUT) }
 }
 
 priv fn locks_of(count: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { std.sync.Shared.with(count) { count => count.load(.SeqCst) } }
 
 test "only the first in line asks for the lock of another program" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let database = make_visits(true)?
         defer database.close()
         let stranger = Pager.open(SCHOOL)?
@@ -275,7 +275,7 @@ test "only the first in line asks for the lock of another program" {
 }
 
 /// Many transactions that all add 1 to one row. An addition on an old state would lose another one.
-priv fn add_often(move database: Database, session: u64, times: u64) -> str needs { std.sys.Fs } {
+priv fn add_often(move database: Database, session: u64, times: u64) -> str needs { std.sys.Clock, std.sys.Fs } {
     defer database.close()
     try {
         let p = database.open_session(session)?
@@ -291,7 +291,7 @@ priv fn add_often(move database: Database, session: u64, times: u64) -> str need
 
 test "a session that waited sees the newest state" {
     for has_log in [true, false] {
-        provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
             let database = make_visits(has_log)?
             defer database.close()
             assert visit_in_thread(database.share(), 0, .Write, 0).error == ""
@@ -309,7 +309,7 @@ test "a session that waited sees the newest state" {
 
 test "a transaction that read something is refused at once" {
     for has_log in [true, false] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let database = make_visits(has_log)?
             defer database.close()
             let one = database.open_session(1)?
@@ -342,7 +342,7 @@ priv fn truncate_log(move database: Database, session: u64) -> bool needs { std.
 }
 
 test "a checkpoint that waits for readers does not stop the commit of such a reader" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let database = make_visits(true)?
         defer database.close()
         let reader = database.open_session(1)?
@@ -458,7 +458,7 @@ test "after two busy seconds, the lock stays free for a moment" {
 }
 
 test "a session that never waits makes no breaks, unless it uses BEGIN CONCURRENT" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let session = database.open_session(1)?

@@ -59,7 +59,7 @@ test "create accepts an empty file" {
     }
 }
 
-priv layer Creating(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+priv layer Creating(): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs } {
     fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all("/data")? }
     fn run() fails { std.sys.IoError } {
         try { create("/data", "a.db")? } catch { Refused { reason } => fail std.sys.io(.Invalid, reason), _ => ? }
@@ -77,7 +77,7 @@ priv layer Creating(): std.sim.CutSweepTarget needs { std.sys.Fs } {
 }
 
 test "a power loss during create leaves no file, an empty file, or a complete database" {
-    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, Creating() } { std.sim.sim_fs_cut_sweep()? }
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, Creating() } { std.sim.sim_fs_cut_sweep()? }
     dbg("create: edges=${sweep.edges()} checks=${sweep.checks()} first_bad=${sweep.first_bad().0}")
     assert sweep.baseline()
     assert sweep.passed()

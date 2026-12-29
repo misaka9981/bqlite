@@ -81,8 +81,9 @@ fn Planner.place_where(mut p: Planner, mut steps: Vec<JoinStep>, where: Option<E
     if where is .Some(expr) { for condition in move p.conditions(expr)? { place_condition(mut steps, last, move condition) } }
 }
 
-/// Splits `a AND b AND c`, because each part can run at another place.
+/// Splits `a AND b AND c`, because each part can run at another place. A hint around a condition may not hide it from an index.
 fn Planner.conditions(mut p: Planner, expr: Expr) -> Vec<Condition> fails { Refused } {
+    if hinted(expr)? is .Some(inner) { return p.conditions(inner)? }
     if expr is .Binary { op: .And, left, right } {
         let parts = p.conditions(left)?
         for part in p.conditions(right)? { parts.push(part.clone()) }
@@ -190,7 +191,8 @@ fn Planner.without_parentheses(p: Planner, move step: JoinStep) -> JoinStep fail
 /// The conditions stay in a filter, so the access may give too many rows, but never too few.
 fn TableSource.scan(source: TableSource, first: u64, move access: Access, conditions: Vec<Condition>) -> Operator {
     let left = access.left
-    Operator.scan(source.table.clone(), source.name.clone(), first, move access).filter_to(conditions, left)
+    let rest = [condition.clone() for condition in conditions if !access.decides(condition)]
+    Operator.scan(source.table.clone(), source.name.clone(), first, move access).filter_to(rest, left)
 }
 
 /// The operators for the chosen order.
@@ -417,13 +419,16 @@ fn Planner.simple_query_as(mut p: Planner, query: Query, order_by: Vec<OrderTerm
     let top = p.scopes.len() - 1
     let first = p.end()
     p.open_scope()?
+    let chances = p.chances
     let bound = p.bind_query(query, order_by, true, [])?
     let inner = p.scopes[top + 1]
     // The first table always has a row, unless a RIGHT JOIN comes after it.
     let sure: Option<u64> = if inner.tables.is_empty() || (bound.steps.view_of().any { step => step.kind.keeps_right() }) { .None } else { inner.tables[0].sure }
     let computes = !(bound.columns.view_of().all { column => column.formula is .Column(at) && at >= first })
     let must_sort = !bound.keys.is_empty() && p.scopes[top].inner_order == .Keep
-    if must_sort || computes && can_miss && sure.is_none() {
+    // As in SQLite, a query without tables runs by itself. If it is `SELECT random() AS r`, then `r = r` is true.
+    let is_chance = inner.tables.is_empty() && p.chances > chances
+    if must_sort || computes && can_miss && sure.is_none() || is_chance {
         // The outer query cannot do this itself, so the rows are computed here.
         let (outer, names) = (inner.outer.clone(), bound.names.clone())
         let parts: Vec<Vec<Bound>> = [bound.columns.clone()]
@@ -466,7 +471,7 @@ fn Planner.usable_indexes(mut p: Planner, table: Table, first: u64) -> Vec<(Inde
     let scope = Scope.new(first)
     scope.add_table(table.schema.name, table.schema)
     let scopes = std.mem.replace(mut p.scopes, [scope])
-    let now = std.mem.replace(mut p.now, .None)
+    let spot = std.mem.replace(mut p.spot, .Index)
     let as_sqlite3 = std.mem.replace(mut p.as_sqlite3, true)
     let found: Vec<(Index, Vec<Condition>)> = []
     for index in table.indexes {
@@ -475,7 +480,7 @@ fn Planner.usable_indexes(mut p: Planner, table: Table, first: u64) -> Vec<(Inde
         found.push((index.clone(), where))
     }
     p.scopes = scopes
-    p.now = now
+    p.spot = spot
     p.as_sqlite3 = as_sqlite3
     found
 }

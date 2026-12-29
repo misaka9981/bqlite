@@ -1,7 +1,7 @@
 namespace bqlite
 
 test "a query inside another one gives a value, a list, or yes and no" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_people_and_pets(mut db)?
@@ -28,7 +28,7 @@ test "a query inside another one gives a value, a list, or yes and no" {
 }
 
 test "a query that uses no outer column runs once" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_numbers(mut db)?
@@ -47,7 +47,7 @@ test "a query that uses no outer column runs once" {
 }
 
 test "a statement can read the table that it changes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a, b)")?
@@ -65,7 +65,7 @@ test "a statement can read the table that it changes" {
 }
 
 test "EXPLAIN shows the queries inside a query" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_people_and_pets(mut db)?
@@ -82,7 +82,7 @@ test "EXPLAIN shows the queries inside a query" {
 }
 
 test "a long chain works, and parts that are too deep inside each other are refused before the stack is full" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TABLE t(a)", "INSERT INTO t VALUES (1)"] { let _ = run(mut db, sql)? }

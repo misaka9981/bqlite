@@ -1,7 +1,7 @@
 namespace bqlite
 
 test "a unique index takes many NULLs, but no value twice" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a TEXT COLLATE NOCASE, b INT, UNIQUE (a, b))")?
@@ -15,7 +15,7 @@ test "a unique index takes many NULLs, but no value twice" {
 }
 
 test "REPLACE deletes each row that is in the way, and other rules come first" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE, b UNIQUE, c UNIQUE ON CONFLICT IGNORE)")?
@@ -36,7 +36,7 @@ test "REPLACE deletes each row that is in the way, and other rules come first" {
 }
 
 test "CREATE INDEX works on a table with rows, and refuses equal values only if it is unique" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_numbers(mut db)?
@@ -57,7 +57,7 @@ test "CREATE INDEX works on a table with rows, and refuses equal values only if 
 }
 
 test "names of indexes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a UNIQUE, b)")?
@@ -67,7 +67,7 @@ test "names of indexes" {
             ("CREATE INDEX I ON t(a)", "the index I exists already"), ("CREATE INDEX t ON t(a)", "the table t exists already"), ("CREATE INDEX IF NOT EXISTS t ON t(a)", "the table t exists already"),
             ("CREATE INDEX sqlite_i ON t(a)", "belong to SQLite"), ("CREATE INDEX j ON sqlite_schema(name)", "belongs to SQLite"), ("CREATE INDEX j ON nobody(a)", "no table nobody"),
             ("CREATE INDEX j ON t(c)", "no column named c"), ("CREATE INDEX j ON t(rowid)", "no column named rowid"), ("CREATE INDEX j ON t(a COLLATE x)", "no collation x"),
-            ("CREATE INDEX j ON t(a) WHERE c", "no column c"), ("CREATE INDEX j ON t(a) WHERE a IN (SELECT 1)", "a query inside"), ("CREATE INDEX j ON t(a) WHERE a < CURRENT_DATE", "change with the time"),
+            ("CREATE INDEX j ON t(a) WHERE c", "no column c"), ("CREATE INDEX j ON t(a) WHERE a IN (SELECT 1)", "a query inside"), ("CREATE INDEX j ON t(a) WHERE a < CURRENT_DATE", "would change later"),
             ("CREATE TABLE i(a)", "the index i exists already"), ("DROP INDEX j", "no index j"), ("DROP INDEX t", "no index t"), ("DROP INDEX sqlite_autoindex_t_1", "cannot be dropped"),
         ] {
             let answer = why_not(mut db, wrong)?
@@ -85,7 +85,7 @@ test "names of indexes" {
 }
 
 test "an UPDATE writes only the indexes whose values change" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TABLE t(a, b)", "INSERT INTO t VALUES (1, 1), (2, 2), (20, 20)", "CREATE INDEX i ON t(a)", "CREATE INDEX j ON t(b) WHERE a > 10"] { let _ = run(mut db, sql)? }

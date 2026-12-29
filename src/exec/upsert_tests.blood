@@ -3,7 +3,7 @@ namespace bqlite
 // RETURNING and ON CONFLICT ... DO. The random cases are in tests/compare_constraints.py.
 
 test "DO UPDATE changes the row that is there, also one of the same statement" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE words(word TEXT PRIMARY KEY, n INT DEFAULT 1, last)")?
@@ -19,7 +19,7 @@ test "DO UPDATE changes the row that is there, also one of the same statement" {
 }
 
 test "excluded has the plain values of the new row" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for (check, types) in [("", "text,integer,real,text"), (", CHECK (id > 0)", "integer,text,real,real")] {
@@ -37,7 +37,7 @@ test "excluded has the plain values of the new row" {
 }
 
 test "the clause that has the first taken key decides" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b, c, UNIQUE (b COLLATE NOCASE, c))")?
@@ -65,7 +65,7 @@ test "the clause that has the first taken key decides" {
 
 test "DO UPDATE keeps all rules, and the word after OR is not for it" {
     for word in ["", " OR IGNORE", " OR REPLACE", " OR FAIL"] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let db = new_database()?
             defer db.close()
             for sql in [
@@ -86,7 +86,7 @@ test "DO UPDATE keeps all rules, and the word after OR is not for it" {
 
 // With a CHECK, the types come before the taken rowid. A CHECK for another column does not count.
 test "DO UPDATE checks only the rules for the columns that it sets" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT CHECK (b < 5)) STRICT")?
@@ -97,7 +97,7 @@ test "DO UPDATE checks only the rules for the columns that it sets" {
 }
 
 test "RETURNING shows a row after its own change, and its queries see the tables at that moment" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, up REFERENCES t ON DELETE CASCADE ON UPDATE CASCADE)", "CREATE TYPE size AS ENUM ('small', 'large')", "CREATE TABLE shirts(s size)"] { let _ = run(mut db, sql)? }
@@ -120,11 +120,11 @@ test "RETURNING shows a row after its own change, and its queries see the tables
 }
 
 test "a statement that FAIL stops keeps its first rows, but shows none" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY)")?
-        let .Change(change) = plan_statement(mut db, mut Known.new(), typed("INSERT OR FAIL INTO t VALUES (1), (2), (1) RETURNING id")?, whole_second(std.time.Timestamp { ns: 1 }), .Cheapest)? else { fail Refused { reason: "no change" } }
+        let .Change(change) = plan_statement(mut db, mut Known.new(), typed("INSERT OR FAIL INTO t VALUES (1), (2), (1) RETURNING id")?, std.time.Timestamp { ns: 1 }, .Cheapest)? else { fail Refused { reason: "no change" } }
         let returned: Vec<Vec<Value>> = []
         assert run_change(mut db, mut change, mut returned)? is .Some(_)
         assert returned.is_empty()
@@ -133,7 +133,7 @@ test "a statement that FAIL stops keeps its first rows, but shows none" {
 }
 
 test "EXPLAIN shows the clauses and what is returned" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, n NOT NULL)")?

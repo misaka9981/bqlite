@@ -34,7 +34,7 @@ priv layer SlowSyncs(gate: Gate): std.sys.Fs needs { std.sys.Fs } {
 /// A person at the shell who types one line, in a thread of its own. Returns what the shell prints.
 priv fn type_in_thread(move database: Database, session: u64, line: str, move gate: Gate) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     defer gate.release()
-    provide { SlowSyncs(gate) } {
+    provide { SlowSyncs(gate), std.sys.Random.Fixed } {
         let shell = try { Shell.open(move database, session, .Cheapest)? } catch { std.sys.IoError { kind, .. } => return "$kind" }
         defer shell.close()
         shell.parallel = true
@@ -134,7 +134,7 @@ test "if a sync fails, the statements that saw its commit say only that nothing 
 }
 
 test "a long statement holds up nobody who has done his work already" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let one = database.open_session(1)?
@@ -163,7 +163,7 @@ test "a long statement holds up nobody who has done his work already" {
 }
 
 test "BEGIN IMMEDIATE does not wait for the statements that come after it" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
         let database = make_visits(true)?
         defer database.close()
         let first = database.open_session(1)?
@@ -196,7 +196,7 @@ priv layer ZeroPages: std.sys.Fs needs { std.sys.Fs } {
 }
 
 /// One session has a commit in the log that is not safe. On top of it, `work` runs in another one. Then the sync fails.
-priv fn lose_ground(mut one: Pager, mut two: Pager, mut known: Known, from_one: str, from_two: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn lose_ground(mut one: Pager, mut two: Pager, mut known: Known, from_one: str, from_two: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     one.begin_statement()?
     let _ = run(mut one, from_one)?
     one.append_statement()?
@@ -211,7 +211,7 @@ priv fn lose_ground(mut one: Pager, mut two: Pager, mut known: Known, from_one: 
     assert why_no_answer(mut one).contains("the change was not saved: the disk is broken")
 }
 
-priv fn run_alone(mut p: Pager, mut known: Known, sql: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn run_alone(mut p: Pager, mut known: Known, sql: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.begin_statement()?
     let error = try { let _ = run_again(mut p, mut known, sql, .Cheapest)?; "" } catch { Refused { reason } => reason, _ => ? }
     if error == "" { p.commit()? } else { p.give_up()? }
@@ -219,7 +219,7 @@ priv fn run_alone(mut p: Pager, mut known: Known, sql: str) -> str needs { std.s
 }
 
 test "after a state was taken back, nothing of it stays in what a session knows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let one = database.open_session(1)?
@@ -246,7 +246,7 @@ test "after a state was taken back, nothing of it stays in what a session knows"
 }
 
 test "what a broken disk gave is not used again, also if somebody makes the same commit again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let one = database.open_session(1)?
@@ -285,10 +285,10 @@ test "what a broken disk gave is not used again, also if somebody makes the same
     }
 }
 
-priv fn rows_of_visits(mut p: Pager) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { run(mut p, "SELECT session FROM visits")? }
+priv fn rows_of_visits(mut p: Pager) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } { run(mut p, "SELECT session FROM visits")? }
 
 test "a statement that fails or changes nothing leaves the rowids free, and a concurrent transaction goes around the others" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let one = database.open_session(1)?
@@ -342,7 +342,7 @@ test "a statement that fails or changes nothing leaves the rowids free, and a co
 }
 
 test "a concurrent transaction fails if nobody knows what a commit in the group changed" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let one = database.open_session(1)?
@@ -371,7 +371,7 @@ priv layer SmallDisk(size: u64): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a statement that does not fit on the disk fails alone" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let database = make_visits(true)?
         defer database.close()
         let one = database.open_session(1)?
@@ -383,7 +383,7 @@ test "a statement that does not fit on the disk fails alone" {
         one.begin_statement()?
         visit(mut one)?
         one.append_statement()?
-        provide { SmallDisk(300000) } {
+        provide { SmallDisk(300000), std.sys.Clock.Live } {
             two.begin_statement()?
             let _ = run(mut two, "INSERT INTO visits VALUES (NULL, '${"x".repeat(1000000)}')")?
             assert commit_error(mut two).contains("the change was not saved: No space left on device. The file is as it was before.")
@@ -398,7 +398,7 @@ test "a statement that does not fit on the disk fails alone" {
 }
 
 /// What the shell prints for these lines. Each line is on its own, unless one of them is BEGIN.
-priv fn typed_lines(path: str, lines: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn typed_lines(path: str, lines: [str]) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let shell = try { Shell.open(Database.new(path), 1, .Cheapest)? } catch { std.sys.IoError { kind, .. } => return "$kind" }
     defer shell.close()
     shell.parallel = true
@@ -407,7 +407,7 @@ priv fn typed_lines(path: str, lines: [str]) -> str needs { std.sys.Clock, std.s
 }
 
 test "a transaction shows the rows of RETURNING at once, and a statement alone after its commit" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Fixed } {
         make_visits(true)?.close()
         assert typed_lines(SCHOOL, ["INSERT INTO visits VALUES (1, 5) RETURNING *;", "BEGIN;", "UPDATE visits SET session = 6 RETURNING session;", "ROLLBACK;", "SELECT session FROM visits;"]) == "1|5\n6\n5\n"
     }
@@ -420,7 +420,7 @@ priv layer FullPipe: std.sys.Stdio needs { std.sys.Stdio } {
 }
 
 test "if the rows of RETURNING cannot be printed, the change is not made again" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null } {
         make_visits(true)?.close()
         provide { FullPipe } {
             let shell = Shell.open(Database.new(SCHOOL), 1, .Cheapest)?
@@ -439,7 +439,7 @@ test "a row of RETURNING that somebody saw survives a power loss" {
         // With each step, the power goes off one write or sync later. In the end it stays on until the answer is there.
         while shown == 0 {
             for seed in 0..16u64 {
-                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Fixed } {
                     make_visits(has_log)?.close()
                     assert typed_lines(SCHOOL, ["INSERT INTO visits VALUES (1, 1);"]) == ""
                     let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
@@ -475,7 +475,7 @@ test "after a power loss, an ALTER TABLE happened completely or not at all" {
             // With each step, the power goes off one write or sync later.
             while !finished {
                 for seed in 0..4u64 {
-                    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Stdio.Null } {
+                    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Fixed } {
                         make_visits(has_log)?.close()
                         assert typed_lines(SCHOOL, ["DROP TABLE visits;", make.clone()]) == ""
                         let _ = std.sim.Disk.run(.Cut { at: step, before: false })?

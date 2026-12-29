@@ -29,10 +29,10 @@ fn OpenTable.unique_keys(t: OpenTable, chosen: Option<OnConflict>) -> Vec<Unique
 }
 
 /// The entry of a row in each index of its table.
-fn OpenTable.entries(t: OpenTable, mut pager: Pager, row: Row) -> Vec<Option<Vec<Value>>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } { [t.entry(mut pager, i, row)? for i in 0..t.table.indexes.len()] }
+fn OpenTable.entries(t: OpenTable, mut pager: Pager, row: Row) -> Vec<Option<Vec<Value>>> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } { [t.entry(mut pager, i, row)? for i in 0..t.table.indexes.len()] }
 
 /// The entry of a row in index `i`. `None` if the WHERE of the index leaves the row out.
-fn OpenTable.entry(t: OpenTable, mut pager: Pager, i: u64, row: Row) -> Option<Vec<Value>> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn OpenTable.entry(t: OpenTable, mut pager: Pager, i: u64, row: Row) -> Option<Vec<Value>> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if t.rules.partial[i] is .Some(condition) && condition.truth(row, mut pager)? != .Some(true) { return .None }
     .Some(t.table.indexes[i].entry(t.table.schema, row))
 }
@@ -94,7 +94,7 @@ fn Planner.open_table(mut p: Planner, name: str) -> OpenTable fails { Refused } 
     OpenTable { rules: Rules.none(), table }
 }
 
-fn OpenTable.create_last_index(t: OpenTable, mut pager: Pager, sql: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
+fn OpenTable.create_last_index(t: OpenTable, mut pager: Pager, sql: str) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } requires pager.lock == .Reserved {
     let last = t.table.indexes.len() - 1
     let entries: Vec<Vec<Value>> = []
     let rows = t.table.rows(mut pager, std.i64.MIN, std.i64.MAX, .Forward)?

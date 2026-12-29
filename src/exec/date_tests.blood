@@ -1,0 +1,109 @@
+namespace bqlite
+
+/// The answer of a function for these texts, as quote() shows it. Now is 2026-12-29 10:30:15.678.
+priv fn date_of_texts(function: DateFunction, args: [str]) -> str needs { std.sys.Clock } {
+    try { quoted_value(date_answer(function, [Value.Text(arg.clone()) for arg in args], Now.of(std.time.Timestamp { ns: 1798540215678999999 }))?) } catch { Refused { reason } => "error: $reason" }
+}
+
+priv fn check_dates(function: DateFunction, cases: Vec<(str, str)>) needs { std.sys.Clock } {
+    for (args, wanted) in cases {
+        let found = date_of_texts(function, std.text.split(args, "|"))
+        if found != wanted { dbg("$args is $found, not $wanted") }
+        assert found == wanted
+    }
+}
+
+test "each day from the year 0 to the year 9999 has a number of its own, and the number leads back" {
+    let first = CalendarDate { year: 0, month: 1, day: 1 }
+    assert first.number() == 1721060
+    assert CalendarDate { year: 1970, month: 1, day: 1 }.number() == 2440588
+    assert CalendarDate { year: 2000, month: 1, day: 1 }.number() == 2451545
+    assert CalendarDate { year: 9999, month: 12, day: 31 }.number() == 5373484
+    let number = first.number()
+    for year in 0i64..=9999 {
+        let days: i64 = 0
+        for month in 1i64..=12 {
+            for day in 1..=days_in_month(year, month) {
+                let date = CalendarDate { year, month, day }
+                assert date.number() == number && date_of(number) == date
+                number += 1
+                days += 1
+            }
+        }
+        // 1900 has no 29th of February, but 2000 has.
+        assert days == (if year % 400 == 0 { 366 } else if year % 100 == 0 { 365 } else if year % 4 == 0 { 366 } else { 365 })
+    }
+    assert number == 5373485
+}
+
+test "a day that a month does not have is in the next one, unless a modifier asks for the end" {
+    provide { std.sys.Clock.Fixed } {
+        check_dates(.Date, [
+            ("2023-02-31", "'2023-03-03'"), ("2023-02-31|start of month", "'2023-02-01'"), ("2023-02-31|end of month", "'2023-02-28'"), ("2023-02-31|floor", "'2023-02-28'"), ("2023-02-32", "NULL"),
+            ("2024-01-31|+1 month", "'2024-03-02'"), ("2024-01-31|+1 month|floor", "'2024-02-29'"), ("2024-01-31|+1 month|ceiling", "'2024-03-02'"), ("2024-02-29|+1 year|floor", "'2025-02-28'"),
+            // Half a month is 15 days.
+            ("2024-01-01|+1.5 months", "'2024-02-16'"), ("2024-03-31|-0000-01-00", "'2024-03-02'"), ("2024-01-01|+0001-02-03", "'2025-03-04'"), ("2024-01-01|+0001-12-00", "NULL"),
+            ("0000-01-01|-1 day", "'-0001-12-31'"), ("9999-12-31|+1 day", "NULL"), ("2026-12-29|weekday 0", "'2027-01-03'"), ("2026-12-29|weekday 2", "'2026-12-29'"), ("2026-12-29|weekday 7", "NULL"),
+        ])
+    }
+}
+
+test "the three forms of a time" {
+    provide { std.sys.Clock.Fixed } {
+        check_dates(.DateTime, [
+            ("2026-12-29T10:30", "'2026-12-29 10:30:00'"), ("2026-12-29 10:30:15.678", "'2026-12-29 10:30:15'"), ("2026-12-29 10:30:15.678|subsec", "'2026-12-29 10:30:15.678'"), ("10:30", "'2000-01-01 10:30:00'"),
+            ("2026-12-29 10:30+02:00", "'2026-12-29 08:30:00'"), ("2026-12-29 24:00", "'2026-12-30 00:00:00'"), ("2026-12-29 24:01", "NULL"), ("2026-12-29 25:00", "NULL"), ("2026-12-29 10:60", "NULL"),
+            ("2451545", "'2000-01-01 12:00:00'"), ("1700000000|unixepoch", "'2023-11-14 22:13:20'"), ("1700000000|auto", "'2023-11-14 22:13:20'"), ("2451545|auto", "'2000-01-01 12:00:00'"), ("1700000000", "NULL"),
+            ("2451545|+1 day|unixepoch", "NULL"), ("now", "'2026-12-29 10:30:15'"), ("subsec", "'2026-12-29 10:30:15.678'"), ("nonsense", "NULL"), ("2026-12-29|nonsense", "NULL"), ("2026-12-29|+12:30:15", "'2026-12-29 12:30:15'"),
+        ])
+        assert date_of_texts(.UnixEpoch, ["1969-12-31 23:59:59"]) == "-1"
+        assert date_of_texts(.UnixEpoch, ["now", "subsec"]) == "1798540215.678"
+        assert date_of_texts(.JulianDay, ["2000-01-01 12:00"]) == "2451545.0"
+        // Without a time, it is now.
+        assert date_of_texts(.Time, []) == "'10:30:15'"
+    }
+}
+
+test "strftime and timediff" {
+    provide { std.sys.Clock.Fixed } {
+        check_dates(.Strftime, [
+            ("%Y-%m-%d %H:%M:%S|2026-12-29 10:30:15", "'2026-12-29 10:30:15'"), ("%f %s|1970-01-02 00:00:01.5", "'01.500 86401'"), ("%j %w %u|2024-12-29", "'364 0 7'"), ("%e%k%l%I %p%P|2026-01-02 13:05", "' 213 101 PMpm'"),
+            // The 1st of January 2021 is in the last week of 2020.
+            ("%G-%V %g|2021-01-01", "'2020-53 20'"), ("%U %W|2023-01-01", "'01 00'"), ("%F %T %R|2026-01-02 03:04:05", "'2026-01-02 03:04:05 03:04'"), ("100%%|2026-01-01", "'100%'"), ("%x|2026-01-01", "NULL"), ("%|2026-01-01", "NULL"),
+            ("%Y", "'2026'"), ("%Y|x", "NULL"),
+        ])
+        check_dates(.Timediff, [
+            ("2024-02-29|2023-02-28", "'+0001-00-01 00:00:00.000'"), ("2023-02-28|2024-02-29", "'-0001-00-01 00:00:00.000'"), ("2026-12-29 10:30|2026-12-28 11:30", "'+0000-00-00 23:00:00.000'"), ("x|2024-01-01", "NULL"),
+        ])
+    }
+}
+
+/// A zone 5 hours behind UTC. From the 8th of March 2026 at 7:00 UTC to the 1st of November at 6:00 UTC, there is summer time.
+priv layer NewYork: std.sys.Clock needs { std.sys.Clock } {
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { if t.ns >= 1772953200000000000 && t.ns < 1793512800000000000 { -14400 } else { -18000 } }
+    ..
+}
+
+test "localtime and utc know summer time" {
+    provide { std.sys.Clock.Fixed } {
+        provide { NewYork } {
+            check_dates(.DateTime, [
+                ("2026-07-01 12:00|localtime", "'2026-07-01 08:00:00'"), ("2026-12-29 12:00|localtime", "'2026-12-29 07:00:00'"), ("2026-07-01 08:00|utc", "'2026-07-01 12:00:00'"), ("2026-12-29 07:00|utc", "'2026-12-29 12:00:00'"),
+                ("2026-03-08 06:59:59|localtime", "'2026-03-08 01:59:59'"), ("2026-03-08 07:00|localtime", "'2026-03-08 03:00:00'"), ("2026-07-01 12:00|localtime|localtime", "'2026-07-01 08:00:00'"), ("2026-07-01 12:00Z|utc", "'2026-07-01 12:00:00'"),
+                ("2026-07-01 12:00:00.5|localtime|utc|subsec", "'2026-07-01 12:00:00.500'"),
+            ])
+        }
+    }
+}
+
+test "a rule of a table may use a date, but not the time now or the zone" {
+    provide { std.sys.Clock.Fixed } {
+        for now in [Now.InCheck, Now.InIndex] {
+            for text in ["now", "2024-01-01|localtime", "2024-01-01|utc", "subsec"] {
+                let answer = try { let _ = date_answer(.Date, [Value.Text(arg.clone()) for arg in std.text.split(text, "|")], now)?; "" } catch { Refused { reason } => reason }
+                assert answer.starts_with("non-deterministic use of date() in ")
+            }
+            assert try { quoted_value(date_answer(.Date, [.Text("2024-01-01"), .Text("+1 day")], now)?) } catch { Refused { reason } => reason } == "'2024-01-02'"
+        }
+    }
+}

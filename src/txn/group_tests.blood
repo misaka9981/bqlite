@@ -10,7 +10,7 @@ namespace bqlite
 const STRANGER: u64 = 4
 
 priv fn make_counters() -> Vec<u8> {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         try {
             std.sys.Fs.make_dir_all("/data")?
             create("/data", "school.db")?
@@ -36,12 +36,12 @@ priv fn counters_after(commits: [u64]) -> Vec<str> {
 
 const READ_COUNTERS: str = "SELECT n FROM counters ORDER BY id"
 
-priv fn change_counters(mut p: Pager, session: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn change_counters(mut p: Pager, session: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let _ = run(mut p, "UPDATE counters SET n = n + 1 WHERE id IN ($session, ${session + 10})")?
 }
 
 /// After a power loss: how many of these commits the next program finds. It must be the first ones, and at least so many.
-priv fn commits_left(commits: [u64], at_least: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn commits_left(commits: [u64], at_least: u64) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let db = Pager.open(SCHOOL)?
     defer db.close()
     let found = rows_now(mut db, READ_COUNTERS)?
@@ -156,7 +156,7 @@ priv fn GroupTruth.append_failed(mut e: GroupTruth, p: Pager, mut happened: Grou
 }
 
 /// What the statement does while it has the turn. Returns its error, or an empty text.
-priv fn run_statement(mut p: Pager, plan: Deed, seen: Vec<u64>) -> str needs { std.sys.Fs } {
+priv fn run_statement(mut p: Pager, plan: Deed, seen: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs } {
     try {
         // It sees all commits before it, whether they are published or not.
         if seen.len() % 2 == 0 { assert run(mut p, READ_COUNTERS)? == counters_after(seen) }
@@ -170,7 +170,7 @@ priv fn run_statement(mut p: Pager, plan: Deed, seen: Vec<u64>) -> str needs { s
 }
 
 /// The next step of a session, and what must happen then.
-priv fn next_step_of(mut p: Pager, me: u64, plan: Deed, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn next_step_of(mut p: Pager, me: u64, plan: Deed, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let m = e.members[me]
     match m.stage {
         .Idle => {
@@ -309,7 +309,7 @@ priv fn GroupTruth.repair_disk(mut e: GroupTruth) needs { std.sim.Disk } {
 }
 
 /// Another program makes a commit, if it can.
-priv fn commit_of_stranger(mut p: Pager, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Fs } {
+priv fn commit_of_stranger(mut p: Pager, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Clock, std.sys.Fs } {
     let next = e.log.clone()
     next.push(STRANGER)
     let error = try {
@@ -332,7 +332,7 @@ priv fn commit_of_stranger(mut p: Pager, mut e: GroupTruth, mut happened: GroupE
 }
 
 /// Everybody sees the commits that are published, and no others.
-priv fn check_what_is_seen(mut p: Pager, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Fs } fails { Refused } {
+priv fn check_what_is_seen(mut p: Pager, mut e: GroupTruth, mut happened: GroupEvents) needs { std.sys.Clock, std.sys.Fs } fails { Refused } {
     let seen = try { rows_now(mut p, READ_COUNTERS)? } catch { std.sys.IoError { .. } => return e.failed(mut happened), _ => ? }
     assert seen == counters_after(e.log.view_of()[..e.published])
 }
@@ -340,7 +340,7 @@ priv fn check_what_is_seen(mut p: Pager, mut e: GroupTruth, mut happened: GroupE
 /// The session ends. It takes part again with a new one, which did not open the log yet.
 priv fn reopen(mut p: Pager, database: Database, session: u64) needs { std.sys.Fs } fails { std.sys.IoError } { std.mem.replace(mut p, database.open_session(session)?).close() }
 
-priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     prepare(file, false)?
     let rng = std.rand.seeded(seed)
     let e = GroupTruth {}
@@ -420,7 +420,7 @@ priv fn play_group(file: Vec<u8>, seed: u64, mut happened: GroupEvents) needs { 
 test "statements and commits of three sessions share their syncs in every order, also when the disk or the power fails" {
     let file = make_counters()
     let happened = GroupEvents {}
-    for seed in 0..1200 { provide { std.sim.SimDisk, std.sys.SimFs } { play_group(file, seed, mut happened)? } }
+    for seed in 0..1200 { provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { play_group(file, seed, mut happened)? } }
     dbg("$happened")
     let e = happened
     assert e.commits > 1000 && e.together > 100 && e.on_unpublished > 100 && e.conflicts > 100 && e.lost > 10 && e.faults > 50
@@ -434,7 +434,7 @@ test "statements and commits of three sessions share their syncs in every order,
 /// Three commits. The pages of the later ones are made on those of the first, which is not safe yet. With `late`, the third
 /// one comes while the log is synced for the first two. With `statements`, the second and third one have no BEGIN, and between them there
 /// is one that finds nothing. `answers` counts the answers.
-priv fn three_commits(late: bool, statements: bool, mut answers: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn three_commits(late: bool, statements: bool, mut answers: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let database = Database.new(SCHOOL)
     defer database.close()
     let one = database.open_session(1)?
@@ -481,7 +481,7 @@ priv fn three_commits(late: bool, statements: bool, mut answers: u64) needs { st
 }
 
 /// Appends the commit of a session. A statement does all of its work now.
-priv fn append_counters(mut p: Pager, session: u64, statement: bool) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn append_counters(mut p: Pager, session: u64, statement: bool) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !statement { return p.append_in_turn()? }
     p.begin_statement()?
     change_counters(mut p, session)?
@@ -496,7 +496,7 @@ test "a power loss while three commits share a sync leaves a start of their orde
         loop {
             let answers: u64 = 0
             for seed in 0..16u64 {
-                provide { std.sim.SimDisk, std.sys.SimFs } {
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
                     prepare(file, false)?
                     let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
                     answers = 0
@@ -514,7 +514,7 @@ test "a power loss while three commits share a sync leaves a start of their orde
 }
 
 test "when a sync fails, the commits that wait for it fail, and so do those that came later" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(make_counters())?
         let database = Database.new(SCHOOL)
         defer database.close()
@@ -570,7 +570,7 @@ priv fn break_at(calls: view std.sync.Shared<std.sync.Mutex<u64>>, at: u64, stay
 
 /// Two commits. While the log is synced for the first one, the call number `at` of the second one fails. With `stays`, the disk also
 /// refuses to remove what is in the log already. Returns whether the second one failed.
-priv fn failing_append(at: u64, stays: bool, statement: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn failing_append(at: u64, stays: bool, statement: bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let database = Database.new(SCHOOL)
     defer database.close()
     let one = database.open_session(1)?
@@ -616,7 +616,7 @@ test "a write that fails ends only its own commit, or all that wait if the disk 
         for stays in [false, true] {
             let failures: u64 = 0
             for at in 1..40u64 {
-                provide { std.sim.SimDisk, std.sys.SimFs } {
+                provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
                     prepare(file, false)?
                     let failed = failing_append(at, stays, statement)?
                     std.sim.Disk.crash(at)
@@ -632,7 +632,7 @@ test "a write that fails ends only its own commit, or all that wait if the disk 
 }
 
 test "after the last session deleted the log, the next commit locks the new one" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(make_counters())?
         let database = Database.new(SCHOOL)
         defer database.close()
@@ -652,7 +652,7 @@ test "after the last session deleted the log, the next commit locks the new one"
     }
 }
 
-priv fn commit_of(mut p: Pager, session: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn commit_of(mut p: Pager, session: u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.begin_concurrent()?
     errdefer p.rollback()
     change_counters(mut p, session)?
@@ -661,7 +661,7 @@ priv fn commit_of(mut p: Pager, session: u64) needs { std.sys.Fs } fails { std.s
 
 /// The first session has a commit in the log, and then its sync fails. Meanwhile, the second one commits or begins a statement on top
 /// of it, and its read number `at` fails. Often that is before this step or after it. Returns whether the step failed.
-priv fn unreadable_commit(file: Vec<u8>, at: u64, statement: bool) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn unreadable_commit(file: Vec<u8>, at: u64, statement: bool) -> bool needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     prepare(file, false)?
     let database = Database.new(SCHOOL)
     defer database.close()
@@ -702,7 +702,7 @@ test "who cannot read the pages of a commit before it keeps nothing of them" {
     for statement in [false, true] {
         let failures: u64 = 0
         for at in 1..200u64 {
-            provide { std.sim.SimDisk, std.sys.SimFs } { if unreadable_commit(file, at, statement)? { failures += 1 } }
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { if unreadable_commit(file, at, statement)? { failures += 1 } }
         }
         dbg("statement: $statement, a read failed: $failures times")
         assert failures > 5
@@ -710,14 +710,14 @@ test "who cannot read the pages of a commit before it keeps nothing of them" {
 }
 
 /// Before the call number `at` to the file system, another session makes a commit. Its own calls go around this layer.
-priv layer OtherSession(database: Database, at: u64): std.sys.Fs needs { std.sys.Fs } {
+priv layer OtherSession(database: Database, at: u64): std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
     let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
     fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { interrupt(calls, database, at); std.sys.Fs.read_at(fd, from, len, mut into)? }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { interrupt(calls, database, at); std.sys.Fs.lock(fd, how)? }
     ..
 }
 
-priv fn interrupt(calls: view std.sync.Shared<std.sync.Mutex<u64>>, database: Database, at: u64) needs { std.sys.Fs } {
+priv fn interrupt(calls: view std.sync.Shared<std.sync.Mutex<u64>>, database: Database, at: u64) needs { std.sys.Clock, std.sys.Fs } {
     let now: u64 = 0
     std.sync.Shared.with_mutex<u64, ()>(calls, |mut n: u64| { n += 1; now = n })
     if now != at { return }
@@ -734,7 +734,7 @@ test "a commit of another session in the middle of BEGIN CONCURRENT is not forgo
     let file = make_counters()
     let commits: u64 = 0
     for at in 1..40u64 {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             put_back(file)?
             let database = Database.new(SCHOOL)
             defer database.close()
@@ -742,7 +742,7 @@ test "a commit of another session in the middle of BEGIN CONCURRENT is not forgo
             defer one.close()
             // Now the log is open.
             commit_of(mut one, 1)?
-            provide { OtherSession(database, at) } { one.begin_concurrent()? }
+            provide { OtherSession(database, at), std.sys.Clock.Live } { one.begin_concurrent()? }
             change_counters(mut one, 1)?
             one.commit()?
             if rows_now(mut one, READ_COUNTERS)? == counters_after([1, 1, 2]) { commits += 1 }

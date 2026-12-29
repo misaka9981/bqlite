@@ -16,21 +16,21 @@ pub struct Plan {
     used_clock: bool,
 }
 
-pub fn plan_select(catalog: Catalog, select: Select, now: std.time.DateTime) -> Plan fails { Refused } {
+pub fn plan_select(catalog: Catalog, select: Select, now: std.time.Timestamp) -> Plan fails { Refused } {
     let p = Planner.new(catalog, now)
     let query = p.query(select)?
     p.finish(query.plan, [column.labels.clone() for column in query.parts[0]])
 }
 
 /// Puts the next row into `row`. Returns false after the last one. See `Operator.next`.
-pub fn Plan.next(mut plan: Plan, mut row: Vec<Value>, mut pager: Pager) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn Plan.next(mut plan: Plan, mut row: Vec<Value>, mut pager: Pager) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !plan.top.next(mut row, mut pager, mut plan.queries, plan.literals)? { return false }
     for i in 0..plan.shown.len() { if plan.shown[i] is .Some(labels) { row[i] = labels.label_of(row[i], mut pager)? } }
     true
 }
 
 /// What EXPLAIN ANALYZE shows: it runs the query, and puts what really happened next to the estimates.
-pub fn Plan.analyzed_tree(mut plan: Plan, mut pager: Pager) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn Plan.analyzed_tree(mut plan: Plan, mut pager: Pager) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let (used, read) = (pager.pages_used, pager.pages_read)
     let row: Vec<Value> = []
     while plan.next(mut row, mut pager)? {}
@@ -39,11 +39,11 @@ pub fn Plan.analyzed_tree(mut plan: Plan, mut pager: Pager) -> str needs { std.s
 }
 
 /// What EXPLAIN shows. The queries inside expressions come after the operators. After a run, `real` adds what they really did.
-pub fn Plan.tree(mut plan: Plan, mut pager: Pager, indent: str, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+pub fn Plan.tree(mut plan: Plan, mut pager: Pager, indent: str, real: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     "${plan.top.tree(mut pager, mut plan.queries, indent, real)?}${plan.tree_of_queries(mut pager, real)?}"
 }
 
-fn Plan.tree_of_queries(mut plan: Plan, mut pager: Pager, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Plan.tree_of_queries(mut plan: Plan, mut pager: Pager, real: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let text = ""
     for i in 0..plan.queries.len() {
         if std.mem.take(mut plan.queries[i].plan) is .Some(inner) {
@@ -57,15 +57,29 @@ fn Plan.tree_of_queries(mut plan: Plan, mut pager: Pager, real: bool) -> str nee
 }
 
 /// What is known while a statement is planned.
+/// Some functions are not allowed in every place, because a rule about a row must still be right tomorrow.
+@derive(Copy, Eq)
+pub enum Spot {
+    /// Also a DEFAULT, because it runs once for a new row.
+    Statement,
+    Check,
+    /// The WHERE of an index.
+    Index,
+}
+
 pub struct Planner {
     pub catalog: view Catalog,
     /// The scope of the outermost query first, and the current one last.
     pub scopes: Vec<Scope>,
     pub queries: Vec<Subquery>,
-    /// What CURRENT_TIMESTAMP means. It is the same for all rows of a statement. `None` in the condition of an index.
-    pub now: Option<std.time.DateTime>,
+    /// What CURRENT_TIMESTAMP and the word 'now' mean. The time is the same for all rows of a statement.
+    pub now: std.time.Timestamp,
+    /// Where the expression stands that is being planned.
+    pub spot: Spot,
     /// Whether something used it. Then the plan is only right for this statement.
     pub used_clock: bool,
+    /// How many calls were planned so far that can give another answer each time, such as `random()`.
+    chances: u64,
     /// Whether to read the types of the user as sqlite3 does. It knows an enum only as numbers. The CREATE statements in the
     /// file are read in this way, so both programs find the same in them. See type_change.blood.
     pub as_sqlite3: bool,
@@ -83,7 +97,7 @@ pub struct Planner {
     search: Search,
 }
 
-pub fn Planner.new(catalog: Catalog, now: std.time.DateTime) -> Planner { Planner { catalog, scopes: [], queries: [], now: .Some(now), used_clock: false, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true, binds: 0, search: Search.off() } }
+pub fn Planner.new(catalog: Catalog, now: std.time.Timestamp) -> Planner { Planner { catalog, scopes: [], queries: [], now, spot: .Statement, used_clock: false, chances: 0, as_sqlite3: false, numbers: [], names: [], views: [], keeps_rows: true, binds: 0, search: Search.off() } }
 
 /// `shown` has the enum of each column whose numbers must become labels now.
 pub fn Planner.finish(move p: Planner, move top: Operator, move shown: Vec<Option<EnumType>>) -> Plan { Plan { used_clock: p.used_clock, literals: [], top, queries: p.queries, shown: if (shown.view_of().any { labels => labels.is_some() }) { shown } else { [] } } }

@@ -131,7 +131,7 @@ fn Operator.restart(mut op: Operator) {
 ///
 /// What was in `row` before means nothing, but its memory is used again. So a step gives the same `row` down each time, and a million rows
 /// need the memory of one. A step that keeps a row takes the values out of it.
-fn Operator.next(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Operator.next(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !op.running {
         op.running = true
         op.starts += 1
@@ -141,7 +141,7 @@ fn Operator.next(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut qu
     found
 }
 
-fn Operator.next_row(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Operator.next_row(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     match op.kind {
         .Values(rows) => {
             if op.state.count == rows.len() { return false }
@@ -261,7 +261,7 @@ fn Operator.next_row(mut op: Operator, mut row: Vec<Value>, mut pager: Pager, mu
     }
 }
 
-fn all_true(conditions: Vec<Formula>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn all_true(conditions: Vec<Formula>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for condition in conditions { if truth_of(condition.value(here, mut pager, mut queries)?) != .Some(true) { return false } }
     true
 }
@@ -273,13 +273,13 @@ fn row_key(row: Vec<Value>, collations: Vec<Collation>) -> Vec<u8> {
     key.into_vec()
 }
 
-fn limit_value(limit: Formula, mut pager: Pager, mut queries: Vec<Subquery>) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn limit_value(limit: Formula, mut pager: Pager, mut queries: Vec<Subquery>) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let v = Affinity.Integer.convert(limit.value(Here { outer: [], row: [] }, mut pager, mut queries)?)
     if v is .Integer(n) { n } else { fail Refused { reason: "datatype mismatch: LIMIT and OFFSET need an integer, but this one is $v" } }
 }
 
 /// The operators as a tree. The rows flow from the bottom to the top. Each line after the first starts with `indent`.
-fn Operator.tree(op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, indent: str, real: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Operator.tree(op: Operator, mut pager: Pager, mut queries: Vec<Subquery>, indent: str, real: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let text = op.label.clone()
     if op.kind is .Scan { access, .. } { text.push(access.description(mut pager, mut queries)?) }
     text.push(" -- ${if real { op.reality() } else { "about ${counted(op.estimate.rows)}, cost ${op.estimate.cost.ceil().to_i64()}" }}\n")

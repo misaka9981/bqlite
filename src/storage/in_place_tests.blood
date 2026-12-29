@@ -102,7 +102,7 @@ test "undo and ROLLBACK bring back every page, also after splits and merges" {
 }
 
 test "a statement that fails after many rows leaves every page as it was" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         for with_log in [false, true] {
             let db = new_tree_file(512, 0)?
             defer db.close()

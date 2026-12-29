@@ -56,7 +56,7 @@ struct Grouping {
 }
 
 /// The next group of rows that come in the order of the keys. Without keys, all rows are one group.
-fn Grouping.next_in_order(group: Grouping, first: u64, mut input: Operator, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Grouping.next_in_order(group: Grouping, first: u64, mut input: Operator, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let chosen = std.mem.take(mut state.current)
     if state.count == 0 {
         if group.only_counts() && input.count_rows(mut pager)? is .Some(count) {
@@ -105,7 +105,7 @@ struct GroupTable {
 }
 
 /// The next group of rows that come in any order.
-fn Grouping.next_from_table(group: Grouping, first: u64, mut input: Operator, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Grouping.next_from_table(group: Grouping, first: u64, mut input: Operator, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let table = std.mem.take(mut state.groups) ?? {
         let table = group.table_of(first, mut input, mut state.input, mut pager, mut queries, outer)?
         state.order = table.rows.sorted(group.order)
@@ -126,7 +126,7 @@ fn Grouping.next_from_table(group: Grouping, first: u64, mut input: Operator, mu
     found
 }
 
-fn Grouping.table_of(group: Grouping, first: u64, mut input: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> GroupTable needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Grouping.table_of(group: Grouping, first: u64, mut input: Operator, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> GroupTable needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let table = GroupTable { numbers: Map.new(), rows: Blocks.new<Value>(group.kept.len()), tallies: Blocks.new<Tally>(group.calls.len()), failed: Map.new() }
     let bytes = std.bytes.Bytes.new()
     while input.next(mut row, mut pager, mut queries, outer)? {
@@ -158,7 +158,7 @@ fn Grouping.table_of(group: Grouping, first: u64, mut input: Operator, mut row: 
 fn push_results(mut row: Vec<Value>, calls: Vec<Aggregate>, tallies: [Tally]) fails { Refused } { for i in 0..calls.len() { row.push(tallies[i].result(calls[i].function)?) } }
 
 /// Counts a row in all calls. Returns whether the last min or max of the query took its value.
-fn add_row(mut tallies: [Tally], calls: Vec<Aggregate>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn add_row(mut tallies: [Tally], calls: Vec<Aggregate>, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let taken = false
     for i in 0..calls.len() {
         let call = calls[i]

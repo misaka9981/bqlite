@@ -3,7 +3,7 @@ namespace bqlite
 // ALTER TABLE. tests/compare_alter.py compares much more of it with sqlite3.
 
 /// The text of a table, an index, or a view in the file.
-priv fn text(mut db: Pager, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } { std.text.join(run(mut db, "SELECT sql FROM sqlite_master WHERE name = '$name'")?, "\n") }
+priv fn text(mut db: Pager, name: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } { std.text.join(run(mut db, "SELECT sql FROM sqlite_master WHERE name = '$name'")?, "\n") }
 
 /// Puts the text of a trigger into the list of tables, as sqlite3 does. `name` is that of its table.
 priv fn add_trigger(mut db: Pager, name: str, sql: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
@@ -11,7 +11,7 @@ priv fn add_trigger(mut db: Pager, name: str, sql: str) needs { std.sys.Fs } fai
     count_schema_change(mut db)?
 }
 
-priv fn make_team(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_team(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for sql in [
         "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT /* full */ NOT NULL, boss REFERENCES people(id), age INT CHECK (age > 0 AND 'age' <> people.name))", "CREATE TABLE pets(name, owner REFERENCES People)",
         "CREATE INDEX by_age ON people(age) WHERE name <> \"age\"", "CREATE VIEW old AS SELECT people.name, p.name AS age FROM people JOIN pets AS p ON owner = people.id WHERE age > 50",
@@ -20,7 +20,7 @@ priv fn make_team(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, R
 }
 
 test "RENAME TO changes the name in every text that means the table" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -37,7 +37,7 @@ test "RENAME TO changes the name in every text that means the table" {
 }
 
 test "RENAME COLUMN changes the name only where it means this column" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -56,7 +56,7 @@ test "RENAME COLUMN changes the name only where it means this column" {
 }
 
 test "a new name in quotes gets a space if other quotes follow" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TABLE t(a)", "CREATE VIEW v AS SELECT [a]\"b\",\"c\"'d'FROM t\"e\"", "INSERT INTO t VALUES (1)", "ALTER TABLE t RENAME TO u", "ALTER TABLE u RENAME a TO z"] { let _ = run(mut db, sql)? }
@@ -66,7 +66,7 @@ test "a new name in quotes gets a space if other quotes follow" {
 }
 
 test "a new column has its default in the old rows too" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -89,7 +89,7 @@ test "a new column has its default in the old rows too" {
 }
 
 test "DROP COLUMN takes the values out of the rows, and the rowids and indexes stay" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a, b, \"c c\" /* last */, d UNIQUE)")?
@@ -110,7 +110,7 @@ test "DROP COLUMN takes the values out of the rows, and the rowids and indexes s
 }
 
 test "DROP COLUMN keeps a column that something uses" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -128,7 +128,7 @@ test "DROP COLUMN keeps a column that something uses" {
 }
 
 test "rules come and go" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a INT, b, CONSTRAINT small CHECK (a < 100) CONSTRAINT one UNIQUE (b))")?
@@ -152,7 +152,7 @@ test "rules come and go" {
 }
 
 test "ALTER TABLE refuses other names and things" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -171,7 +171,7 @@ test "ALTER TABLE refuses other names and things" {
 }
 
 test "ALTER TABLE keeps enums and domains, and a new column can have such a type" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in [
@@ -189,7 +189,7 @@ test "ALTER TABLE keeps enums and domains, and a new column can have such a type
 }
 
 test "ALTER TABLE changes the triggers of sqlite3, and refuses what it cannot read" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -201,7 +201,7 @@ test "ALTER TABLE changes the triggers of sqlite3, and refuses what it cannot re
         assert text(mut db, "g")?.contains("UPDATE \"staff\" SET years = years + 1 WHERE \"staff\".id = ")
         assert why_not(mut db, "ALTER TABLE staff DROP years")?.contains("after drop column")
     }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_team(mut db)?
@@ -221,7 +221,7 @@ test "ALTER TABLE changes the triggers of sqlite3, and refuses what it cannot re
 }
 
 test "ROLLBACK takes an ALTER TABLE back, and the session sees each state at once" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         let _ = run(mut db, "CREATE TABLE t(a, b)")?

@@ -94,7 +94,7 @@ fn Bound.with_label(value: Bound) -> Bound {
 fn Planner.enum_arguments(mut p: Planner, function: Function, mut arguments: Vec<Bound>, expr: Expr) -> Option<EnumType> fails { Refused } {
     match function {
         .Coalesce | .Max | .Min | .Nullif => return p.same_type(mut arguments, expr)?,
-        .Concat | .ConcatWs | .Quote => for i in 0..arguments.len() { arguments[i] = arguments[i].with_label() },
+        .Concat | .ConcatWs | .Format | .Quote | .UnistrQuote => for i in 0..arguments.len() { arguments[i] = arguments[i].with_label() },
         _ => for argument in arguments { no_enum(argument, expr)? },
     }
     .None

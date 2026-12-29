@@ -6,12 +6,12 @@ namespace bqlite
 /// A session with what it keeps.
 priv struct Person { pager: Pager, known: Known }
 
-priv fn Person.run(mut person: Person, sql: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn Person.run(mut person: Person, sql: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     run_again(mut person.pager, mut person.known, sql, .Cheapest)?
 }
 
 /// Statements as one transaction. Returns why it fails, or an empty text.
-priv fn Person.commit(mut person: Person, statements: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Person.commit(mut person: Person, statements: [str]) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     try {
         person.pager.begin()?
         errdefer person.pager.rollback()
@@ -64,7 +64,7 @@ test "a transaction writes down the same reads if its session knows the tables a
     ]
     for (sql, wanted) in cases {
         for warm in [false, true] {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed } {
                 std.sys.Fs.make_dir_all("/data")?
                 create("/data", "a.db")?
                 let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -91,7 +91,7 @@ test "a transaction writes down the same reads if its session knows the tables a
 }
 
 test "a new table is a conflict also for a transaction that did not read the list again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let Two { database, a, b } = two_sessions()?
         defer database.close()
         let (first, second) = (Person { pager: move a, known: Known.new() }, Person { pager: move b, known: Known.new() })
@@ -109,7 +109,7 @@ test "a new table is a conflict also for a transaction that did not read the lis
 }
 
 test "a session sees at once what another one did to a type" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let Two { database, a, b } = two_sessions()?
         defer database.close()
         let (first, second) = (Person { pager: move a, known: Known.new() }, Person { pager: move b, known: Known.new() })
@@ -132,7 +132,7 @@ test "a session sees at once what another one did to a type" {
 }
 
 test "CURRENT_TIMESTAMP in a table is the time of each statement" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let db = Pager.open("/data/a.db")?
@@ -141,7 +141,7 @@ test "CURRENT_TIMESTAMP in a table is the time of each statement" {
         let known = Known.new()
         let _ = run_again(mut db, mut known, "CREATE TABLE log(x, at DEFAULT CURRENT_TIMESTAMP)", .Cheapest)?
         for i in 1i64..=3 {
-            match plan_statement(mut db, mut known, typed("INSERT INTO log(x) VALUES ($i)")?, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? {
+            match plan_statement(mut db, mut known, typed("INSERT INTO log(x) VALUES ($i)")?, std.time.Timestamp { ns: i * 1000000000 }, .Cheapest)? {
                 .Insert(insert) => { let _ = run_plain_insert(mut db, mut known, insert)? },
                 .Change(change) => { let _ = run_change(mut db, mut change, mut [])? },
                 _ => { assert false },
@@ -153,7 +153,7 @@ test "CURRENT_TIMESTAMP in a table is the time of each statement" {
         let _ = run_again(mut db, mut known, "INSERT INTO seen VALUES (1, 0), (2, 0), (3, 0)", .Cheapest)?
         for i in 1i64..=3 {
             let change = typed("UPDATE OR REPLACE seen SET at = NULL WHERE x = $i")?
-            let .Change(plan) = plan_statement(mut db, mut known, change, whole_second(std.time.Timestamp { ns: i * 1000000000 }), .Cheapest)? else { fail Refused { reason: "no change" } }
+            let .Change(plan) = plan_statement(mut db, mut known, change, std.time.Timestamp { ns: i * 1000000000 }, .Cheapest)? else { fail Refused { reason: "no change" } }
             let _ = run_change(mut db, mut plan, mut [])?
             known.keep(change.shape, .Change(plan))
         }
@@ -165,7 +165,7 @@ test "CURRENT_TIMESTAMP in a table is the time of each statement" {
 priv fn Person.keeps(person: Person, sql: str) -> bool fails { Refused } { typed(sql)?.shape is .Some(shape) && person.known.has_plan(shape) }
 
 test "these statements share a plan if only their literals differ, and no others do" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -215,7 +215,7 @@ test "these statements share a plan if only their literals differ, and no others
 }
 
 test "a statement that stops in the middle leaves nothing for the next one" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -228,7 +228,7 @@ test "a statement that stops in the middle leaves nothing for the next one" {
         let query = "SELECT id FROM t WHERE b = 7"
         assert person.keeps(query)?
         {
-            let .Print(plan) = plan_statement(mut person.pager, mut person.known, typed(query)?, whole_second(std.time.Timestamp { ns: 1 }), .Cheapest)? else { fail Refused { reason: "no query" } }
+            let .Print(plan) = plan_statement(mut person.pager, mut person.known, typed(query)?, std.time.Timestamp { ns: 1 }, .Cheapest)? else { fail Refused { reason: "no query" } }
             let row: Vec<Value> = []
             assert plan.next(mut row, mut person.pager)?
             assert row == [.Integer(1)]
@@ -244,7 +244,7 @@ test "a statement that stops in the middle leaves nothing for the next one" {
 }
 
 test "the plans that a session keeps have a limit, and hold no literals and no rows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -289,7 +289,7 @@ test "a plan that a session kept is the one that the statement would get alone, 
         "ANALYZE t", "UPDATE sqlite_stat1 SET stat = '1000000 900000' WHERE idx = 't_a'", "UPDATE sqlite_stat1 SET stat = '1000000 2' WHERE idx = 't_a'", "DROP INDEX t_a", "DELETE FROM sqlite_stat1", "CREATE INDEX t_b ON t(b) WHERE a = 1", "DROP INDEX t_b", "CREATE INDEX t_a ON t(a, b)",
     ]
     let (again, first, different): (u64, u64, u64) = (0, 0, 0)
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -324,7 +324,7 @@ test "a plan that a session kept is the one that the statement would get alone, 
                     known.refresh(mut person.pager)?
                     let .Some(statement) = parse(sql)? else { fail Refused { reason: "no statement" } }
                     known.catalog.read_statistics(mut person.pager, statement)?
-                    let now = whole_second(std.time.Timestamp { ns: 1 })
+                    let now = std.time.Timestamp { ns: 1 }
                     let alone = if statement is .Select(select) { facts(plan_select(known.catalog, select, now)?.top) } else { facts(plan_change(known.catalog, statement, now)?.source.top) }
                     if person.keeps(sql)? { again += 1 } else { first += 1 }
                     let work = plan_statement(mut person.pager, mut person.known, typed(sql)?, now, .Cheapest)?
@@ -360,7 +360,7 @@ test "an INSERT without a plan does the same as one with a plan" {
     let answers: Vec<Vec<str>> = []
     for last in ["1", one] {
         let lines: Vec<str> = []
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             std.sys.Fs.make_dir_all("/data")?
             create("/data", "a.db")?
             let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -380,7 +380,7 @@ test "an INSERT without a plan does the same as one with a plan" {
 }
 
 test "more tables than a session keeps ready work too" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }
@@ -393,7 +393,7 @@ test "more tables than a session keeps ready work too" {
 }
 
 test "a session estimates with the numbers of now and not with those of its last statement" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data")?
         create("/data", "a.db")?
         let person = Person { pager: Pager.open("/data/a.db")?, known: Known.new() }

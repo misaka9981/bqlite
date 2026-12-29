@@ -1,0 +1,82 @@
+namespace bqlite
+
+// The functions of mathematics. A value that is not a number gives NULL, and so does a result that does not exist, such as sqrt(-1).
+//
+// Computers do not agree about the last digit of a sine. SQLite asks the C library of the machine, and bqlite asks the one of Blood. So
+// here, and only here, a result can differ from SQLite in the last place.
+
+@derive(Copy, Eq)
+pub enum MathFunction { Acos, Acosh, Asin, Asinh, Atan, Atan2, Atanh, Ceil, Cos, Cosh, Degrees, Exp, Floor, Ln, Log, Log10, Log2, Mod, Pi, Pow, Radians, Sin, Sinh, Sqrt, Tan, Tanh, Trunc }
+
+const PI: f64 = 3.141592653589793
+
+fn compute(function: MathFunction, args: Vec<Value>) -> Value {
+    let numbers: Vec<f64> = []
+    for v in args {
+        let number = number_if_whole(v.clone())
+        if !(number is .Integer(_) | .Real(_)) { return .Null }
+        // An integer has no fraction to cut off, and as a real it could change.
+        if function is .Ceil | .Floor | .Trunc && number is .Integer(_) { return number }
+        numbers.push(real_of(number))
+    }
+    let x = if numbers.is_empty() { 0.0 } else { numbers[0] }
+    let result = match function {
+        .Acos => std.f64.acos(x),
+        .Acosh => acosh(x),
+        .Asin => std.f64.asin(x),
+        .Asinh => asinh(x),
+        .Atan => std.f64.atan(x),
+        .Atan2 => std.f64.atan2(x, numbers[1]),
+        .Atanh => atanh(x),
+        .Ceil => x.ceil(),
+        .Cos => std.f64.cos(x),
+        .Cosh => std.f64.cosh(x),
+        .Degrees => x * (180.0 / PI),
+        .Exp => std.f64.exp(x),
+        .Floor => x.floor(),
+        .Ln | .Log | .Log10 | .Log2 => {
+            if (numbers.view_of().any { n => n <= 0.0 }) { return .Null }
+            // With one argument, log is the logarithm to the base 10. With two, the base comes first.
+            if numbers.len() == 2 {
+                let base = std.f64.ln(x)
+                if base == 0.0 { return .Null }
+                std.f64.ln(numbers[1]) / base
+            } else if function == .Ln { std.f64.ln(x) } else if function == .Log2 { std.f64.log2(x) } else { std.f64.log10(x) }
+        }
+        .Mod => x % numbers[1],
+        .Pi => PI,
+        .Pow => std.f64.pow(x, numbers[1]),
+        .Radians => x * (PI / 180.0),
+        .Sin => std.f64.sin(x),
+        .Sinh => std.f64.sinh(x),
+        .Sqrt => std.f64.sqrt(x),
+        .Tan => std.f64.tan(x),
+        .Tanh => std.f64.tanh(x),
+        .Trunc => x.trunc(),
+    }
+    if result.is_nan() { .Null } else { .Real(result) }
+}
+
+// Blood has no inverse functions of cosh, sinh, and tanh. The formulas in books, such as ln(x + sqrt(x * x + 1)) for asinh, lose most
+// digits near 0, and x * x gets too large for large x. `log1p(y)` is ln(1 + y), without a loss for a small y.
+
+/// From here on, x * x + 1 and x * x - 1 are x * x for a real.
+const LARGE: f64 = 268435456.0
+
+fn asinh(x: f64) -> f64 {
+    let a = x.abs()
+    let result = if a > LARGE { std.f64.ln(a) + std.f64.ln(2.0) } else { std.f64.log1p(a + a * a / (1.0 + std.f64.sqrt(a * a + 1.0))) }
+    std.f64.copysign(result, x)
+}
+
+fn acosh(x: f64) -> f64 {
+    if x < 1.0 { return std.f64.NAN }
+    if x > LARGE { return std.f64.ln(x) + std.f64.ln(2.0) }
+    let over = x - 1.0
+    std.f64.log1p(over + std.f64.sqrt(2.0 * over + over * over))
+}
+
+fn atanh(x: f64) -> f64 {
+    let a = x.abs()
+    std.f64.copysign(0.5 * std.f64.log1p(2.0 * a / (1.0 - a)), x)
+}

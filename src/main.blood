@@ -166,7 +166,7 @@ fn open_database(path: str) -> Database needs { std.sys.Env } {
 }
 
 /// Runs SQL and dot commands until `.exit` or the end of the input. Returns the exit status.
-fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn run_shell(path: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     let typing = std.sys.Stdio.is_tty(0)
     if typing {
         // This says what the file is, and stops here if it is not a database.
@@ -197,7 +197,7 @@ const PARALLEL_BUSY_TIMEOUT: u64 = 5000
 
 /// Runs each file with SQL at the same time, in a session and a thread of its own. Then it prints what each one answered, in
 /// the order of the files, with the errors where they came. Returns the exit status: 1 if something failed.
-fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let database = open_database(path)
     defer database.close()
     database.busy_timeout = PARALLEL_BUSY_TIMEOUT
@@ -216,7 +216,7 @@ fn run_parallel(path: str, files: [str]) -> u8 needs { std.sys.Clock, std.sys.En
 }
 
 /// Runs a file with SQL as `shell PATH < FILE` does, in the session with this number.
-fn run_file(move database: Database, session: u64, file: str, joins: TestJoins) -> FileAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn run_file(move database: Database, session: u64, file: str, joins: TestJoins) -> FileAnswer needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let path = database.path.clone()
     let shell = try { Shell.open(move database, session, joins)? } catch {
         std.sys.IoError { kind, .. } => return FileAnswer { text: std.bytes.Bytes.from_vec(std.bytes.of_str("cannot read $path: $kind\n")), failed: true },
@@ -240,10 +240,11 @@ fn run_file(move database: Database, session: u64, file: str, joins: TestJoins) 
     FileAnswer { text: shell.kept.clone(), failed: shell.failed }
 }
 
-fn Shell.open(move database: Database, session: u64, joins: TestJoins) -> Shell needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Shell.open(move database: Database, session: u64, joins: TestJoins) -> Shell needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     errdefer database.close()
     let path = database.path.clone()
     let pager = database.open_session(session)?
+    pager.facts = new_facts()
     Shell {
         database: move database,
         session: Session { number: session, pager, begun: .None, known: Known.new() },
@@ -277,11 +278,18 @@ fn Session.close(move session: Session) needs { std.sys.Fs } {
 fn Session.in_transaction(session: Session) -> bool { session.begun.is_some() || session.pager.in_transaction() }
 
 /// The next statements belong to this session. If there is none with this number, this opens the file once more for it.
-fn Shell.go_to_session(mut shell: Shell, number: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Shell.go_to_session(mut shell: Shell, number: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     if number == shell.session.number { return }
     for i in 0..shell.others.len_linear() { if shell.others[i].number == number { std.mem.swap(mut shell.session, mut shell.others[i]); return } }
     let pager = shell.database.open_session(number)?
+    pager.facts = new_facts()
     shell.others.push_linear(std.mem.replace(mut shell.session, Session { number, pager, begun: .None, known: Known.new() }))
+}
+
+/// Each session gets other numbers from `random()`. Without the random bytes of the system, the time must do.
+fn new_facts() -> SessionFacts needs { std.sys.Clock, std.sys.Random } {
+    let seed = try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) } catch { std.os.Errno { .. } => std.sys.Clock.wall().ns.cast_unsigned() }
+    SessionFacts.new(seed)
 }
 
 /// One line for `.sessions`.
@@ -300,7 +308,7 @@ fn Session.description(session: Session) -> str {
 }
 
 /// Runs the lines that a person types, or those of a file that is the standard input.
-fn Shell.run_input(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn Shell.run_input(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     // Room for the longest row, with each byte as two hex digits.
     let input = std.io.StdinLineReader.new(std.io.Options.bounded(2 * LONGEST_RECORD + 1000000))
     let number: u64 = 0
@@ -321,7 +329,7 @@ fn Shell.run_input(mut shell: Shell) needs { std.sys.Clock, std.sys.Fs, std.sys.
 }
 
 /// Returns false if the line ends the shell.
-fn Shell.run_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn Shell.run_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try { shell.take_line(line)? } catch {
         std.sys.IoError { kind, .. } => { shell.report("cannot use ${shell.path}: $kind"); true }
         Refused { reason } => { shell.report(reason); true }
@@ -360,7 +368,7 @@ fn Shell.say_what_is_open(mut shell: Shell) needs { std.sys.Fs, std.sys.Stdio } 
 }
 
 /// Returns false if the line ends the shell.
-fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     if shell.waiting.is_empty() {
         // A comment between two statements does not start a new one.
         if next_token(line, 0).kind == .End { return true }
@@ -388,7 +396,7 @@ fn Shell.take_line(mut shell: Shell, line: str) -> bool needs { std.sys.Clock, s
 }
 
 /// Returns false for `.exit`.
-fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+fn Shell.run_dot_command(mut shell: Shell, command: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     if command == ".exit" || command == ".quit" { return false }
     if command.starts_with(".nullvalue ") {
         shell.null_text = std.text.trim(command[11..]).clone()
@@ -506,7 +514,7 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
     let failed: Option<str> = .None
     let planned = false
     try {
-        let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, whole_second(std.sys.Clock.wall()), shell.joins)?
+        let work = plan_statement(mut shell.session.pager, mut shell.session.known, typed, std.sys.Clock.wall(), shell.joins)?
         planned = true
         match move work {
             .Print(plan) => { shell.print_rows(mut plan)?; shell.session.known.keep(typed.shape, .Print(plan)) }
@@ -518,13 +526,19 @@ fn Shell.run_statement(mut shell: Shell, typed: Typed) needs { std.sys.Clock, st
             .Explain(text) => shell.print(text)?,
         }
         if alone { shell.session.pager.commit()? }
+        shell.session.pager.facts.finish_counting(true)
     } catch {
         Refused { reason } => {
+            shell.session.pager.facts.finish_counting(false)
             if alone && !shell.give_up() { return }
             if !planned { fail Refused { reason } }
             failed = .Some(reason)
         }
-        e => { if alone && !shell.give_up() { return }; fail e }
+        e => {
+            shell.session.pager.facts.finish_counting(false)
+            if alone && !shell.give_up() { return }
+            fail e
+        }
     }
     if failed is .Some(reason) { return shell.report(reason) }
     // The change is done. So if this fails, it must not look like an error of the statement, because that could run again.
@@ -564,8 +578,6 @@ fn Shell.run_journal_mode(mut shell: Shell, mode: Option<JournalMode>) needs { s
 /// A statement that is ready to run.
 enum Work { Print(Plan), Insert(PlainInsert), Change(ChangePlan), Explain(str) }
 
-/// CURRENT_TIMESTAMP has no fractions of a second.
-fn whole_second(t: std.time.Timestamp) -> std.time.DateTime { std.time.utc(std.time.Timestamp { ns: t.ns - t.ns % 1000000000 }) }
 
 /// A statement as somebody typed it.
 struct Typed {
@@ -583,7 +595,7 @@ fn Typed.only_reads(typed: Typed) -> bool {
     match typed.statement { .Some(statement) => statement is .Select(_) | .Explain(_) | .ExplainAnalyze(_), .None => typed.tokens[0].reads(typed.sql, "SELECT") }
 }
 
-fn plan_statement(mut pager: Pager, mut known: Known, typed: Typed, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn plan_statement(mut pager: Pager, mut known: Known, typed: Typed, now: std.time.Timestamp, joins: TestJoins) -> Work needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     known.refresh(mut pager)?
     if typed.statement is .Some(.Insert(insert)) && known.plain_insert(insert, now)? is .Some(plain) { return .Insert(plain) }
     if typed.shape is .Some(shape) && known.take(mut pager, shape)? is .Some(work) { return work }
@@ -596,7 +608,7 @@ fn plan_statement(mut pager: Pager, mut known: Known, typed: Typed, now: std.tim
 }
 
 /// `known` is right for this statement already.
-fn plan_parsed(mut pager: Pager, mut known: Known, statement: Statement, shape: Option<Shape>, now: std.time.DateTime, joins: TestJoins) -> Work needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn plan_parsed(mut pager: Pager, mut known: Known, statement: Statement, shape: Option<Shape>, now: std.time.Timestamp, joins: TestJoins) -> Work needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     known.catalog.joins = joins
     if (statement.reads_tables()) { known.catalog.read_statistics(mut pager, statement)? }
     if shape is .Some(found) && known.plan_for_all(statement, found, now) is .Some(work) { return work }
@@ -630,7 +642,7 @@ fn Statement.reads_tables(statement: Statement) -> bool {
 }
 
 /// Prints the rows while it reads them, so that a long table does not fill the memory.
-fn Shell.print_rows(mut shell: Shell, mut plan: Plan) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+fn Shell.print_rows(mut shell: Shell, mut plan: Plan) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let lines = std.bytes.Bytes.new()
     let row: Vec<Value> = []
     loop {

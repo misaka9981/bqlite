@@ -154,10 +154,10 @@ fn Planner.conditions_of(mut p: Planner, schema: Schema, as_sqlite3: bool) -> (V
 /// The WHERE of an index in the same way.
 fn Planner.condition_of(mut p: Planner, schema: Schema, where: Expr, as_sqlite3: bool) -> (Formula, Vec<(u64, i64)>) fails { Refused } {
     p.start_reading(as_sqlite3)
-    let now = std.mem.replace(mut p.now, .None)
+    let spot = std.mem.replace(mut p.spot, .Index)
     p.scopes[0].add_table(schema.name, schema)
     let formula = p.bind_truth(where)?.formula.clone()
-    p.now = now
+    p.spot = spot
     p.scopes = []
     (formula, p.numbers.clone())
 }

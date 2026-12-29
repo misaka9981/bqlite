@@ -1,7 +1,7 @@
 namespace bqlite
 
 test "a number without a label is an error that says where it is and how to repair it" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         for sql in ["CREATE TYPE size AS ENUM ('it''s', 'large')", "CREATE TABLE \"my shirts\"(\"the size\" size)", "INSERT INTO \"my shirts\" VALUES ('large'), ('large')"] { let _ = run(mut db, sql)? }
@@ -22,7 +22,7 @@ test "a number without a label is an error that says where it is and how to repa
 
 test "rows of bqlite_types without sense are refused, and not guessed" {
     for wrong in [(Value.Integer(3), Value.Text("b")), (.Integer(1), .Text("b")), (.Null, .Text("CREATE TABLE t(a)")), (.Text("2"), .Text("b")), (.Integer(2), .Null)] {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
             let db = new_database()?
             defer db.close()
             let _ = run(mut db, "CREATE TYPE size AS ENUM ('a')")?
@@ -32,7 +32,7 @@ test "rows of bqlite_types without sense are refused, and not guessed" {
         }
     }
     // A table of this name from somebody else.
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         db.start_writing()?

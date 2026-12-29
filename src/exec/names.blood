@@ -7,7 +7,9 @@ namespace bqlite
 //
 // - If the statement reads a table of WITH more than once, or says MATERIALIZED, the query runs once and its rows stay in memory.
 //   So nothing is computed twice. But a condition from outside cannot reach an index inside then, because each place has another
-//   one. SQLite decides in the same way. A view is planned again at each place, also as in SQLite.
+//   one. SQLite decides in the same way. A view is planned again at each place, also as in SQLite. One case shows how SQLite does
+//   this: a query that only picks rows and columns is planned again at each place, unless it says MATERIALIZED. This matters only if
+//   it calls `random()`, because then each place finds other numbers.
 // - A query of WITH that reads its own name is recursive. See recursion.blood.
 
 /// A table of a WITH that is open now.
@@ -98,8 +100,13 @@ fn Planner.read_name(mut p: Planner, i: u64, move name: str, can_miss: bool) -> 
     if !keeps && start.is_none() { return p.query_as(select, move name, given, words, can_miss)? }
     let top = p.scopes.len() - 1
     p.scopes[top].hidden = true
+    let (chances, queries) = (p.chances, p.queries.len())
     let query = if start is .Some(count) { p.recursion(i, count, [])? } else { p.query(select)? }
     p.scopes[top].hidden = false
+    if hint == .None && p.chances > chances && start.is_none() && select.is_simple() is .Some(simple) && simple.from.is_some() {
+        p.forget_queries(queries)
+        return p.query_as(select, move name, given, words, can_miss)?
+    }
     // If it uses a value of an outer row, its rows are others for each of these rows.
     if !keeps || !query.outer.is_empty() { return p.rows_as(move query, move name, given, words)? }
     let columns = columns_of(query.names, query.parts, 0)

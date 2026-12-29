@@ -1,7 +1,7 @@
 namespace bqlite
 
 /// Two small tables with values in common, and with NULLs.
-priv fn make_people_and_pets(mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn make_people_and_pets(mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for sql in [
         "CREATE TABLE people(id INTEGER PRIMARY KEY, city, name)", "INSERT INTO people VALUES (1, 'Oslo', 'Ann'), (2, 'Rome', 'Bob'), (3, NULL, 'Cy')",
         "CREATE TABLE pets(owner, city, pet)", "INSERT INTO pets VALUES (1, 'Oslo', 'cat'), (1, 'Rome', 'dog'), (NULL, NULL, 'fox'), (9, 'Bern', 'owl')",
@@ -9,7 +9,7 @@ priv fn make_people_and_pets(mut db: Pager) needs { std.sys.Fs } fails { std.sys
 }
 
 /// Runs each query after SELECT. Its rows stand in one text, with a space between them.
-priv fn check_queries(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn check_queries(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     for (query, wanted) in cases {
         let found = std.text.join(run(mut db, "SELECT $query")?, " ")
         if found != wanted { dbg("$query gives $found, not $wanted") }
@@ -18,7 +18,7 @@ priv fn check_queries(mut db: Pager, cases: Vec<(str, str)>) needs { std.sys.Fs 
 }
 
 test "each kind of join keeps the right rows" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_people_and_pets(mut db)?
@@ -40,7 +40,7 @@ test "each kind of join keeps the right rows" {
 }
 
 test "USING and NATURAL show a shared column once" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_people_and_pets(mut db)?
@@ -61,7 +61,7 @@ test "USING and NATURAL show a shared column once" {
 }
 
 test "a join on the rowid does not read the inner table again and again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_numbers(mut db)?
@@ -80,7 +80,7 @@ test "a join on the rowid does not read the inner table again and again" {
 }
 
 test "EXPLAIN shows where each condition of a join runs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = new_database()?
         defer db.close()
         make_people_and_pets(mut db)?

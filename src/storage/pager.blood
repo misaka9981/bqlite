@@ -78,6 +78,8 @@ pub linear struct Pager {
     /// The number of this session, and what it shares with the other sessions of the file.
     session: u64,
     common: Common,
+    /// What the functions about a session answer, such as `changes()`.
+    pub facts: SessionFacts,
     /// For how many milliseconds this session waits for a lock that somebody else holds. With 0, it is refused at once.
     pub busy_timeout: u64,
     /// What the last transaction did, for `.sessions` in the shell. With a log, `saw` is the last commit in its snapshot.
@@ -143,6 +145,7 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pag
         changes_before: 0,
         session,
         common: common.share(),
+        facts: SessionFacts.new(session),
         busy_timeout: 0,
         saw: .None,
         made: .None,
@@ -274,8 +277,11 @@ pub fn Pager.read_page(mut p: Pager, number: u32) -> std.bytes.Bytes needs { std
 fn Pager.tree_page(mut p: Pager, number: u32) -> view Page needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     p.has_read = true
     if p.changed.get_view(number) is .Some(page) && page.checked { return page }
-    let _ = p.changed.modify(number) { mut page => page.check()? }?
-    if p.changed.get_view(number) is .Some(page) { return page }
+    // Most pages are not changed. A search comes here for each entry that it looks at, so for them this asks only once more.
+    if p.changed.contains(number) {
+        let _ = p.changed.modify(number) { mut page => page.check()? }?
+        if p.changed.get_view(number) is .Some(page) { return page }
+    }
     let slot = p.cached(number)?
     p.cache.slots[slot].page.check()?
     p.cache.slots[slot].page

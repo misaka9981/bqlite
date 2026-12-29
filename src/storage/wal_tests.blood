@@ -16,7 +16,7 @@ priv enum Act {
     Reopen,
 }
 
-priv fn Act.run(act: Act, mut db: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn Act.run(act: Act, mut db: Pager) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     match act {
         .Commit => {
             db.begin()?
@@ -47,7 +47,7 @@ const SCHOOL_LOG: str = "/data/school.db-wal"
 
 /// The file before a story. Its number is 0.
 priv fn numbered_file(with_log: bool, page_size: u32) -> Vec<u8> {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/data") ?? ()
         try {
             // `create` makes only pages of 4096 bytes, so this writes the first page itself.
@@ -71,7 +71,7 @@ priv fn numbered_file(with_log: bool, page_size: u32) -> Vec<u8> {
 
 /// Which commit the database shows, or `None` for a mixture of several. It reads every byte of the texts, because
 /// a page can also be a mixture inside.
-priv fn number_shown(mut db: Pager) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn number_shown(mut db: Pager) -> Option<i64> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     db.begin()?
     defer db.rollback()
     let good_rows = "SELECT count(*) FROM rows WHERE length(x) = 5000 AND trim(x, 'x') = ''"
@@ -81,7 +81,7 @@ priv fn number_shown(mut db: Pager) -> Option<i64> needs { std.sys.Fs } fails { 
 }
 
 /// The number that the next program finds in the file.
-priv fn number_after_restart() -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn number_after_restart() -> Option<i64> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let db = Pager.open(SCHOOL)?
     defer db.close()
     number_shown(mut db)?
@@ -104,7 +104,7 @@ priv layer NoSync: std.sys.Fs needs { std.sys.Fs } {
 
 /// The start of every power loss test: the file is safe on the disk. With `left`, a killed program left a log with one
 /// commit, and nothing of it is safe yet.
-priv fn prepare(file: Vec<u8>, left: bool) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn prepare(file: Vec<u8>, left: bool) needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let _ = std.sim.Disk.run(.Reset)?
     put_back(file)?
     if left {
@@ -135,7 +135,7 @@ priv struct Ending { finished: i64, started: i64, all_done: bool }
 
 /// Plays a story until the write, sync, or removal number `step`. Then the power fails, and `seed` chooses what of the
 /// unsynced bytes and names reaches the disk.
-priv fn Story.play(story: Story, file: Vec<u8>, step: u64, seed: u64) -> Ending needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn Story.play(story: Story, file: Vec<u8>, step: u64, seed: u64) -> Ending needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     prepare(file, story.left)?
     let ending = Ending { finished: 0, started: if story.left { 1 } else { 0 }, all_done: true }
     let _ = std.sim.Disk.run(.Cut { at: step, before: false })?
@@ -155,7 +155,7 @@ priv fn Story.play(story: Story, file: Vec<u8>, step: u64, seed: u64) -> Ending 
 @derive(Copy)
 priv struct Damage { losses: u64, mixed: u64, gone: u64 }
 
-priv fn Story.lose_power(story: Story, first_step: u64, seeds: u64) -> Damage needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn Story.lose_power(story: Story, first_step: u64, seeds: u64) -> Damage needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let file = numbered_file(story.with_log, story.page_size)
     let damage = Damage { losses: 0, mixed: 0, gone: 0 }
     let step = first_step
@@ -178,7 +178,7 @@ priv fn Story.lose_power(story: Story, first_step: u64, seeds: u64) -> Damage ne
 
 test "with a log, a power loss never leaves a mixture of commits" {
     for story in stories() {
-        let damage = provide { std.sim.SimDisk, std.sys.SimFs } { story.lose_power(1, 16)? }
+        let damage = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { story.lose_power(1, 16)? }
         assert damage.losses > 300
         assert damage.mixed == 0
     }
@@ -186,13 +186,13 @@ test "with a log, a power loss never leaves a mixture of commits" {
 
 test "with a log, a finished commit survives a power loss" {
     for story in stories() {
-        let damage = provide { std.sim.SimDisk, std.sys.SimFs } { story.lose_power(1, 16)? }
+        let damage = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { story.lose_power(1, 16)? }
         assert damage.gone == 0
     }
 }
 
 /// Runs a program that is killed after these acts, so that its log stays. Returns how many frames of the log count.
-priv fn leave_log(acts: [Act]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn leave_log(acts: [Act]) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let db = Pager.open(SCHOOL)?
     defer db.kill()
     for act in acts { act.run(mut db)? }
@@ -203,20 +203,20 @@ priv fn leave_log(acts: [Act]) -> u64 needs { std.sys.Fs } fails { std.sys.IoErr
 // without the second one. Few of the seeds do this, and only while a log starts again.
 test "a new log that is only half on the disk does not bring an old commit back" {
     let story = Story { name: "small-pages", page_size: 512, acts: [.SmallCommit, .SmallCommit, .Checkpoint, .Commit] }
-    let damage = provide { std.sim.SimDisk, std.sys.SimFs } { story.lose_power(20, 256)? }
+    let damage = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { story.lose_power(20, 256)? }
     assert damage.mixed + damage.gone == 0
 }
 
 // All frames of a small commit can be there with a hole in one of the pages. Only the sums show it.
 test "a commit in the log with a hole in it does not count" {
     let story = Story { name: "hole", page_size: 512, acts: [.SmallCommit] }
-    let damage = provide { std.sim.SimDisk, std.sys.SimFs } { story.lose_power(1, 512)? }
+    let damage = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } { story.lose_power(1, 512)? }
     assert damage.mixed + damage.gone == 0
 }
 
 test "old frames behind the end of a new log do not count" {
     let file = numbered_file(true, 4096)
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(file)?
         let old_frames = leave_log([.Commit, .Commit, .Commit])?
         let new_frames = leave_log([.Checkpoint, .Commit])?
@@ -232,7 +232,7 @@ test "old frames behind the end of a new log do not count" {
 
 /// Commits with these faults after `acts`. Returns whether the commit failed. Then the old state must be there,
 /// for the same program, and for the next one after this one crashed.
-priv fn commit_fails(file: Vec<u8>, acts: [Act], faults: std.sim.SimFsFaults) -> bool needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn commit_fails(file: Vec<u8>, acts: [Act], faults: std.sim.SimFsFaults) -> bool needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     prepare(file, false)?
     let before: Option<i64> = .None
     {
@@ -255,7 +255,7 @@ priv fn commit_fails(file: Vec<u8>, acts: [Act], faults: std.sim.SimFsFaults) ->
 }
 
 /// The same program commits again after a failure.
-priv fn commit_after_failure(file: Vec<u8>, faults: std.sim.SimFsFaults) needs { std.sim.Disk, std.sys.Fs } fails { std.sys.IoError, Refused } {
+priv fn commit_after_failure(file: Vec<u8>, faults: std.sim.SimFsFaults) needs { std.sim.Disk, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     prepare(file, false)?
     let db = Pager.open(SCHOOL)?
     defer db.close()
@@ -270,7 +270,7 @@ priv fn commit_after_failure(file: Vec<u8>, faults: std.sim.SimFsFaults) needs {
 test "with a log, a commit that fails leaves the old state" {
     let file = numbered_file(true, 4096)
     let nothing: Vec<Act> = []
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         // The first commit of a log, a later one, and one that starts the log again.
         for acts in [nothing, [Act.Commit], [Act.Commit, .Commit, .Checkpoint]] {
             let errors: u64 = 0
@@ -289,7 +289,7 @@ test "with a log, a commit that fails leaves the old state" {
 
 test "a commit that makes the log long copies it into the file" {
     let file = numbered_file(true, 4096)
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(file)?
         let db = Pager.open(SCHOOL)?
         defer db.close()
@@ -308,7 +308,7 @@ test "a commit that makes the log long copies it into the file" {
 
 test "a new database does not get the log of a deleted one" {
     let file = numbered_file(true, 4096)
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
         for seed in 0..64 {
             prepare(file, false)?
             let _ = leave_log([.Commit])?
@@ -325,7 +325,7 @@ test "a new database does not get the log of a deleted one" {
 
 test "a log of a newer SQLite or of another database is refused" {
     let file = numbered_file(true, 4096)
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         put_back(file)?
         let _ = leave_log([.Commit])?
         let good = std.sys.Fs.read(SCHOOL_LOG)?
@@ -351,7 +351,7 @@ test "log images hold every kind of power loss" {
     for story in stories() {
         let file = numbered_file(story.with_log, story.page_size)
         let images: Vec<(Ending, Vec<(str, Vec<u8>)>)> = []
-        provide { std.sim.SimDisk, std.sys.SimFs } {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed } {
             let step: u64 = 1
             loop {
                 let ending = story.play(file, step, step)?

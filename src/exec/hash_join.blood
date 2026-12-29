@@ -57,7 +57,7 @@ struct Chain { first: u64, last: u64 }
 /// Behind the last row of a chain.
 const NO_ROW: u64 = std.u64.MAX
 
-fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let places = join.places
     let (kept, other, kept_at, other_at) = if join.keeps_left { (0u64, 1u64, places.left, places.right) } else { (1u64, 0u64, places.right, places.left) }
     let (all_kept, all_others) = if join.keeps_left { (join.all_left, join.all_right) } else { (join.all_right, join.all_left) }
@@ -129,7 +129,7 @@ fn next_hash_joined(join: HashJoin, first: u64, mut inputs: Vec<Operator>, mut s
 }
 
 /// Reads the kept input into memory, unless this happened before and nothing changed.
-fn HashJoin.prepare(join: HashJoin, mut input: Operator, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn HashJoin.prepare(join: HashJoin, mut input: Operator, mut state: State, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let is_right = false
     if state.table is .Some(table) {
         is_right = table.changes == pager.pages_changed
@@ -143,7 +143,7 @@ fn HashJoin.prepare(join: HashJoin, mut input: Operator, mut state: State, mut p
     state.partners = Vec.filled<bool>(if state.table is .Some(table) { table.next.len() } else { 0 }, false)
 }
 
-fn HashJoin.table_of(join: HashJoin, mut input: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> HashTable needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn HashJoin.table_of(join: HashJoin, mut input: Operator, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> HashTable needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let table = HashTable { rows: Blocks.new<Value>(0), next: [], chains: Map.new(), outer: [outer[at].clone() for at in join.outer], changes: pager.pages_changed }
     let first = input.first
     let row: Vec<Value> = []
@@ -165,7 +165,7 @@ fn HashJoin.table_of(join: HashJoin, mut input: Operator, mut pager: Pager, mut 
 }
 
 /// Makes `key` the same bytes for rows that are partners. Returns false if NULL means that the row has none.
-fn HashJoin.push_key(join: HashJoin, mut key: std.bytes.Bytes, of_left: bool, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn HashJoin.push_key(join: HashJoin, mut key: std.bytes.Bytes, of_left: bool, here: Here, mut pager: Pager, mut queries: Vec<Subquery>) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     key.clear()
     for part in join.keys {
         let v = part.rule.converted(if of_left { part.left.value(here, mut pager, mut queries)? } else { part.right.value(here, mut pager, mut queries)? })

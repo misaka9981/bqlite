@@ -1,0 +1,379 @@
+namespace bqlite
+
+// printf, which is also called format: `printf('%05d', 42)` is '00042'.
+//
+// The format is a text with fields. A field is `%`, then flags, a width, a precision, and at the end a letter for what to do with the
+// next argument. This is the printf of the language C, with some fields more that SQLite adds: %q and %Q write a text so that it can
+// stand in SQL. As in C, a text ends at its first zero byte.
+
+/// One field, without its letter.
+@derive(Copy)
+struct Field {
+    /// `-`: the spaces come after the value and not before it.
+    left: bool,
+    /// `+` or a space, which stands before a number that is not negative.
+    sign: Option<u8>,
+    /// `#`
+    other_form: bool,
+    /// `!`: count characters and not bytes, and give more digits.
+    more: bool,
+    /// `0`: fill up a number with zeros and not with spaces.
+    zeros: bool,
+    /// `,` between each three digits.
+    commas: bool,
+    width: i64,
+    precision: Option<i64>,
+}
+
+/// The arguments that no field took yet. If there are too few, a field gets NULL.
+@derive(Copy)
+struct Arguments { values: [Value], used: u64 }
+
+fn Arguments.next(mut arguments: Arguments) -> Value {
+    if arguments.used == arguments.values.len() { return .Null }
+    arguments.used += 1
+    arguments.values[arguments.used - 1].clone()
+}
+
+/// The next argument as a width. As in SQLite, it keeps only 32 bits.
+fn Arguments.next_size(mut arguments: Arguments) -> i64 {
+    let bits = integer_of(arguments.next()).cast_unsigned() & 0xFFFFFFFF
+    if bits > 0x7FFFFFFF { bits.to_i64() - 0x100000000 } else { bits.to_i64() }
+}
+
+/// The next argument as a text up to its first zero byte. NULL has none.
+fn Arguments.next_text(mut arguments: Arguments) -> Option<std.bytes.Bytes> {
+    let v = arguments.next()
+    if v is .Null { return .None }
+    .Some(text_up_to_zero(v))
+}
+
+/// As in C, a text ends at its first zero byte.
+fn text_up_to_zero(v: Value) -> std.bytes.Bytes {
+    let bytes = bytes_of(v)
+    if (bytes.view_of().find_index { b => b == 0 }) is .Some(end) { bytes.truncate(end) }
+    bytes
+}
+
+/// The functions printf and format. The first argument is the format.
+fn formatted(args: [Value]) -> Value fails { Refused } {
+    if args.is_empty() { return .Null }
+    let arguments = Arguments { values: args, used: 0 }
+    let .Some(format) = arguments.next_text() else { return .Null }
+    let out = std.bytes.Bytes.new()
+    push_formatted(mut out, format.view_of(), mut arguments)?
+    .Text(out.to_str() ?? fail Refused { reason: "the result of printf is not UTF-8, and bqlite does not support that. A precision counts bytes, and with ! it counts characters, as in '%!.1s'" })
+}
+
+fn push_formatted(mut out: std.bytes.Bytes, format: [u8], mut arguments: Arguments) fails { Refused } {
+    let at: u64 = 0
+    loop {
+        let next = at
+        while next < format.len() && format[next] != '%' { next += 1 }
+        out.push_bytes(format[at..next])
+        if next == format.len() { return }
+        if next + 1 == format.len() { out.push_byte('%'); return }
+        let (field, letter) = read_field(format, next + 1, mut arguments)
+        // A letter without a meaning ends the text, and so does a field without a letter.
+        if letter == format.len() || !field.push(mut out, format[letter], mut arguments)? { return }
+        at = letter + 1
+    }
+}
+
+/// Reads the field from position `from` on. Also returns the position of its letter.
+fn read_field(format: [u8], from: u64, mut arguments: Arguments) -> (Field, u64) {
+    let field = Field { left: false, sign: .None, other_form: false, more: false, zeros: false, commas: false, width: 0, precision: .None }
+    let at = from
+    while at < format.len() {
+        match format[at] {
+            '-' => field.left = true,
+            '+' | ' ' => field.sign = .Some(format[at]),
+            '#' => field.other_form = true,
+            '!' => field.more = true,
+            '0' => field.zeros = true,
+            ',' => field.commas = true,
+            _ => break,
+        }
+        at += 1
+    }
+    if byte_at(format, at) == '*' {
+        field.width = arguments.next_size()
+        if field.width < 0 { field.left = true }
+        field.width = size_without_sign(field.width) ?? 0
+        at += 1
+    } else if std.text.is_ascii_digit(byte_at(format, at)) {
+        let (width, end) = read_size(format, at)
+        field.width = width
+        at = end
+    }
+    if byte_at(format, at) == '.' {
+        at += 1
+        if byte_at(format, at) == '*' {
+            field.precision = size_without_sign(arguments.next_size())
+            at += 1
+        } else {
+            let (precision, end) = read_size(format, at)
+            field.precision = .Some(precision)
+            at = end
+        }
+    }
+    // In C, `l` and `ll` say how large the argument is. Here they mean nothing.
+    for _ in 0..2 { if byte_at(format, at) == 'l' { at += 1 } }
+    (field, at)
+}
+
+/// Without its sign, the smallest 32-bit integer does not fit in 32 bits.
+fn size_without_sign(n: i64) -> Option<i64> { if n == -0x80000000 { .None } else { .Some(n.abs()) } }
+
+/// Reads the digits of a width or a precision. As in SQLite, only its last 31 bits count.
+fn read_size(format: [u8], from: u64) -> (i64, u64) {
+    let n: u64 = 0
+    let at = from
+    while std.text.is_ascii_digit(byte_at(format, at)) { n = (n * 10 + (format[at] - '0').to_u64()) & 0xFFFFFFFF; at += 1 }
+    ((n & 0x7FFFFFFF).to_i64(), at)
+}
+
+/// Writes the value. Returns false if the letter has no meaning.
+fn Field.push(field: Field, mut out: std.bytes.Bytes, letter: u8, mut arguments: Arguments) -> bool fails { Refused } {
+    match letter {
+        'd' | 'i' | 'u' | 'r' | 'x' | 'X' | 'o' | 'p' => field.push_integer(mut out, letter, integer_of(arguments.next()))?,
+        'f' | 'e' | 'E' | 'g' | 'G' => field.push_real(mut out, letter, real_of(arguments.next()))?,
+        's' | 'z' => {
+            let text = arguments.next_text() ?? std.bytes.Bytes.new()
+            text.truncate(field.bytes_used(text.view_of()))
+            field.push_filled(mut out, text.view_of(), field.more)?
+        }
+        'c' => field.push_character(mut out, arguments.next_text())?,
+        'q' | 'Q' | 'w' => field.push_quoted(mut out, letter, arguments.next_text())?,
+        'j' | 'J' => field.push_json(mut out, letter == 'J', arguments.next_text())?,
+        '%' => field.push_filled(mut out, ['%'], false)?,
+        // In C, this tells how many bytes there are so far. Here it does nothing.
+        'n' => {}
+        _ => return false,
+    }
+    true
+}
+
+/// Fills up to the width with spaces. With `by_character`, the width counts characters.
+fn Field.push_filled(field: Field, mut out: std.bytes.Bytes, text: [u8], by_character: bool) fails { Refused } {
+    let missing = field.width - (if by_character { count_characters(text) } else { text.len() }).to_i64()
+    if !field.left { push_many(mut out, ' ', missing)? }
+    check_size(out.len() + text.len())?
+    out.push_bytes(text)
+    if field.left { push_many(mut out, ' ', missing)? }
+}
+
+/// Nothing if the count is negative.
+fn push_many(mut out: std.bytes.Bytes, byte: u8, count: i64) fails { Refused } {
+    if count <= 0 { return }
+    check_size(out.len() + count.to_u64())?
+    out.resize(out.len() + count.to_u64(), byte)
+}
+
+fn is_inside_character(b: u8) -> bool { b & 0xC0 == 0x80 }
+
+fn count_characters(text: [u8]) -> u64 {
+    let count: u64 = 0
+    for b in text { if !is_inside_character(b) { count += 1 } }
+    count
+}
+
+/// How many bytes of the text the precision takes.
+fn Field.bytes_used(field: Field, text: [u8]) -> u64 {
+    let .Some(precision) = field.precision else { return text.len() }
+    if !field.more { return std.num.min(precision.to_u64(), text.len()) }
+    let characters = precision
+    for i in 0..text.len() {
+        if is_inside_character(text[i]) { continue }
+        if characters == 0 { return i }
+        characters -= 1
+    }
+    text.len()
+}
+
+// --- Texts ---
+
+/// The first character of the text. The precision says how often.
+fn Field.push_character(field: Field, mut out: std.bytes.Bytes, text: Option<std.bytes.Bytes>) fails { Refused } {
+    // Without a character, this is a zero byte.
+    let character = text ?? std.bytes.Bytes.new()
+    if character.is_empty() { character.push_byte(0) }
+    let end: u64 = 1
+    while end < character.len() && is_inside_character(character.byte(end)) { end += 1 }
+    character.truncate(end)
+    let times = std.num.max(field.precision ?? 1, 1)
+    let missing = field.width - times
+    if !field.left { push_many(mut out, ' ', missing)? }
+    check_size(out.len() + times.to_u64() * character.len())?
+    if character.len() == 1 { push_many(mut out, character.byte(0), times)? } else { for _ in 0..times { out.push_bytes(character.view_of()) } }
+    if field.left { push_many(mut out, ' ', missing)? }
+}
+
+/// `%q` doubles each `'`, `%Q` also puts the text in quotes, and `%w` does the same as `%q` for `"`. With `#`, a control character gets the
+/// form that the function unistr reads.
+fn Field.push_quoted(field: Field, mut out: std.bytes.Bytes, letter: u8, given: Option<std.bytes.Bytes>) fails { Refused } {
+    let whole = letter == 'Q' && given.is_some()
+    let text = given ?? { let none = std.bytes.Bytes.new(); none.push_str(if letter == 'Q' { "NULL" } else { "(NULL)" }); none }
+    text.truncate(field.bytes_used(text.view_of()))
+    let escapes = field.other_form && letter != 'w' && (letter == 'q' || (text.view_of().any { b => b < 32 }))
+    let mark: u8 = if letter == 'w' { '"' } else { '\'' }
+    let quoted = std.bytes.Bytes.new()
+    if whole { quoted.push_str(if escapes { "unistr('" } else { "'" }) }
+    for b in text.view_of() {
+        if escapes && b < 32 { quoted.push_str("\\u00"); quoted.push_hex(b.to_u64(), 2, .Lower); continue }
+        quoted.push_byte(b)
+        if b == mark || escapes && b == '\\' { quoted.push_byte(b) }
+    }
+    if whole { quoted.push_str(if escapes { "')" } else { "'" }) }
+    field.push_filled(mut out, quoted.view_of(), field.more)?
+}
+
+/// A text of JSON. `whole` puts it in quotes and writes NULL as null.
+fn Field.push_json(field: Field, mut out: std.bytes.Bytes, whole: bool, given: Option<std.bytes.Bytes>) fails { Refused } {
+    let json = std.bytes.Bytes.new()
+    if given is .Some(text) {
+        if whole { json.push_byte('"') }
+        for b in text.view_of()[..field.bytes_used(text.view_of())] {
+            let short: Option<u8> = match b { 8 => .Some('b'), 9 => .Some('t'), 10 => .Some('n'), 12 => .Some('f'), 13 => .Some('r'), '"' | '\\' => .Some(b), _ => .None }
+            if short is .Some(c) { json.push_byte('\\'); json.push_byte(c) } else if b < 32 { json.push_str("\\u00"); json.push_hex(b.to_u64(), 2, .Lower) } else { json.push_byte(b) }
+        }
+        if whole { json.push_byte('"') }
+    } else if whole { json.push_str("null") }
+    field.push_filled(mut out, json.view_of(), field.more)?
+}
+
+// --- Numbers ---
+
+fn Field.push_integer(field: Field, mut out: std.bytes.Bytes, letter: u8, n: i64) fails { Refused } {
+    // Only these show a sign. The others show the 64 bits as a number without one.
+    let signed = letter is 'd' | 'i' | 'r'
+    let size = if signed { n.unsigned_abs() } else { n.cast_unsigned() }
+    let sign: Option<u8> = if !signed { .None } else if n < 0 { .Some('-') } else { field.sign }
+    let digits = std.bytes.Bytes.new()
+    match letter {
+        'x' => digits.push_hex(size, 1, .Lower),
+        'X' | 'p' => digits.push_hex(size, 1, .Upper),
+        'o' => {
+            let shift: u64 = 66
+            while shift > 0 { shift -= 3; let digit = size >> shift & 7; if digit > 0 || !digits.is_empty() || shift == 0 { digits.push_byte('0' + digit.to_u8()) } }
+        }
+        _ => digits.push_u64(size),
+    }
+    if letter == 'r' { digits.push_str(ordinal_ending(size)) }
+    // `#` puts something before a number that is not 0, so that it can be read back.
+    let before = if !field.other_form || n == 0 { "" } else { match letter { 'x' | 'p' => "0x", 'X' => "0X", 'o' => "0", _ => "" } }
+    let least = field.precision ?? 0
+    if field.zeros { least = std.num.max(least, field.width - before.len().to_i64() - (if sign.is_some() { 1 } else { 0 })) }
+
+    let text = std.bytes.Bytes.new()
+    text.push_str(before)
+    if sign is .Some(c) { text.push_byte(c) }
+    push_many(mut text, '0', least - digits.len().to_i64())?
+    text.push_bytes(digits.view_of())
+    if field.commas && letter is 'd' | 'i' | 'u' {
+        let first: u64 = if sign.is_some() { 1 } else { 0 }
+        check_size(text.len() + text.len() / 3)?
+        text = with_commas(text.view_of(), first)
+    }
+    field.push_filled(mut out, text.view_of(), false)?
+}
+
+/// 1st, 2nd, 3rd, 4th, but 11th, 12th, 13th.
+fn ordinal_ending(n: u64) -> str {
+    if n / 10 % 10 == 1 { return "th" }
+    match n % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" }
+}
+
+/// Puts a comma between each three digits. The digits start at position `first`, and nothing stands after them.
+fn with_commas(text: [u8], first: u64) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        if i > first && (text.len() - i) % 3 == 0 { result.push_byte(',') }
+        result.push_byte(text[i])
+    }
+    result
+}
+
+/// More digits after the point are cut off, as in SQLite.
+const MOST_PRECISION: i64 = 100000000
+
+/// `%f` is 12.500000, `%e` is 1.250000e+01, and `%g` is the shorter one of both without zeros at the end.
+fn Field.push_real(field: Field, mut out: std.bytes.Bytes, letter: u8, r: f64) fails { Refused } {
+    let precision = std.num.min(field.precision ?? 6, MOST_PRECISION)
+    let shortest = letter is 'g' | 'G'
+    if shortest { precision = std.num.max(precision, 1) }
+    let is_zero = false
+    // How many digits to keep. For `%f`, this depends on where the point is.
+    let wanted: Option<i64> = if letter == 'f' { .None } else { .Some(if shortest { precision } else { precision + 1 }) }
+    let digits = if r.is_infinite() {
+        // Zeros cannot stand before the word Inf. As in SQLite, a number that is too large for a real stands for it then.
+        if !field.zeros {
+            let text = std.bytes.Bytes.new()
+            if r < 0.0 { text.push_byte('-') } else if field.sign is .Some(c) { text.push_byte(c) }
+            text.push_str("Inf")
+            return field.push_filled(mut out, text.view_of(), false)?
+        }
+        Digits { digits: [9], point: 1000 }
+    } else { shown_digits(r.abs(), wanted, precision, if field.more { 20 } else { 16 }) }
+    let first_digit = digits.point - 1
+    let with_exponent = letter is 'e' | 'E' || shortest && (first_digit < -4 || first_digit > precision - 1)
+    // `%g` counts all digits, and from here on the precision counts those after the point.
+    if shortest { precision -= if with_exponent { 1 } else { digits.point } }
+    is_zero = digits.point + precision <= 0
+
+    let number = std.bytes.Bytes.new()
+    // `%#f` shows no minus before 0.00.
+    let sign: Option<u8> = if r < 0.0 { if field.other_form && field.sign.is_none() && letter == 'f' && is_zero { .None } else { .Some('-') } } else { field.sign }
+    if sign is .Some(c) { number.push_byte(c) }
+    let start = number.len()
+
+    // The digits before the point, and the position of the first digit after it.
+    let before = if with_exponent { 1 } else { digits.point }
+    if before <= 0 { number.push_byte('0') }
+    for i in 0..std.num.max(before, 0) { number.push_byte(digits.at(i)) }
+    if field.commas && !with_exponent { number = with_commas(number.view_of(), start) }
+    if precision > 0 || field.other_form || field.more { number.push_byte('.') }
+    let cuts_zeros = if shortest { !field.other_form } else { field.more }
+    let shown = if cuts_zeros { std.num.min(precision, std.num.max(digits.digits.len().to_i64() - before, 0)) } else { precision }
+    let known = std.num.min(shown, 1100)
+    for i in 0..known { number.push_byte(digits.at(before + i)) }
+    push_many(mut number, '0', shown - known)?
+    if cuts_zeros && (precision > 0 || field.other_form || field.more) {
+        while number.byte(number.len() - 1) == '0' { number.truncate(number.len() - 1) }
+        if number.byte(number.len() - 1) == '.' { if field.more { number.push_byte('0') } else { number.truncate(number.len() - 1) } }
+    }
+    if with_exponent {
+        number.push_byte(if letter is 'E' | 'G' { 'E' } else { 'e' })
+        number.push_byte(if first_digit < 0 { '-' } else { '+' })
+        if first_digit.abs() < 10 { number.push_byte('0') }
+        number.push_i64(first_digit.abs())
+    }
+    let missing = field.width - number.len().to_i64()
+    if !field.zeros || field.left || missing <= 0 { return field.push_filled(mut out, number.view_of(), false)? }
+    // The zeros stand between the sign and the digits.
+    out.push_bytes(number.view_of()[..start])
+    push_many(mut out, '0', missing)?
+    check_size(out.len() + number.len())?
+    out.push_bytes(number.view_of()[start..])
+}
+
+/// The digit at this position as a character. Before and behind the known ones, all are 0.
+fn Digits.at(d: Digits, i: i64) -> u8 { if i >= 0 && i < d.digits.len().to_i64() { '0' + d.digits[i.to_u64()] } else { '0' } }
+
+/// The digits of a real that is not negative, rounded to `wanted` digits, or without that to `precision` digits after the point. More than
+/// `most` are never right, so SQLite does not show them.
+fn shown_digits(r: f64, wanted: Option<i64>, precision: i64, most: i64) -> Digits {
+    if r == 0.0 { return Digits { digits: [0], point: 1 } }
+    // SQLite computes only as many digits as it needs, and that can change the last one.
+    let digits = Digits.first(r, if wanted is .Some(n) && n < 16 { n + 3 } else { 18 })
+    let count = wanted ?? digits.point + precision
+    // All digits that would show are zeros.
+    if count < 0 || count == 0 && digits.digits[0] < 5 { return digits }
+    let size = digits.digits.len().to_i64()
+    if count < size || size > most {
+        count = std.num.min(count, most)
+        digits.round(if count == 17 { digits.enough(r) } else { count.to_u64() })
+    }
+    digits.round(digits.digits.len())
+    digits
+}

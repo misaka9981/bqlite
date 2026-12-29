@@ -26,7 +26,7 @@ struct IndexScan {
 
 /// Puts the next row into `row`, with the rowid after the last column. Only the values that the query uses are filled in, and the others
 /// are `Unread`. Returns false after the last row.
-fn next_scanned(table: Table, access: Access, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn next_scanned(table: Table, access: Access, mut state: State, mut row: Vec<Value>, mut pager: Pager, mut queries: Vec<Subquery>, outer: [Value]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let width = table.schema.columns.len() + 1
     // The steps above can have put more values behind the row, or they kept the last one.
     row.truncate(width)
@@ -80,7 +80,7 @@ fn Index.fill_row(index: Index, schema: Schema, move entry: Vec<Value>, mut row:
 
 // --- In a table ---
 
-fn table_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> TableScan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn table_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> TableScan needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let ranges = access.rowid_ranges(outer, mut pager, mut queries)?
     if access.direction == .Forward { ranges.reverse() }
     TableScan { ranges, rows: [] }
@@ -106,7 +106,7 @@ fn TableScan.next(mut scan: TableScan, table: Table, access: Access, mut row: Ve
 
 // --- In an index ---
 
-fn index_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> IndexScan needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn index_scan(access: Access, outer: [Value], mut pager: Pager, mut queries: Vec<Subquery>) -> IndexScan needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let scan = IndexScan { values: [], low: .None, high: .None, searches: 1, started: 0, cursor: .None }
     for i in 0..access.equal.len() {
         let part = access.parts[i].part
@@ -168,7 +168,7 @@ fn IndexScan.key(scan: IndexScan, n: u64) -> Vec<Value> {
 // --- EXPLAIN ---
 
 /// What the scan reads.
-fn Access.description(access: Access, mut pager: Pager, mut queries: Vec<Subquery>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Access.description(access: Access, mut pager: Pager, mut queries: Vec<Subquery>) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let texts: Vec<str> = []
     let limits = access.equal.clone()
     for limit in access.range { limits.push(limit.clone()) }

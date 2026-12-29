@@ -111,7 +111,7 @@ fn Schema.excluded(schema: Schema, row: Row, given: Vec<Value>) -> Vec<Value> {
 }
 
 /// Does the DO UPDATE number `number` for the row that has the key.
-fn ChangePlan.update_instead(mut change: ChangePlan, mut pager: Pager, number: u64, rowid: i64, excluded: Vec<Value>) -> Outcome needs { std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
+fn ChangePlan.update_instead(mut change: ChangePlan, mut pager: Pager, number: u64, rowid: i64, excluded: Vec<Value>) -> Outcome needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused, Broken } requires pager.lock == .Reserved {
     let old = change.writer.tables[0].row_with_key(mut pager, rowid)?
     let update = change.writer.upsert.updates[number]
     if update.where is .Some(condition) {
