@@ -28,7 +28,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 16.
+Done: blocks 1 to 16. Block 17 is next.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -1080,3 +1080,43 @@ archive/000004.db     commit 1201, because it could not go on: commits can be mi
 - **An old bug came out here:** the last record of a `.log` was not synced before the next file named it as the end. After a power loss, that looked like damage.
 - **Measured** with a database of 40 MB: a copy takes 0.07 to 0.14 seconds. Writers do not wait for it: the longest commit took 37 ms during the copies, and 47 ms at other times.
 - **Not covered:** while a copy is made, new commits are only in the database. If the clock was ahead and is then corrected, commits with a time in the future stay until that time is over.
+
+## Block 17: changes and jobs
+
+Goal: a program can react to a change without asking all the time, and work that must happen later is kept in the database, next to its data.
+
+```text
+bqlite watch shop.db orders          prints each row of orders that a commit inserts, updates, or deletes, whoever made the commit
+bqlite jobs work shop.db mail ./send-mail      runs ./send-mail for each job of the queue "mail"
+```
+
+| Part | What it adds |
+|---|---|
+| 17a | `watch`: the changed rows of each commit |
+| 17b | `jobs`: a queue in an ordinary table, with retries, and exactly once for work inside the database |
+
+- **The log already says what changed**, as pages. `watch` compares the table before and after a commit, and reads only the pages that the commit wrote. So it needs no trigger, writers do nothing extra, and it also sees the commits of `sqlite3`.
+- **A change is a hint, and the table is the truth.** What happens while nobody watches is not reported later.
+- **The queue is a plain table.** `sqlite3` can read it, and a job can be added in the same transaction as the data that it belongs to.
+
+### 17a: which rows a commit changed
+
+```text
+before:   root - 4 5 6 7        after:   root - 4 5 9 6 7        the commit wrote root, 5, and 9
+                                                                 so 4, 6, and 7 are the same, and nobody reads them
+```
+
+| File | Owns |
+|---|---|
+| `src/watch/commits.blood` | Which commits are new in the log, and going from one to the next |
+| `src/watch/compare.blood` | Two trees side by side: the rows that differ |
+| `src/watch/long_rows.blood` | Long values that changed without a change of their row |
+| `src/watch/watcher.blood` | One look after the other, and tables that come, change, and go |
+| `src/watch/lines.blood`, `commands.blood` | What the user sees |
+
+- **Hand over hand.** The watcher always holds the state that it reported last. It begins to read the new state before it lets go of the old one. So nobody can start the log again between the two, and no commit is missed.
+- **Two readers walk the two trees from left to right.** If both stand in front of the same page, and the commit did not write it, both step over it. The other rows are compared by their rowid. Each side has one leaf page in memory. A row that only moved to another page has the same bytes, so `VACUUM` has no lines.
+- **A long value can change without its row.** sqlite3 writes a value of the same length into the same overflow pages. When that happens for the first time in a table, the watcher finds out once which row has which overflow page.
+- **The watcher must not keep the log.** sqlite3 copies the log only up to the oldest reader, and the watcher is one commit behind at that moment. So if the log is long, the watcher copies the rest itself.
+- **Measured:** a line comes about 70 ms after the commit, and 115 ms at most. In a table with 1,000,000 rows, a commit of one row costs 1 ms of CPU. To read the whole table takes 78 ms.
+- **Not covered:** next to eight sessions that never pause, the log grew to 77 to 91 MB, and not to 5. An archiver has the same effect. Next to a sqlite3 that never pauses, it grows until it does.

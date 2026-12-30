@@ -502,6 +502,8 @@ fn Archiver.restart_alone(mut a: Archiver, now: Snapshot) -> bool needs { std.sy
     // Now the file has everything. So whoever begins to read needs no other mark than this one.
     a.db.wal.index()?.unlock(READ_LOCKS, 1)
     if a.db.wal.index()?.copied()? < now.frames { return false }
+    // A reader who follows the log, such as `bqlite watch`, can only leave it after that. The sync of the file can have taken all the time.
+    patience = Patience.new(WAIT_FOR_LAST_READERS)
     while !a.db.wal.index()?.lock(READ_LOCKS + 1, MARK_COUNT - 1)? { if !patience.pause() { return false } }
     let salts = now.salts.next(mut a.db.facts.random)
     // The archive must know the next log before there is one.

@@ -1,0 +1,165 @@
+namespace bqlite
+
+// What `bqlite watch` prints: a line for each change.
+//
+//   12:00:03.120Z  #1   orders     insert 3  item='tea', n=2
+//   12:00:03.120Z  #1   orders     update 2  n=1 -> 5
+//   12:00:07.480Z  #2   customers  delete 9  name='Ann'
+//
+// The number behind # is the commit. Values are SQL, and long ones are cut. With --json, a line has everything:
+//
+//   {"time":"2026-12-30T12:00:03.120Z","commit":1,"table":"orders","change":"update","rowid":2,"old":{"id":2,"n":1},"new":{"id":2,"n":5}}
+
+struct WatchLines {
+    json: bool,
+    /// How wide the longest name of a table is.
+    width: u64,
+    /// When this program saw the commit, and its number.
+    time: str,
+    commit: u64,
+    /// How many lines this commit has so far.
+    count: u64,
+    text: std.bytes.Bytes,
+    /// Whether nobody reads the output any more.
+    closed: bool,
+}
+
+/// The lines of a commit are written together, but a large commit in several parts.
+const MOST_WAITING_TEXT: u64 = 65536
+/// A longer value is cut. The text of a value can be a little longer because of its quotes.
+const LONGEST_SHOWN: u64 = 60
+const WIDEST_TABLE: u64 = 30
+
+fn WatchLines.new(json: bool) -> WatchLines { WatchLines { json, width: 0, time: "", commit: 0, count: 0, text: std.bytes.Bytes.new(), closed: false } }
+
+/// The next lines belong to a new commit.
+fn WatchLines.begin_commit(mut l: WatchLines) needs { std.sys.Clock } {
+    let time = time_text(milliseconds_of(std.sys.Clock.wall()))
+    l.time = if l.json { time.replace(" ", "T") } else { time[time.find(" ") ?? 0..].clone() }
+    if !l.json { l.time = std.text.trim(l.time) }
+    l.commit += 1
+    l.count = 0
+}
+
+/// Writes what is waiting. A closed pipe is no error: whoever read the lines has enough.
+fn WatchLines.flush(mut l: WatchLines) needs { std.sys.Stdio } fails { Refused } {
+    if l.text.is_empty() || l.closed { return }
+    try { std.sys.Stdio.write_out(l.text)? } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => l.closed = true,
+        std.sys.IoError { kind, .. } => fail Refused { reason: "cannot write the output: $kind" },
+    }
+    l.text.clear()
+}
+
+/// The start of a line, up to the kind of change.
+fn WatchLines.start(mut l: WatchLines, table: str, change: str) {
+    l.count += 1
+    if !l.json {
+        let name = one_line(sql_name(table))
+        l.text.push_str("${l.time}  #${l.commit}")
+        push_spaces(mut l.text, if l.commit < 10 { 3 } else { 2 })
+        l.text.push_str(name)
+        push_spaces(mut l.text, l.width - std.num.min(l.width, name_width(name, 1)))
+        return l.text.push_str("  $change")
+    }
+    l.text.push_str("{\"time\":\"${l.time}\",\"commit\":${l.commit},\"table\":")
+    push_json(mut l.text, table)
+    l.text.push_str(",\"change\":\"$change\"")
+}
+
+fn WatchLines.end(mut l: WatchLines) needs { std.sys.Stdio } fails { Refused } {
+    l.text.push_str(if l.json { "}\n" } else { "\n" })
+    if l.text.len() >= MOST_WAITING_TEXT { l.flush()? }
+}
+
+/// A table was made, changed, or removed. `old_name` is another name than now, and `written_again` counts rows without lines of their own.
+fn WatchLines.table(mut l: WatchLines, name: str, change: str, sql: str, old_name: str, written_again: u64) needs { std.sys.Stdio } fails { Refused } {
+    l.start(name, change)
+    if l.json {
+        if !sql.is_empty() { l.text.push_str(",\"sql\":"); push_json(mut l.text, sql) }
+        if old_name != name { l.text.push_str(",\"old_table\":"); push_json(mut l.text, old_name) }
+        if written_again > 0 { l.text.push_str(",\"rows_written_again\":$written_again") }
+    } else {
+        if !sql.is_empty() { l.text.push_str("  ${one_line(sql)}") }
+        if old_name != name { l.text.push_str("  (its name was ${one_line(sql_name(old_name))})") }
+        if written_again > 0 { l.text.push_str("  (${if written_again == 1 { "its only row was" } else { "all $written_again rows were" }} written again)") }
+    }
+    l.end()?
+}
+
+/// The columns with their values. The rowid is in the line already, so a person does not see it twice.
+fn WatchLines.insert_or_delete(mut l: WatchLines, schema: Schema, rowid: i64, row: Vec<Value>, inserted: bool) needs { std.sys.Stdio } fails { Refused } {
+    l.start(schema.name, if inserted { "insert" } else { "delete" })
+    if l.json {
+        l.text.push_str(",\"rowid\":$rowid")
+        l.push_object(if inserted { "new" } else { "old" }, schema, row)
+    } else {
+        l.push_rowid(rowid)
+        let first = true
+        for i in 0..row.len() {
+            if schema.rowid_column == .Some(i) { continue }
+            l.text.push_str("${if first { "" } else { ", " }}${one_line(sql_name(schema.columns[i].name))}=")
+            push_short(mut l.text, row[i])
+            first = false
+        }
+    }
+    l.end()?
+}
+
+/// `before` is the old row with the columns of the new one.
+fn WatchLines.update(mut l: WatchLines, rowid: i64, old_schema: Schema, old: Vec<Value>, before: Vec<Value>, schema: Schema, new: Vec<Value>) needs { std.sys.Stdio } fails { Refused } {
+    l.start(schema.name, "update")
+    if l.json {
+        l.text.push_str(",\"rowid\":$rowid")
+        l.push_object("old", old_schema, old)
+        l.push_object("new", schema, new)
+    } else {
+        l.push_rowid(rowid)
+        let first = true
+        for i in 0..new.len() {
+            if before[i] == new[i] { continue }
+            l.text.push_str("${if first { "" } else { ", " }}${one_line(sql_name(schema.columns[i].name))}=")
+            push_short(mut l.text, before[i])
+            l.text.push_str(" -> ")
+            push_short(mut l.text, new[i])
+            first = false
+        }
+    }
+    l.end()?
+}
+
+fn WatchLines.push_rowid(mut l: WatchLines, rowid: i64) { l.text.push_str(" $rowid  ") }
+
+fn WatchLines.push_object(mut l: WatchLines, key: str, schema: Schema, row: Vec<Value>) {
+    l.text.push_str(",\"$key\":{")
+    for i in 0..row.len() {
+        if i > 0 { l.text.push_byte(',') }
+        push_json(mut l.text, schema.columns[i].name)
+        l.text.push_byte(':')
+        match row[i] {
+            // Unlike the mode json of the shell, this keeps a text behind a zero byte, and infinity is a number that JSON can have.
+            .Text(text) => push_json(mut l.text, text),
+            .Real(r) if r == std.f64.INFINITY || r == -std.f64.INFINITY => l.text.push_str("${row[i]}"),
+            _ => Format.new(.Json).push_value(mut l.text, row[i]),
+        }
+    }
+    l.text.push_byte('}')
+}
+
+/// The value as SQL. Of a long one, only the start and the length.
+fn push_short(mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        .Text(text) => {
+            push_sql_text(mut out, text[..text.floor_char_boundary(std.num.min(text.len(), LONGEST_SHOWN))])
+            if text.len() > LONGEST_SHOWN { out.push_str("... (${text.len()} bytes)") }
+        }
+        .Blob(bytes) => {
+            push_blob(mut out, bytes.view_of()[..std.num.min(bytes.len(), LONGEST_SHOWN / 2)])
+            if bytes.len() > LONGEST_SHOWN / 2 { out.push_str("... (${bytes.len()} bytes)") }
+        }
+        _ => out.push_str("$value"),
+    }
+}
+
+/// The text without line breaks and other control characters.
+fn one_line(text: str) -> str { text_from([if letter < 32 || letter == 127 { 32 } else { letter } for letter in characters(text)]) }

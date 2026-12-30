@@ -1,0 +1,181 @@
+namespace bqlite
+
+// Which rows of a table did a commit change? The table is a tree of pages before the commit, and another one after it. Most pages are in both:
+//
+//   before:   root ─ 4 5 6 7        after:   root ─ 4 5 9 6 7        the commit wrote root, 5, and 9
+//
+// Two readers go through the trees from left to right, side by side. If both stand in front of the same page, and the commit did not write
+// it, both step over it. So nobody reads the pages 4, 6, and 7. The rows of the other pages are compared by their rowid:
+//
+//   only before  deleted          only after  inserted          in both, with other bytes  updated
+//
+// A row that only moved to another page has the same bytes, so it is no change. Each side has at most one leaf page in memory.
+
+/// One row that a commit changed, as the bytes of its records.
+struct RowDifference { rowid: i64, old: Option<std.bytes.Bytes>, new: Option<std.bytes.Bytes> }
+
+/// A reader of one of the two trees.
+struct TreeSide {
+    /// The interior pages above `head`.
+    way: Way,
+    /// The page in front of which this side stands. Nobody opened it yet. `None` behind the last one.
+    head: Option<Step>,
+    /// How many levels are below the root. All leaf pages are on the lowest one.
+    height: u64,
+    /// The leaf page that was opened last, and its first row that was not compared yet.
+    leaf: Option<Page>,
+    at: u64,
+}
+
+/// `None` is a table that does not exist on this side.
+fn TreeSide.new(mut p: Pager, tree: Option<Tree>) -> TreeSide needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let side = TreeSide { way: Way { steps: [], pages: [] }, head: .None, height: 0, leaf: .None, at: 0 }
+    let .Some(table) = tree else { return side }
+    let first = Way.new(mut p, [open_root(mut p, table.root, false)?])?
+    first.go_down(mut p, .Forward)?
+    side.height = first.steps.len() - 1
+    side.head = .Some(Step { number: table.root, at: 0, min: std.i64.MIN, max: std.i64.MAX })
+    side
+}
+
+/// How many levels are below the head. A leaf page has none.
+fn TreeSide.head_height(side: TreeSide) -> u64 { if side.head.is_some() { side.height - side.way.steps.len() } else { 0 } }
+
+/// The next row of the open leaf page.
+fn TreeSide.cell(side: TreeSide) -> Option<Cell> fails { Refused } {
+    let .Some(leaf) = side.leaf else { return .None }
+    if side.at < leaf.len() { .Some(leaf.cell(side.at)?) } else { .None }
+}
+
+/// Whether no page from the head on can have this row.
+fn TreeSide.is_past(side: TreeSide, rowid: i64) -> bool { if side.head is .Some(head) { head.min > rowid } else { true } }
+
+/// Opens the head. A leaf page gives its rows, and the head moves on. Below an interior page, the head is its first child.
+fn TreeSide.open(mut side: TreeSide, mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(head) = side.head else { return }
+    let leaf = side.head_height() == 0
+    let step = open_page(mut p, side.way.steps, head, false)?
+    let page = p.tree_page(step.number)?.to_owned()
+    if page.is_leaf() != leaf { fail damaged("the leaf pages of a table are not all on one level") }
+    if leaf {
+        side.leaf = .Some(page)
+        side.at = 0
+        return side.step_over(p)?
+    }
+    side.head = .Some(p.child_of(step, page, 0)?)
+    side.way.steps.push(step)
+    side.way.pages.push(page)
+}
+
+/// Moves the head behind its page, without reading the page.
+fn TreeSide.step_over(mut side: TreeSide, p: Pager) fails { Refused } {
+    side.head = .None
+    while !side.way.steps.is_empty() {
+        let last = side.way.steps.len() - 1
+        if side.way.steps[last].at < side.way.pages[last].len() {
+            side.way.steps[last].at += 1
+            side.head = .Some(p.child_of(side.way.steps[last], side.way.pages[last], side.way.steps[last].at)?)
+            return
+        }
+        side.way.go_up()
+    }
+}
+
+/// Goes through the rows of a table that a commit changed, in the order of their rowids.
+struct Comparison {
+    old: TreeSide,
+    new: TreeSide,
+    /// Whether the table still has a row as it was.
+    kept: bool,
+}
+
+/// `before` reads the state before the commit, and `after` the one after it.
+fn Comparison.new(mut before: Pager, old: Option<Tree>, mut after: Pager, new: Option<Tree>) -> Comparison needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    Comparison { old: TreeSide.new(mut before, old)?, new: TreeSide.new(mut after, new)?, kept: false }
+}
+
+/// The next changed row, or `None` after the last one. `written` has the pages that the commit wrote.
+fn Comparison.next(mut c: Comparison, mut before: Pager, mut after: Pager, written: Set<u32>, mut long: LongRows) -> Option<RowDifference> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        let (old, new) = (c.old.cell()?, c.new.cell()?)
+        if old is .Some(x) && new is .Some(y) && x.rowid == y.rowid {
+            let found = c.compare_row(mut before, x, mut after, y, written, mut long)?
+            c.old.at += 1
+            c.new.at += 1
+            if found.is_some() { return found }
+            c.kept = true
+            continue
+        }
+        if old is .Some(x) && (if new is .Some(y) { x.rowid < y.rowid } else { c.new.is_past(x.rowid) }) {
+            let (record, pages) = c.old.read_row(mut before, x)?
+            c.old.at += 1
+            long.move_row(x.rowid, pages, [])
+            return .Some(RowDifference { rowid: x.rowid, old: .Some(record), new: .None })
+        }
+        if new is .Some(y) && (if old is .Some(x) { y.rowid < x.rowid } else { c.old.is_past(y.rowid) }) {
+            let (record, pages) = c.new.read_row(mut after, y)?
+            c.new.at += 1
+            long.move_row(y.rowid, [], pages)
+            return .Some(RowDifference { rowid: y.rowid, old: .None, new: .Some(record) })
+        }
+        // From here on, a row that waits is one that the other side can still have in a page from its head on.
+        if c.can_step_over(mut after, written, long)? {
+            c.old.step_over(before)?
+            c.new.step_over(after)?
+            c.kept = true
+            continue
+        }
+        let (a, b) = (c.old.head_height(), c.new.head_height())
+        if a > 0 || b > 0 {
+            // Both sides must stand in front of leaf pages. Only then it shows whether it is the same one.
+            if a >= b { c.old.open(mut before)? }
+            if b >= a { c.new.open(mut after)? }
+            continue
+        }
+        if old.is_some() { c.new.open(mut after)?; continue }
+        if new.is_some() { c.old.open(mut before)?; continue }
+        match (c.old.head, c.new.head) {
+            (.None, .None) => return .None,
+            // The page that ends first cannot come later on the other side.
+            (.Some(x), .Some(y)) => if x.max <= y.max { c.old.open(mut before)? } else { c.new.open(mut after)? },
+            (.Some(_), .None) => c.old.open(mut before)?,
+            (.None, .Some(_)) => c.new.open(mut after)?,
+        }
+    }
+}
+
+/// Whether both sides stand in front of the same page, and nothing in it or below it can have changed.
+fn Comparison.can_step_over(c: Comparison, mut after: Pager, written: Set<u32>, long: LongRows) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let .Some(x) = c.old.head else { return false }
+    let .Some(y) = c.new.head else { return false }
+    let height = c.new.head_height()
+    if x.number != y.number || written.contains(x.number) || c.old.head_height() != height || height > 1 { return false }
+    if (long.changed.items_view().any { rowid => rowid >= x.min && rowid <= x.max }) { return false }
+    if height == 1 {
+        // The numbers of its leaf pages are the same on both sides too. So this steps over hundreds of them at once.
+        let page = after.tree_page(x.number)?
+        for i in 0..page.len() + 1 { if page.is_leaf() || written.contains(page.child(i)) { return false } }
+    }
+    true
+}
+
+/// Compares two versions of a row. `None` if they are equal.
+fn Comparison.compare_row(c: Comparison, mut before: Pager, x: Cell, mut after: Pager, y: Cell, written: Set<u32>, mut long: LongRows) -> Option<RowDifference> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let same = if c.old.leaf is .Some(a) && c.new.leaf is .Some(b) { x.size == y.size && x.overflow == y.overflow && a.record(x) == b.record(y) } else { false }
+    // The rest of a long row can differ although its page does not say so. See `LongRows`.
+    if same && (x.overflow == 0 || !written.contains(x.overflow) && !long.changed.contains(x.rowid)) { return .None }
+    let (old, old_pages) = c.old.read_row(mut before, x)?
+    let (new, new_pages) = c.new.read_row(mut after, y)?
+    long.move_row(x.rowid, old_pages, new_pages)
+    if old.view_of() == new.view_of() { return .None }
+    .Some(RowDifference { rowid: x.rowid, old: .Some(old), new: .Some(new) })
+}
+
+/// The whole record of a row, and its overflow pages.
+fn TreeSide.read_row(side: TreeSide, mut p: Pager, cell: Cell) -> (std.bytes.Bytes, Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let record = std.bytes.Bytes.new()
+    if side.leaf is .Some(leaf) { record.push_bytes(leaf.record(cell)) }
+    let rest = p.read_overflow(cell)?
+    record.push_bytes(rest.bytes)
+    (record, rest.pages)
+}

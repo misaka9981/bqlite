@@ -1,0 +1,37 @@
+namespace bqlite
+
+// `bqlite watch`: its arguments, and what it says before the first change.
+
+const WATCH_USAGE: str = "usage: bqlite watch FILE [TABLE...] [--json] [--once]"
+
+/// Returns the exit status: 0 for success, 1 for failure, 2 for wrong arguments.
+fn run_watch(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
+    let (json, once, words): (bool, bool, Vec<str>) = (false, false, [])
+    for arg in args {
+        match arg {
+            "--json" => json = true,
+            "--once" => once = true,
+            _ => if arg.starts_with("-") || arg.is_empty() { return say_wrong_usage(WATCH_USAGE) } else { words.push(arg.clone()) },
+        }
+    }
+    if words.is_empty() { return say_wrong_usage(WATCH_USAGE) }
+    let path = words[0].clone()
+    try { watch_database(path, words.view_of()[1..].to_vec(), json, once)?; 0 } catch {
+        std.sys.IoError { kind, path, .. } => say_no("watch: $path: $kind"),
+        Refused { reason } => say_no("watch: $reason"),
+    }
+}
+
+priv fn watch_database(path: str, names: Vec<str>, json: bool, once: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let database = open_database(path)
+    defer database.close()
+    let held = database.open_session(1)?
+    let next = try { database.open_session(2)? } catch { e => { held.close(); fail e } }
+    let watcher = Watcher.open(move held, move next, path, names, json)?
+    defer watcher.close()
+    if !names.is_empty() { for (name, why) in watcher.left_out.entries() { fail Refused { reason: "nobody can watch $name: $why" } } }
+    // This is no change, so it does not go where a program reads the changes. A script can wait for it: every later commit is reported.
+    let what = if names.is_empty() { "every table" } else { std.text.join([table.now.listed.name.clone() for table in watcher.tables], ", ") }
+    std.sys.Stdio.eprintln("watching $what in $path. ${if once { "This ends after the first change" } else { "Ctrl-C ends this" }}")
+    watcher.follow(once)?
+}

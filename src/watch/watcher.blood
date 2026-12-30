@@ -1,0 +1,305 @@
+namespace bqlite
+
+// `bqlite watch FILE`: follows the log, and says which rows each commit changed.
+//
+// The watcher is an ordinary reader, and always holds the state that it reported last. So no page of this state can disappear. When there is a
+// new commit, it goes on hand over hand:
+//
+//   held   reads state 7 ............................. | gives it back
+//   next                   reads state 9 ............................. becomes `held`
+//   both                   7 and 8, then 8 and 9: what changed?
+//
+// Because `next` begins before `held` ends, nobody can start the log again between the two, and no commit is missed.
+//
+// But the log can only start again when all of it is in the database file, and nobody needs it any more. So the watcher must not be in the way:
+//
+//   - If everything is in the file, a new reader does not need the log. So the watcher then begins again, also without a new commit.
+//   - After a commit, sqlite3 copies the log only up to the oldest reader. The watcher is always one commit behind at that moment, so the
+//     last commit would never be copied. So if the log is long, the watcher copies the rest itself.
+//
+// It takes no lock that a writer needs. So next to programs that write all the time, the log only starts again when they pause. Busy sessions
+// of bqlite do that every two seconds, see src/txn/turns.blood.
+
+linear struct Watcher {
+    /// The state that was reported last. It is open all the time.
+    held: Pager,
+    /// Not in a transaction, except in `look`.
+    next: Pager,
+    path: str,
+    /// The names that the user gave. Empty for all tables.
+    names: Vec<str>,
+    tables: Vec<WatchedTable>,
+    /// The list of tables and the types that `tables` comes from.
+    list: Vec<Listed>,
+    types: Vec<Vec<Value>>,
+    /// The tables that nobody can watch, and why. The user should know that once.
+    left_out: Map<str, str>,
+    warnings: Vec<str>,
+    lines: WatchLines,
+}
+
+struct WatchedTable {
+    now: TableState,
+    /// What it was before this commit, if this commit changed the list of tables.
+    was: Option<TableState>,
+    is_new: bool,
+    long: LongRows,
+}
+
+struct TableState { listed: Listed, schema: Schema }
+
+/// How long it waits between two looks while the log is long, in milliseconds. Otherwise it is `LOOK_EVERY`.
+const LOOK_AT_LONG_LOG: i64 = 5
+
+/// Takes over two sessions of the database, and begins to hold its newest state.
+fn Watcher.open(move held: Pager, move next: Pager, path: str, names: Vec<str>, json: bool) -> Watcher needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    errdefer held.close()
+    errdefer next.close()
+    held.busy_timeout = ARCHIVE_PATIENCE
+    next.busy_timeout = ARCHIVE_PATIENCE
+    held.begin_patiently()?
+    if !held.has_log() { fail Refused { reason: "$path has no write-ahead log, and only a log says what a commit changed. To turn it on, run: bqlite $path \"PRAGMA journal_mode = WAL\"" } }
+    // From here on, `next` has the log open too.
+    next.begin_patiently()?
+    next.rollback()
+    let catalog = read_catalog(mut held)?
+    for name in names {
+        if catalog.find_listed("table", name).is_some() { continue }
+        fail Refused { reason: if catalog.find_listed("view", name).is_some() { "$name is a view, and only a table has rows of its own. Watch the tables that it reads" } else { "there is no table $name in $path" } }
+    }
+    let w = Watcher { held: move held, next: move next, path: path.clone(), names: names.clone(), tables: [], list: [], types: [], left_out: Map.new(), warnings: [], lines: WatchLines.new(json) }
+    w.tables = w.tables_of(catalog)
+    for table in mut w.tables { table.is_new = false }
+    move w
+}
+
+fn Watcher.close(move w: Watcher) needs { std.sys.Fs } {
+    let Watcher { held, next, .. } = move w
+    held.close()
+    next.close()
+}
+
+// --- Which tables ---
+
+/// The tables of this list that the user wants to see. Remembers why others are left out.
+fn Watcher.tables_of(mut w: Watcher, catalog: Catalog) -> Vec<WatchedTable> {
+    let tables: Vec<WatchedTable> = []
+    for listed in catalog.list {
+        if listed.kind != "table" || !w.wants(listed, catalog) { continue }
+        // The number of the first page is checked where somebody reads it.
+        let why = try {
+            if is_virtual(listed) { fail Refused { reason: "it is a virtual table" } }
+            let schema = catalog.stored_schema(listed.sql)?
+            tables.push(WatchedTable { now: TableState { listed: listed.clone(), schema }, was: .None, is_new: true, long: LongRows.new() })
+            continue
+        } catch { Refused { reason } => reason }
+        if w.left_out.get_view(listed.name) is .Some(known) && known == why { continue }
+        w.warnings.push("${listed.name} is left out: $why")
+        w.left_out.insert(listed.name.clone(), why)
+    }
+    w.list = catalog.list.clone()
+    w.types = catalog.types.clone()
+    w.lines.width = 0
+    for table in tables { w.lines.width = std.num.max(w.lines.width, std.num.min(name_width(one_line(sql_name(table.now.listed.name)), 1), WIDEST_TABLE)) }
+    tables
+}
+
+/// Whether the user wants this table. Without names, these are all tables that somebody made with CREATE TABLE.
+fn Watcher.wants(w: Watcher, listed: Listed, catalog: Catalog) -> bool {
+    if !w.names.is_empty() { return w.names.view_of().any { name => std.text.eq_ignore_ascii_case(name, listed.name) } }
+    if is_reserved_name(listed.name) || std.text.eq_ignore_ascii_case(listed.name, TYPES) { return false }
+    if (catalog.fulltexts.view_of().any { index => index.has_part(listed) }) { return false }
+    // sqlite3 keeps the rows of a virtual table `v` in tables such as `v_data`.
+    !(catalog.list.view_of().any { other => is_virtual(other) && listed.name.starts_with("${other.name}_") })
+}
+
+fn is_virtual(listed: Listed) -> bool { listed.kind == "table" && listed.page == 0 }
+
+/// Whether two lists say the same about every table.
+fn same_tables(a: Vec<Listed>, b: Vec<Listed>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].rowid != b[i].rowid || a[i].kind != b[i].kind || a[i].name != b[i].name || a[i].page != b[i].page || a[i].sql != b[i].sql { return false } }
+    true
+}
+
+/// Whether the second one is the first one with another name. Its row in the list, its first page, and its columns are the same. A new table
+/// can get the first two from one that was dropped in the same commit.
+fn is_renamed(old: TableState, new: TableState) -> bool {
+    old.listed.rowid == new.listed.rowid && old.listed.page == new.listed.page && [column.name.clone() for column in old.schema.columns] == [column.name.clone() for column in new.schema.columns]
+}
+
+/// A table that gets another name is still the table that the user wants.
+fn Watcher.follow_names(mut w: Watcher, catalog: Catalog) {
+    for table in w.tables {
+        let old = table.now.listed
+        if catalog.find_listed("table", old.name).is_some() { continue }
+        for listed in catalog.list {
+            if listed.kind != "table" || listed.rowid != old.rowid || w.list.view_of().any({ known => std.text.eq_ignore_ascii_case(known.name, listed.name) }) { continue }
+            let schema = try { catalog.stored_schema(listed.sql)? } catch { Refused { .. } => continue }
+            if !is_renamed(table.now, TableState { listed: listed.clone(), schema }) { continue }
+            for name in mut w.names { if std.text.eq_ignore_ascii_case(name, old.name) { name = listed.name.clone() } }
+        }
+    }
+}
+
+/// Reads the list of tables after this commit, and says which tables are gone. The others know what they were.
+fn Watcher.read_tables(mut w: Watcher) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let catalog = read_catalog(mut w.next)?
+    if same_tables(catalog.list, w.list) && catalog.types == w.types { return }
+    if !w.names.is_empty() { w.follow_names(catalog) }
+    let old = std.mem.take(mut w.tables)
+    let tables = w.tables_of(catalog)
+    for table in old {
+        let name = table.now.listed.name
+        // A table with the same name comes first: some programs copy a table, drop it, and give the copy its name.
+        let at = tables.find_index { new => std.text.eq_ignore_ascii_case(new.now.listed.name, name) }
+        if at.is_none() { at = tables.find_index { new => new.is_new && is_renamed(table.now, new.now) } }
+        if at is .Some(i) {
+            tables[i].was = .Some(TableState { listed: table.now.listed.clone(), schema: table.now.schema.clone() })
+            tables[i].is_new = false
+            tables[i].long = table.long.clone()
+        } else if catalog.find_listed("table", name).is_none() { w.lines.table(name, "drop", "", name, 0)? }
+    }
+    w.tables = tables
+}
+
+// --- One look ---
+
+/// Reports the commits since the last look. If somebody writes the state of the log just now, the next look finds them. With `once`, this stops
+/// after the first commit with a line.
+fn Watcher.look(mut w: Watcher, once: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    if !is_still_there(w.path, w.held.file)? || !is_still_there(w.held.wal.path, w.held.wal.log()?)? { fail Refused { reason: "somebody replaced or removed ${w.path} or its log" } }
+    // `held` must not look, because a repair of the index would release its mark.
+    let .Some(now) = w.next.wal.newest_snapshot()? else { return }
+    let old = w.held.wal.now
+    let needs_log = w.held.wal.mark != .Some(0)
+    if now.has_same_data(old) && !(needs_log && w.next.wal.index()?.copied()? == now.frames) { return }
+
+    if !w.next.start_reading()? { return }
+    now = w.next.wal.now
+    // Because of the mark, this can only happen if somebody ignores the locks.
+    if now.salts == old.salts && now.frames < old.frames || now.salts != old.salts && needs_log && old.frames > 0 { fail Refused { reason: "somebody replaced the log of ${w.path}" } }
+    let commits = w.next.wal.commits_since(old)?
+    if commits.is_empty() { w.next.read_state()? }
+    for commit in commits {
+        w.next.go_to(commit)?
+        w.report(commit)?
+        if w.lines.closed || once && w.lines.count > 0 { return }
+        w.held.go_to(commit)?
+    }
+    w.held.rollback()
+    std.mem.swap(mut w.held, mut w.next)
+}
+
+/// Prints what one commit changed. `held` reads the state before it, and `next` the one after it.
+fn Watcher.report(mut w: Watcher, commit: LoggedCommit) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    w.lines.begin_commit()
+    // Every change of the list also changes page 1. The types of the user are rows of an ordinary table.
+    if commit.pages.contains(1) || !w.types.is_empty() { w.read_tables()? }
+    let written: Set<u32> = Set.new<u32>()
+    for number in commit.pages { let _ = written.insert(number) }
+    let in_place = w.next.pages_in_place(w.held, commit)?
+    let tables = std.mem.take(mut w.tables)
+    for table in mut tables {
+        w.report_table(mut table, written, in_place)?
+        table.was = .None
+        table.is_new = false
+        if w.lines.closed { break }
+    }
+    w.tables = tables
+    w.lines.flush()?
+}
+
+fn Watcher.report_table(mut w: Watcher, mut table: WatchedTable, written: Set<u32>, in_place: Vec<u32>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let (name, sql) = (table.now.listed.name.clone(), table.now.listed.sql.clone())
+    let new = Tree { root: w.next.root_of(table.now.listed)? }
+    let old: Option<Tree> = .None
+    let written_again: u64 = 0
+    let altered = false
+    if table.is_new { w.lines.table(name, "create", sql, name, 0)? } else {
+        let before = if table.was is .Some(was) { was.listed.clone() } else { table.now.listed.clone() }
+        let tree = Tree { root: w.held.root_of(before)? }
+        altered = before.sql != sql || before.name != name
+        if altered {
+            written_again = w.rows_written_again(tree, new, written)?
+            w.lines.table(name, "alter", sql, before.name, written_again)?
+        }
+        table.long.find_changed(mut w.held, tree, in_place)?
+        old = .Some(tree)
+    }
+    let rows = Comparison.new(mut w.held, old, mut w.next, .Some(new))?
+    while rows.next(mut w.held, mut w.next, written, mut table.long)? is .Some(row) {
+        if w.lines.closed { return }
+        let after = if row.new is .Some(record) { table.now.read(row.rowid, record)? } else { [] }
+        if row.old.is_none() { w.lines.insert_or_delete(table.now.schema, row.rowid, after, true)?; continue }
+        let was = if table.was is .Some(was) { was } else { table.now }
+        let before = if row.old is .Some(record) { was.read(row.rowid, record)? } else { [] }
+        if row.new.is_none() { w.lines.insert_or_delete(was.schema, row.rowid, before, false)?; continue }
+        if written_again > 0 { continue }
+        let seen = if altered { table.now.schema.fit(was.schema, before) } else { before.clone() }
+        // Without a new value, somebody only wrote the row in another way, for example without a column that is gone.
+        if seen != after { w.lines.update(row.rowid, was.schema, before, seen, table.now.schema, after)? }
+    }
+}
+
+/// How many rows a change of the definition wrote again. 0 if a row stayed as it was: then the changed rows are worth a line.
+fn Watcher.rows_written_again(mut w: Watcher, old: Tree, new: Tree, written: Set<u32>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let rows = Comparison.new(mut w.held, .Some(old), mut w.next, .Some(new))?
+    let long = LongRows.new()
+    let count: u64 = 0
+    while !rows.kept && rows.next(mut w.held, mut w.next, written, mut long)? is .Some(row) { if row.old.is_some() && row.new.is_some() { count += 1 } }
+    if rows.kept { 0 } else { count }
+}
+
+/// The first page of a table.
+fn Pager.root_of(p: Pager, listed: Listed) -> u32 fails { Refused } {
+    let root = listed.page.to_u32()
+    if listed.page != root.to_i64() || !p.has_page(root) { fail damaged("the table ${listed.name} has no page in the file") }
+    root
+}
+
+/// The values of a row, as a query would show them.
+fn TableState.read(table: TableState, rowid: i64, record: [u8]) -> Vec<Value> fails { Refused } {
+    let values = unread(table.schema.columns.len())
+    table.schema.read_record(rowid, record, table.schema.all_columns(), mut values)?
+    for typed in table.schema.types {
+        // A query refuses a number without a label. Here it is more useful to see it.
+        if typed.user_type is .Enum(labels) && values[typed.column] is .Integer(n) && labels.has(values[typed.column]) { values[typed.column] = .Text(labels.labels[n.to_u64() - 1].clone()) }
+    }
+    values
+}
+
+/// A row of an older definition with the columns of this one.
+fn Schema.fit(schema: Schema, old: Schema, row: Vec<Value>) -> Vec<Value> {
+    [if old.find_column(column.name) is .Some(at) { row[at].clone() } else { column.plain_default() ?? .Null } for column in schema.columns]
+}
+
+// --- Again and again ---
+
+/// Looks until somebody ends the program, or with `once` until a commit has a line. Ends when nobody reads the output any more.
+fn Watcher.follow(mut w: Watcher, once: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    loop {
+        for line in std.mem.take(mut w.warnings) { std.sys.Stdio.eprintln("watch: $line") }
+        // `WouldBlock` can only come before the first commit is reported.
+        let _ = try { w.look(once)?; true } catch { std.sys.IoError { kind: .WouldBlock, .. } => false, _ => ? }
+        if w.lines.closed || once && w.lines.count > 0 || output_is_closed() { return }
+        let is_long = w.held.wal.now.frames >= w.held.wal.many && w.held.wal.mark != .Some(0)
+        // If this fails, the log only stays long.
+        let is_copied = is_long && try { w.next.copy_log(.Passive, Patience.new(0))?.frames is .Some((frames, copied)) && frames == copied } catch { std.sys.IoError { .. } | Refused { .. } => false }
+        // Then the next look needs the log no more. The next commit can start it again, so there is no time to lose.
+        if is_copied { continue }
+        std.sys.Clock.sleep(std.time.millis(if is_long { LOOK_AT_LONG_LOG } else { LOOK_EVERY }))
+    }
+}
+
+/// Whether the output is a pipe that nobody reads any more. Without this, `bqlite watch shop.db | head -1` would only end with the next change.
+fn output_is_closed() -> bool needs { std.sys.Poll } {
+    try {
+        let queue = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut queue) ?? () }
+        std.sys.Poll.register(mut queue, 1, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut queue, mut events, .Some(0))?
+        events.view_of().any { event => event.hangup }
+    } catch { std.sys.IoError { .. } => false }
+}

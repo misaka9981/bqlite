@@ -146,6 +146,45 @@ This does not protect from everything:
 - While the archiver makes a complete copy, it archives nothing, and the log of the database grows. Writers go on. If there can be no copy, for example because the database is damaged, the archiver says so and goes on without it. Then older files stay longer.
 - While the archiver starts the log again, writers wait for a few syncs. A program that does not wait for locks can get `database is locked` then.
 
+### See each change
+
+`bqlite watch` shows which rows each commit changed, at once, and whoever made the commit. It needs no trigger, and writers do nothing extra.
+
+```sh
+./bqlite shop.db "PRAGMA journal_mode = WAL" "CREATE TABLE orders(id INTEGER PRIMARY KEY, item, n)"
+./bqlite watch shop.db orders &
+sleep 1
+./bqlite shop.db "INSERT INTO orders(item, n) VALUES ('tea', 2), ('cake', 1)"
+sqlite3 shop.db "BEGIN; UPDATE orders SET n = 5 WHERE id = 1; DELETE FROM orders WHERE id = 2; COMMIT"
+sleep 1
+kill %1
+```
+
+As a script, with an empty folder, this prints:
+
+```text
+wal
+watching orders in shop.db. Ctrl-C ends this
+01:20:34.839Z  #1   orders  insert 1  item='tea', n=2
+01:20:34.839Z  #1   orders  insert 2  item='cake', n=1
+01:20:34.839Z  #2   orders  update 1  n=2 -> 5
+01:20:34.839Z  #2   orders  delete 2  item='cake', n=1
+```
+
+The number behind `#` counts the commits since the start, and the one behind `insert` is the rowid. Without names, it watches every table, also new ones. `CREATE TABLE`, `ALTER TABLE`, and `DROP TABLE` have a line too. The database needs a [write-ahead log](#what-it-can-do).
+
+- **`--json`** prints one JSON object for each change, with all columns before and after it. The line `watching ...` goes to the standard error, so a program that reads the output sees only changes. A BLOB looks as in `.mode json`.
+- **`--once`** ends with status 0 after the first commit that changed one of the tables. So a script can wait: `./bqlite watch shop.db orders --once && ./send-mail`.
+
+What it does not do:
+
+- It does not report what happened before it started, or while it did not run. So first start it, wait for the line `watching ...`, and then read the table.
+- It reports what a commit changed in the end, not each step. A row that comes and goes in one transaction has no line, and `REPLACE` is an update of the row with that rowid. If `ALTER TABLE` writes all rows again, its line says so, and they have no lines.
+- A line comes about 0.1 seconds after the commit, and its time (UTC) is when the watcher saw the commit.
+- Views, virtual tables, and tables `WITHOUT ROWID` cannot be watched.
+- The log of the database cannot start again while the watcher still needs it. Next to busy sessions of bqlite, it can grow by the commits of a few seconds. Next to a `sqlite3` that writes without any pause, it grows until the next pause. If nobody reads the output, as in `| less`, it grows until somebody does.
+- `sqlite3` can change the end of a long value without writing its row. When that happens for the first time in a table, the watcher reads all rows of this table once.
+
 ## More SQL
 
 Each example from here on starts with an empty file, as in `./bqlite more.db`.
@@ -351,6 +390,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_check.py` | For 1,000 damaged files, `PRAGMA integrity_check` and `quick_check` of both programs say `ok`, or both do not. The script counts the files where they may disagree, with the reason. One damage for each rule must be found at the right place. While four sessions write, both always say `ok` |
 | `tests/compare_backup.py` | A copy has the bytes that `sqlite3` gives for the same commit, for every page size and also for tables that bqlite cannot read. While eight sessions and `sqlite3` write, each copy is the state after the first N commits, and has all that were answered before it began. After 30 kills, there is no backup or a right one. A damaged database or a name that exists gives an error, and changes no file |
 | `tests/compare_archive.py` | While both programs write, with `VACUUM`, checkpoints of all kinds, and long readers, no commit is missing in the archive, and each one comes back with the bytes that `sqlite3` gave for it. After 15 kills of the archiver and the writers, `history` says where commits can be missing. With `--keep`, each state that must stay comes back while old files go, also after kills. What happens to the database while no archiver runs is never taken for a log that goes on. For more than 400 damaged archives, there is the right file or an error |
+| `tests/compare_watch.py` | Random commits of both programs, with `VACUUM`, `ALTER TABLE`, and checkpoints. The lines of `watch --json` turn a copy of the first rows into the rows after each commit. Next to busy sessions, and together with an archiver, the log starts again |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

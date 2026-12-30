@@ -32,6 +32,8 @@ pub linear struct Wal {
     now: Snapshot,
     /// The mark that this transaction holds. With mark 0, it needs nothing from the log.
     mark: Option<u64>,
+    /// Whether `show` moved this transaction to a later commit. Then it needs the log, also with mark 0.
+    moved: bool,
     /// Whether this transaction has the write lock: its own, or that of the group while it is its turn.
     writes: bool,
     /// Which frame has the newest version of a page, among the first `known` frames of the log with these salts.
@@ -70,6 +72,7 @@ pub fn Wal.new(path: str, folder: str) -> Wal {
         page_size: 0,
         now: NO_FRAMES,
         mark: .None,
+        moved: false,
         writes: false,
         newest: Map.new(),
         known: 0,
@@ -183,12 +186,22 @@ fn Wal.try_reading(mut w: Wal, can_skip_log: bool) -> bool needs { std.sys.Fs } 
     }
     w.now = now
     w.mark = .Some(mark)
+    w.moved = false
     true
+}
+
+/// Goes on to a later commit in the log. The marks stay as they are, so this is only right as long as two readers hold everything: one
+/// the state before this commit, because a checkpoint could copy later pages over it, and one a state behind it, because the log could
+/// start again. See src/watch/watcher.blood.
+fn Wal.show(mut w: Wal, state: Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } requires w.mark is .Some(_) {
+    w.now = state
+    w.moved = true
+    w.learn_pages()?
 }
 
 /// Reads from the index which pages the frames of this snapshot have. Only the frames since the last time are new.
 fn Wal.learn_pages(mut w: Wal) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if w.mark == .Some(0) { return }
+    if w.mark == .Some(0) && !w.moved { return }
     if w.known_salts != w.now.salts || w.known > w.now.frames { w.forget_pages() }
     w.known_salts = w.now.salts
     for number in w.index()?.page_numbers(w.known, w.now.frames)? {
@@ -204,7 +217,7 @@ fn Wal.forget_pages(mut w: Wal) {
 }
 
 /// Whether this transaction finds the page in the log. If not, the database file has it.
-pub fn Wal.has_page(w: Wal, number: u32) -> bool { w.mark is .Some(mark) && mark > 0 && w.newest.contains(number) }
+pub fn Wal.has_page(w: Wal, number: u32) -> bool { w.mark is .Some(mark) && (mark > 0 || w.moved) && w.newest.contains(number) }
 
 /// Reads the first `size` bytes of a page from the log, and returns how many there were.
 pub fn Wal.read_page(w: Wal, number: u32, size: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {

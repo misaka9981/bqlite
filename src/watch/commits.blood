@@ -1,0 +1,45 @@
+namespace bqlite
+
+// Which commits are new in the log, and how a reader goes from one to the next.
+
+/// A commit in the log: the state after it, and the pages that it wrote.
+struct LoggedCommit { after: Snapshot, pages: Vec<u32> }
+
+/// The commits behind an older state, up to what this transaction sees. The oldest one comes first. Somebody must have held the old state all
+/// the time. Then the log can have started again only if all of the old state was in the database file, and all frames now are new.
+fn Wal.commits_since(w: Wal, old: Snapshot) -> Vec<LoggedCommit> needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires w.mark is .Some(_) {
+    let now = w.now
+    let from = if now.salts == old.salts { old.frames } else { 0 }
+    let commits: Vec<LoggedCommit> = []
+    let pages: Vec<u32> = []
+    let start = std.bytes.Bytes.with_capacity(FRAME_HEADER_SIZE)
+    for frame in from..now.frames {
+        start.clear()
+        if std.sys.Fs.read_at(w.log()?, w.place_of(frame), FRAME_HEADER_SIZE, mut start)? < FRAME_HEADER_SIZE || salts_at(start, 8) != now.salts { fail w.damaged_log() }
+        pages.push(std.bytes.load_u32_be(start, 0))
+        // Only the last frame of a commit has this number.
+        let page_count = std.bytes.load_u32_be(start, 4)
+        if page_count != 0 { commits.push(LoggedCommit { after: Snapshot { frames: frame + 1, page_count, sum: sum_at(start, 16), ..now }, pages: std.mem.take(mut pages) }) }
+    }
+    if from < now.frames && (commits.is_empty() || commits[commits.len() - 1].after != now) { fail w.damaged_log() }
+    for i in 0..commits.len() { commits[i].after.commits = now.commits.wrapping_sub((commits.len() - 1 - i).to_u32()) }
+    commits
+}
+
+fn Wal.damaged_log(w: Wal) -> Refused { Refused { reason: "the write-ahead log ${w.path} is damaged" } }
+
+/// Goes on to the next commit. See `Wal.show` for what must hold. The other pages in the memory stay right, so only those of this commit are
+/// read again.
+fn Pager.go_to(mut p: Pager, commit: LoggedCommit) needs { std.sys.Fs } fails { std.sys.IoError, Refused } requires p.lock == .Shared {
+    p.wal.show(commit.after)?
+    let size = p.header.page_size.to_u64()
+    for number in commit.pages {
+        if p.cache.find(number).is_none() { continue }
+        let bytes = std.bytes.Bytes.with_capacity(size)
+        if p.read_newest(number, size, mut bytes)? != size { fail p.wal.damaged_log() }
+        let _ = p.cache.put(number, p.page_of(number, move bytes))
+    }
+    p.cache.of = .Log(commit.after)
+    p.last_path = []
+    p.read_state()?
+}
