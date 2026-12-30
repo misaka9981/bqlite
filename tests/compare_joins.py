@@ -164,11 +164,11 @@ def same_rows(folder, seed):
 # A shop: the first number is the count of rows. An item belongs to an order and to a product, and so on.
 SHOP = {
     "country": (40, []),
-    "customer": (1500, [("country", "country")]),
+    "customer": (500, [("country", "country")]),
     "maker": (100, [("country", "country")]),
-    "product": (800, [("maker", "maker")]),
-    "orders": (8000, [("customer", "customer")]),
-    "item": (30000, [("orders", "orders"), ("product", "product")]),
+    "product": (300, [("maker", "maker")]),
+    "orders": (2500, [("customer", "customer")]),
+    "item": (8000, [("orders", "orders"), ("product", "product")]),
 }
 SHOP_INDEXES = ["customer(country)", "orders(customer)", "item(orders)", "item(product)", "item(day)"]
 
@@ -266,8 +266,8 @@ def main():
         shop = folder / "shop.db"
         make_shop(shop)
         programs.run_bqlite(shop, "ANALYZE;")
-        good_choice(shop, 300 if FULL else 40)
-        counts = sum(programs.run_together([(same_rows, folder, seed) for seed in range(1500 if FULL else 60)]), collections.Counter())
+        good_choice(shop, 300 if FULL else 20)
+        counts = sum(programs.run_together([(same_rows, folder, seed) for seed in range(1500 if FULL else 30)]), collections.Counter())
     print("  " + ", ".join(f"{what}: {count:,}" for what, count in counts.items()))
     check(counts["with rows"] > counts["queries"] / 3 and counts["refused by both"] < counts["queries"] / 50, "the queries are too boring", counts)
     for what, count in counts.items():

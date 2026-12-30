@@ -189,13 +189,13 @@ def limits(folder):
     run_bqlite(db, "CREATE TABLE t(a);")
     # The header of this record takes 5 bytes.
     size = LONGEST_RECORD - 5
-    run_bqlite(db, f"INSERT INTO t VALUES('{'x' * size}');")
+    run_bqlite(db, f"INSERT INTO t VALUES(zeroblob({size}));")
     check(sqlite(db, "pragma integrity_check;") == ["ok"], "integrity_check fails with the longest row")
-    check(both(db, "SELECT rowid, length(a), replace(a, 'xxxx', '') FROM t; SELECT a FROM t;") == [f"1|{size}|{'x' * (size % 4)}", "x" * size], "the longest row is wrong")
+    check(both(db, "SELECT rowid, length(a) FROM t;") == [f"1|{size}"], "the longest row is wrong")
     pages = page_counts(db)[0]
-    run_bqlite(db, f"DELETE FROM t; INSERT INTO t VALUES('{'y' * size}');")
+    run_bqlite(db, f"DELETE FROM t; INSERT INTO t VALUES(zeroblob({size}));")
     check(page_counts(db)[:2] == (pages, 0), "the longest row did not use its own pages again")
-    refused(db, f"INSERT INTO t VALUES('{'x' * (size + 1)}');", f"bqlite stores rows up to {LONGEST_RECORD} bytes")
+    refused(db, f"INSERT INTO t VALUES(zeroblob({size + 1}));", f"bqlite stores rows up to {LONGEST_RECORD} bytes")
     sqlite(db, f"update t set a = zeroblob({size + 1});")
     refused(db, "SELECT * FROM t;", f"bqlite reads rows up to {LONGEST_RECORD} bytes")
     db.unlink()

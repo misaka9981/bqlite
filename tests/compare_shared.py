@@ -233,7 +233,7 @@ def crowd(folder, seed):
 
     kinds = [("bqlite", "sqlite3"), ("sqlite3", "bqlite")][seed]
     programs.run_together([(work, f"{job} {i}", kind, job, i) for i, (kind, job) in enumerate([
-        (kinds[0], "commit"), (kinds[1], "commit"), ("bqlite", "read"), ("sqlite3", "read"), (kinds[0], "checkpoint")])])
+        (kinds[0], "commit"), (kinds[1], "commit"), ("bqlite", "read"), ("sqlite3", "read"), (kinds[0], "checkpoint")])], at_once=5)  # They must meet.
     total, version, rows = map(int, last_program(db).split("|"))
     check(total == TOTAL and version == rows, "there is half of a commit", total, version, rows)
     low, high = sure.total(), sure.total() + open_question.total()

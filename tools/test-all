@@ -1,19 +1,17 @@
 #!/bin/bash
 # Every check that a change must pass. Blood cannot build one checkout twice at the same time,
-# so this builds the program once and then runs the comparison scripts together.
+# so this builds the program once and then runs the comparison scripts, two at a time and with low priority. To use more of the
+# computer: SCRIPTS=8 BQLITE_TEST_JOBS=6 tools/test-all
 set -uo pipefail
+renice -n 10 $$ > /dev/null
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 WORK=$(mktemp -d) || exit 1
 trap 'rm -rf "$WORK"' EXIT
 tools/blood check && tools/blood lint && tools/blood test && tools/blood build -o "$WORK/bqlite" || exit 1
 
-pids=()
-for script in tests/compare_*.py; do
-  BQLITE="$WORK/bqlite" python3 -I "$script" > "$WORK/$(basename "$script").log" 2>&1 &
-  pids+=($!)
-done
+export WORK BQLITE="$WORK/bqlite"
 failed=0
-for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+printf '%s\n' tests/compare_*.py | xargs -P "${SCRIPTS:-2}" -I {} sh -c 'python3 -I "{}" > "$WORK/$(basename "{}").log" 2>&1' || failed=1
 cat "$WORK"/*.log
 [ "$failed" = 0 ] && echo "all checks passed" || echo "a check FAILED"
 exit "$failed"

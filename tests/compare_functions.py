@@ -292,6 +292,10 @@ def readable(row):
 COLUMNS = {"number": ["n", "r", "r"], "text": ["s"], "time": ["d", "d", "n"], "any": ["n", "r", "s", "b", "d"]}
 
 
+# A random width such as in printf('%*d', 78416243, 1) would make texts of hundreds of megabytes.
+LONGEST = 5_000_000
+
+
 def table_of(seed):
     rng = random.Random(seed)
     # SQLite 3.55 keeps -0.0 in a column of numbers, and bqlite makes 0 of it, as SQLite 3.54.
@@ -302,6 +306,14 @@ def table_of(seed):
         yield f"INSERT INTO t VALUES ({i + 1}, {rng.choice(numbers)}, {rng.choice(numbers)}, {quoted(rng.choice(TEXTS))}, {rng.choice(BLOBS)}, {time})"
 
 
+def is_too_long(connection, expr, table):
+    try:
+        connection.execute(f"SELECT quote({expr}){table}").fetchall()
+    except (sqlite3.Error, UnicodeError) as error:
+        return "too big" in str(error)
+    return False
+
+
 def compare_seed(folder, seed, zone, expressions=None):
     """Compares many calls, in one session each. This runs in a process of its own, because the zone counts for all of it."""
     os.environ["TZ"] = zone
@@ -310,6 +322,7 @@ def compare_seed(folder, seed, zone, expressions=None):
     db = folder / f"{seed}.db"
     programs.create(db)
     connection = sqlite3.connect(":memory:")
+    connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, LONGEST)
     for sql in table_of(seed):
         connection.execute(sql)
     _, errors = programs.shell(db, "".join(f"{sql};\n" for sql in table_of(seed)))
@@ -323,6 +336,8 @@ def compare_seed(folder, seed, zone, expressions=None):
     calls = collections.Counter()
     for writer, texts, table in rounds:
         calls += writer.calls
+        if not expressions:
+            texts = [text for text in texts if not is_too_long(connection, text, table)]
         for expr, (ours, theirs) in zip(texts, answers(db, connection, texts, table)):
             kind = compare(f"seed {seed} in {zone}", connection, expr, ours, theirs, worst)
             results[expr.split("(")[0], kind] += 1
@@ -337,7 +352,7 @@ def compare_all(folder):
     # A `|` inside a text of the corners must not cut it.
     corners = [text for line in CORNERS.strip().splitlines() for text in re.split(r"\|(?=(?:[^']*'[^']*')*[^']*$)", line)]
     calls, results, worst = collections.Counter(), collections.Counter(), collections.Counter()
-    with concurrent.futures.ProcessPoolExecutor(8, initializer=use_program, initargs=(programs.bqlite,)) as pool:
+    with concurrent.futures.ProcessPoolExecutor(programs.JOBS, initializer=use_program, initargs=(programs.bqlite,)) as pool:
         jobs = [pool.submit(compare_seed, folder, f"corners{i}", zone, corners) for i, zone in enumerate(ZONES)]
         jobs += [pool.submit(compare_seed, folder, seed, ZONES[seed % len(ZONES)]) for seed in range(SEEDS)]
         for job in jobs:

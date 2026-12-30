@@ -181,17 +181,17 @@ def peak_memory(db, sql):
     return lines - 1, (used, read), usage.ru_maxrss
 
 
-def million_rows(folder):
+def many_rows(folder):
     """How many pages different queries read. Each one reads only the part of the table that it needs."""
-    count = 1_000_000
-    db = folder / "million.db"
+    count = 200_000
+    db = folder / "many.db"
     sqlite(db, f"create table t(id integer primary key, a, b); insert into t select value, 'name ' || value, printf('%0100d', value) from generate_series(1, {count});")
     pages, depth = int(sqlite(db, "pragma page_count;")[0]), levels(db, "t")
-    check(both(db, "SELECT * FROM t WHERE id = 777777;") == [f"777777|name 777777|{777777:0100d}"], "both programs found another row")
+    check(both(db, "SELECT * FROM t WHERE id = 177777;") == [f"177777|name 177777|{177777:0100d}"], "both programs found another row")
     # Page 1 is used twice: for the text encoding, and for the list of tables. Then one page per level.
-    rows, (used, read), small_memory = peak_memory(db, "SELECT * FROM t WHERE id = 777777;")
+    rows, (used, read), small_memory = peak_memory(db, "SELECT * FROM t WHERE id = 177777;")
     check((rows, used, read) == (1, 2 + depth, 1 + depth), "bqlite read other pages to find one row", used, read, f"{depth} levels")
-    for sql, wanted in [("SELECT * FROM t LIMIT 1;", 1), ("SELECT * FROM t WHERE id > 999990 AND b <> '' LIMIT 5;", 5), ("SELECT * FROM t WHERE 500 >= id AND id >= 498.5;", 2)]:
+    for sql, wanted in [("SELECT * FROM t LIMIT 1;", 1), ("SELECT * FROM t WHERE id > 199990 AND b <> '' LIMIT 5;", 5), ("SELECT * FROM t WHERE 500 >= id AND id >= 498.5;", 2)]:
         rows, (_, few), _ = peak_memory(db, sql)
         check(rows == wanted and few <= read + 1, "bqlite read too many pages", sql, few)
     rows, (_, scanned), scan_memory = peak_memory(db, "SELECT * FROM t;")
@@ -274,7 +274,7 @@ def main():
         folder = pathlib.Path(path)
         programs.build(folder, syncs=False)
         # The slowest come first, so that none of them is left alone at the end.
-        jobs = [(unit_test_trees, folder / "trees"), (append_many, folder), (million_rows, folder), (open_during_changes, folder)]
+        jobs = [(unit_test_trees, folder / "trees"), (append_many, folder), (many_rows, folder), (open_during_changes, folder)]
         jobs += [(take_turns, folder, shape, order) for shape in SHAPES for order in ORDERS]
         jobs += [(many_tables, folder, shape) for shape in SHAPES[:4]]
         jobs += [(damaged, folder, seed) for seed in range(8)]

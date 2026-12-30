@@ -415,7 +415,7 @@ def check_deep(folder):
 
 def main():
     started = time.monotonic()
-    rounds = 1000 if FULL else 100
+    rounds = 1000 if FULL else 40
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder, syncs=False)

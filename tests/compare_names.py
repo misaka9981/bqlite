@@ -304,7 +304,7 @@ def small_queue(folder):
 
 def main():
     started = time.monotonic()
-    rounds = 600 if FULL else 60
+    rounds = 600 if FULL else 30
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder, syncs=False)

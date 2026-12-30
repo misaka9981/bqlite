@@ -137,7 +137,7 @@ def main():
     files.sort(key=lambda path: path.name not in SLOW)
     jobs = [(path, part, SLOW.get(path.name, 1)) for path in files for part in range(SLOW.get(path.name, 1))]
     counts, reasons, times = collections.Counter(), collections.Counter(), []
-    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor() as pool:
+    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ProcessPoolExecutor(programs.JOBS) as pool:
         programs.build(pathlib.Path(folder), syncs=False)
         for job in concurrent.futures.as_completed([pool.submit(compare_file, programs.bqlite, path, part, parts) for path, part, parts in jobs]):
             more, why, took = job.result()

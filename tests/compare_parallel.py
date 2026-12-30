@@ -18,7 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import programs
 from programs import check, run_together
 
-KILLS = 40
+KILLS = 20
 KILLS_OF_ONE_FILE = 10
 WRITERS = 8
 # One transaction of each kind of writer.
@@ -248,7 +248,7 @@ def finish_writers(db, process, kinds, transactions, started):
 
 def check_log_size(folder, name):
     """The sessions never pause, and the log stays below the limit all the time."""
-    kinds, transactions = MIXES[name], 250
+    kinds, transactions = MIXES[name], 150
     started = time.monotonic()
     db, process = start_writers(folder, f"size-{len(name)}", kinds, transactions)
     largest = 0
@@ -299,15 +299,15 @@ def main():
         folder = pathlib.Path(name)
         programs.build(folder)
         others = [
-            (check_other_program, folder, "BEGIN CONCURRENT", True, ["concurrent"], 350),
-            (check_other_program, folder, "all kinds of transactions", True, ["concurrent", "alone", "immediate"], 120),
-            (check_other_program, folder, "a journal", False, ["alone", "immediate"], 25),
+            (check_other_program, folder, "BEGIN CONCURRENT", True, ["concurrent"], 200),
+            (check_other_program, folder, "all kinds of transactions", True, ["concurrent", "alone", "immediate"], 80),
+            (check_other_program, folder, "a journal", False, ["alone", "immediate"], 15),
             *((check_log_size, folder, name) for name in MIXES),
             (check_long_log, folder, True),
             (check_long_log, folder, False),
         ]
         jobs = [*others, (check_output, folder), *((check_closing, folder, number) for number in range(2))]
-        done = run_together([*jobs, *((check_kills, folder, number, KILLS_OF_ONE_FILE) for number in range(kills // KILLS_OF_ONE_FILE))])
+        done = run_together([*jobs, *((check_kills, folder, number, KILLS_OF_ONE_FILE) for number in range(kills // KILLS_OF_ONE_FILE))], at_once=6)  # Mostly they wait for the disk.
     unanswered = sum(done[len(jobs) :])
     check(unanswered, "no kill came between a commit and its answer")
     print(f"compare_parallel: {programs.checks} checks, {time.monotonic() - started:.0f} seconds")

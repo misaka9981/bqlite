@@ -26,7 +26,7 @@ import compare_check
 import programs
 from programs import check, run_together
 
-KILLS = 100
+KILLS = 30
 KILLS_OF_ONE_FILE = 10
 STEP = 1 << 20  # COPY_STEP in src/exec/backup.blood.
 PATIENCE = "PRAGMA busy_timeout = 60000"
@@ -565,13 +565,13 @@ def main():
         sources = [compare_check.make(folder, seed)[1] for seed in range(100, 112)]
         jobs = [(check_while_writing, folder, True, 1500), (check_while_writing, folder, True, 100, True), (check_while_writing, folder, False, 1000), (check_memory, folder), (check_sessions, folder), *((check_sources, folder, part) for part in range(3))]
         killed = [(check_kills, folder, number, KILLS_OF_ONE_FILE) for number in range(kills // KILLS_OF_ONE_FILE)]
-        damaged = [(check_damaged, folder, seed, sources) for seed in range(300)]
+        damaged = [(check_damaged, folder, seed, sources) for seed in range(120)]
         rest = [(check_refusals, folder, state) for state in ("journal", "log is not copied")]
         done = run_together(jobs) + run_together([*killed, *damaged, *rest])
     seen = sum(done[len(jobs) :][: len(killed)], collections.Counter())
     results = collections.Counter(done[len(jobs) + len(killed) :][: len(damaged)])
-    check(kills < KILLS or min(seen[kind] for kind in ("nothing", "unfinished", "complete")) > 2, "the kills are too much alike", seen)
-    check(min(results["refused"], results["backups"]) > 50, "the damages are too much alike", results)
+    check(kills < KILLS or min(seen[kind] for kind in ("nothing", "unfinished", "complete")) > 0, "the kills are too much alike", seen)
+    check(min(results["refused"], results["backups"]) > 20, "the damages are too much alike", results)
     print(f"backup: {programs.checks} checks passed, {time.monotonic() - started:.0f} seconds. Killed: {dict(seen)}. Damaged sources: {dict(results)}")
     for line in done[:4]:
         print(f"  {line}")

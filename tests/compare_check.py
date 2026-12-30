@@ -27,7 +27,7 @@ import compare_search
 import programs
 from programs import check
 
-DAMAGED = 3000
+DAMAGED = 1000
 DATABASES = 60
 
 # --- The two answers ---

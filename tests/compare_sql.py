@@ -431,7 +431,7 @@ def compare_reals(folder, seed, count):
 
 def main():
     started = time.monotonic()
-    rounds = 5000 if FULL else 100
+    rounds = 5000 if FULL else 50
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name)
         programs.build(folder, syncs=False)

@@ -179,7 +179,7 @@ def damaged(folder, seed):
 def times(folder):
     """Other jobs run at the same time, so both programs are slower than alone."""
     ours, theirs = folder / "time-bqlite.db", folder / "time-sqlite3.db"
-    count = 1_000_000
+    count = 200_000
     for db in (ours, theirs):
         sqlite(db, f"create table t(id integer primary key, a, b); insert into t select value, 'name ' || (value * 7919 % 1000003), value % 1000 from generate_series(1, {count});")
     seconds = []

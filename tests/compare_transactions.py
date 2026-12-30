@@ -45,7 +45,7 @@ import programs
 from programs import check
 
 HISTORIES = 150
-WITH_THREADS = 80
+WITH_THREADS = 40
 TABLES = ("p", "c", "k")
 # Only some builds of SQLite have `sqlite_stat4`, for more numbers of ANALYZE.
 DUMPS = [*(f"SELECT rowid, * FROM {table} ORDER BY rowid" for table in TABLES), "SELECT name FROM sqlite_master WHERE name <> 'sqlite_stat4' AND name NOT LIKE 'words%' ORDER BY name"]
@@ -983,7 +983,7 @@ def main():
         folder = pathlib.Path(name)
         programs.build(folder)
         seen = collections.Counter()
-        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        with concurrent.futures.ThreadPoolExecutor(programs.JOBS) as pool:
             for job in concurrent.futures.as_completed([pool.submit(play, folder, kind, seed) for kind, count in counts.items() for seed in range(first, first + count)]):
                 seen += job.result()
     both = ("made again on newer pages", "commits refused because of a deferred key", "BEGIN CONCURRENT: failed", "BEGIN CONCURRENT: ended by OR ROLLBACK", "sqlite3: committed", "hash joins in commits", "the log started again beside an open concurrent transaction", "a full-text index is right", *KINDS)
