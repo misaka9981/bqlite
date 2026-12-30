@@ -22,6 +22,14 @@ This shows which rows each commit changes, whoever makes it:
   bqlite watch FILE [TABLE...]    follow these tables, or all of them, until Ctrl-C. With --json, print a JSON object for each change.
                                   With --once, end after the first commit that changed one of them
 
+These keep work for later in the table "jobs" of the database:
+  bqlite jobs add FILE QUEUE BODY       add a job. With --delay 10m, it waits so long. With --key KEY, only if no job with this key waits or runs
+  bqlite jobs work FILE QUEUE PROGRAM   run the program for each job, with the body as its input, until Ctrl-C. Status 0 means done.
+                                        With --sql before the program, its output is SQL that runs exactly once. With --once, end when no
+                                        job is due. With --jobs 4, run so many at the same time
+  bqlite jobs list FILE [QUEUE]         count the jobs of each queue, or show those of one
+  bqlite jobs retry FILE QUEUE ID       give a dead job new tries
+
 These are for tests and for looking inside:
   bqlite create FOLDER NAME       make an empty database
   bqlite info FILE                show the header of the file
@@ -46,6 +54,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             "parallel" => if count >= 3 { run_parallel(args[1], args.view_of()[2..])? } else { say_wrong_usage("usage: bqlite parallel FILE SCRIPT...") },
             "archive" | "history" | "restore" => run_archive_command(args),
             "watch" => run_watch(args.view_of()[1..]),
+            "jobs" => run_jobs(args.view_of()[1..]),
             "parse" => if count == 2 { run_parse(args[1])? } else { say_wrong_usage("usage: bqlite parse SCRIPT") },
             _ => {
                 if args[0].starts_with("-") { return say_wrong_usage("there is no option ${args[0]}. To see what bqlite can do, run: bqlite --help") }

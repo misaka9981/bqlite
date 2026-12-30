@@ -1,0 +1,97 @@
+namespace bqlite
+
+// `bqlite jobs`: its arguments, and what it prints.
+
+const JOBS_USAGE: str = r#"usage: bqlite jobs add FILE QUEUE BODY [--delay TIME] [--key KEY]
+       bqlite jobs work FILE QUEUE [--once] [--jobs N] [--sql] PROGRAM [ARGUMENT...]
+       bqlite jobs list FILE [QUEUE]
+       bqlite jobs retry FILE QUEUE ID"#
+const MOST_THREADS: u64 = 64
+
+/// Returns the exit status: 0 for success, 1 for failure, 2 for wrong arguments.
+fn run_jobs(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 2 { return say_wrong_usage(JOBS_USAGE) }
+    let path = args[1].clone()
+    try {
+        match args[0] {
+            "add" => {
+                let .Some(options) = read_options(args, 4, ["--delay", "--key"]) else { return say_wrong_usage(JOBS_USAGE) }
+                let delay = if options[0] is .Some(text) { read_duration(text, "smhd") ?? fail Refused { reason: "$text is not a time for --delay. Write it like 30s, 10m, 2h, or 7d" } } else { 0 }
+                add_job(path, args[2], args[3], options[1], delay)?
+            }
+            "work" => {
+                let (once, is_sql, threads, at): (bool, bool, u64, u64) = (false, false, 1, 3)
+                while at < args.len() && args[at].starts_with("-") {
+                    match args[at] {
+                        "--once" => once = true,
+                        "--sql" => is_sql = true,
+                        "--jobs" => { at += 1; threads = if at < args.len() { std.num.parse_u64(args[at]) ?? 0 } else { 0 } }
+                        _ => return say_wrong_usage(JOBS_USAGE),
+                    }
+                    at += 1
+                }
+                if at >= args.len() { return say_wrong_usage(JOBS_USAGE) }
+                if threads == 0 || threads > MOST_THREADS { fail Refused { reason: "--jobs needs a number from 1 to $MOST_THREADS" } }
+                let environment = ["${std.sys.decode_utf8_lossy(entry.key.view_of().to_vec())}=${std.sys.decode_utf8_lossy(entry.value.view_of().to_vec())}" for entry in std.sys.Env.vars_bytes()]
+                let options = WorkOptions { queue: args[2].clone(), program: args[at..].to_vec(), is_sql, once, hour: test_hour(), environment }
+                return work_on(path, options, threads)?
+            }
+            "list" => if args.len() <= 3 { list_jobs(path, if args.len() == 3 { args[2].clone() } else { "" })? } else { return say_wrong_usage(JOBS_USAGE) },
+            "retry" => {
+                if args.len() != 4 { return say_wrong_usage(JOBS_USAGE) }
+                let id = std.num.parse_i64(args[3]) ?? fail Refused { reason: "${args[3]} is not the number of a job. To see the numbers, run: bqlite jobs list $path ${args[2]}" }
+                let database = open_for_command(path)
+                defer database.close()
+                let queue = JobQueue.open(database, 1, args[2], test_hour())?
+                defer queue.close()
+                queue.retry(id, unix_time())?
+                std.sys.Stdio.write_out("job $id of ${args[2]} waits again, with $MOST_TRIES new tries\n")?
+            }
+            _ => return say_wrong_usage(JOBS_USAGE),
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path, .. } => say_no("jobs: $path: $kind"),
+        Refused { reason } => say_no("jobs: $reason"),
+    }
+}
+
+/// A command waits for others as long as a session of `parallel` does.
+fn open_for_command(path: str) -> Database needs { std.sys.Env } { Database { busy_timeout: PARALLEL_BUSY_TIMEOUT, ..open_database(path) } }
+
+fn add_job(path: str, name: str, body: str, key: Option<str>, delay: i64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    if name.is_empty() { fail Refused { reason: "the name of the queue is empty" } }
+    let database = open_for_command(path)
+    defer database.close()
+    let queue = JobQueue.open(database, 1, name, test_hour())?
+    defer queue.close()
+    // Whole seconds, as the default of the column. So jobs of `add` and of SQL run in the order in which they came.
+    let now = unix_time()
+    let (id, is_new) = queue.add(body, key, if delay == 0 { now - now % 1000 } else { now + delay })?
+    std.sys.Stdio.write_out(if is_new { "job $id waits in $name\n" } else { "job $id of $name has this key and is not done yet, so there is no new one\n" })?
+}
+
+fn work_on(path: str, options: WorkOptions, threads: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Refused } {
+    let database = open_database(path)
+    defer database.close()
+    // A missing file is an error before anything starts. A missing table is none, because the first job makes it.
+    database.open_session(threads + 1)?.close()
+    std.sys.Stdio.eprintln("working on ${options.queue} in $path. ${if options.once { "This ends when no job is due" } else { "Ctrl-C ends this" }}")
+    let report = work_together(database, options, threads)?
+    std.sys.Stdio.eprintln("${report.done} job${if report.done == 1 { "" } else { "s" }} done, ${report.failed} failed ${if report.failed == 1 { "try" } else { "tries" }}")
+    if report.error is .Some(reason) { fail Refused { reason } }
+    0
+}
+
+fn list_jobs(path: str, name: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let database = open_for_command(path)
+    defer database.close()
+    let queue = JobQueue.open(database, 1, name, test_hour())?
+    defer queue.close()
+    let (names, rows) = queue.list(unix_time())?
+    if rows.is_empty() { return std.sys.Stdio.write_out("there are no jobs${if name.is_empty() { "" } else { " in $name" }}\n")? }
+    let (printer, lines) = (Printer.new(Format.new(.Column), names), std.bytes.Bytes.new())
+    for row in rows { printer.row(mut lines, row) }
+    printer.end(mut lines)
+    std.sys.Stdio.write_out(lines)?
+}

@@ -185,6 +185,66 @@ What it does not do:
 - The log of the database cannot start again while the watcher still needs it. Next to busy sessions of bqlite, it can grow by the commits of a few seconds. Next to a `sqlite3` that writes without any pause, it grows until the next pause. If nobody reads the output, as in `| less`, it grows until somebody does.
 - `sqlite3` can change the end of a long value without writing its row. When that happens for the first time in a table, the watcher reads all rows of this table once.
 
+### Work for later
+
+`bqlite jobs` keeps work that must happen later, such as sending a mail, in a table next to its data. A job is saved together with the order that it belongs to, or not at all. It needs no server, only a program of yours.
+
+```sh
+./bqlite shop.db "PRAGMA journal_mode = WAL" "CREATE TABLE sales(item, n)" "CREATE TABLE totals(item PRIMARY KEY, n)"
+./bqlite jobs add shop.db mail ann@example.com
+sqlite3 shop.db "BEGIN; INSERT INTO sales VALUES ('tea', 2); INSERT INTO jobs(queue, body) VALUES ('mail', 'bob@example.com'), ('totals', 'tea'); COMMIT"
+./bqlite jobs list shop.db
+
+cat > send-mail <<'END'
+#!/bin/sh
+read address
+echo "to $address: thank you"
+END
+cat > new-totals <<'END'
+#!/bin/sh
+item=$(sed "s/'/''/g")    # in SQL, a quote inside a text is written twice
+echo "INSERT OR REPLACE INTO totals SELECT item, sum(n) FROM sales WHERE item = '$item';"
+END
+chmod +x send-mail new-totals
+./bqlite jobs work shop.db mail --once ./send-mail
+./bqlite jobs work shop.db totals --once --sql ./new-totals
+./bqlite shop.db "SELECT * FROM totals"
+```
+
+As a script, with an empty folder, this prints:
+
+```text
+wal
+job 1 waits in mail
+queue   waiting  running  dead
+------  -------  -------  ----
+mail          2        0     0
+totals        1        0     0
+working on mail in shop.db. This ends when no job is due
+to ann@example.com: thank you
+to bob@example.com: thank you
+2 jobs done, 0 failed tries
+working on totals in shop.db. This ends when no job is due
+1 job done, 0 failed tries
+tea|2
+```
+
+The worker starts the program for each job, without a shell. The program reads the body of the job from its input, and finds the queue, the number of the job, and the number of the try in `BQLITE_QUEUE`, `BQLITE_JOB`, and `BQLITE_TRY`. Status 0 means that the job is done, and then its row is deleted. Without `--once`, the worker goes on until Ctrl-C, and starts a new job about 0.1 seconds after its commit. `--jobs 4` runs four programs at the same time, and you can start more workers whenever you want.
+
+- **How often a job runs:** at least once. If the worker is killed or the power fails, nobody knows whether the mail was sent, so after 30 seconds another worker runs the job again. The same happens if a worker stands still for so long, for example because the computer sleeps. So the program must be able to do the same job twice.
+- **`--sql`** is for work inside the database, and this counts exactly once. The output of the program is SQL, and it commits together with the end of the job. The program itself can still run twice, but the SQL of only one run counts. The SQL cannot have `BEGIN`, `COMMIT`, or `ROLLBACK`.
+- **If the program fails,** the job waits for 1 second, then for 16, 81, 256, and so on, up to a day. After 20 tries, in about a week, it is dead: it stays in the table with the last error, until `./bqlite jobs retry shop.db mail ID` gives it new tries. This shows them all: `SELECT * FROM jobs WHERE state = 'dead'`.
+- **`add --delay 10m`** waits before the first try. In SQL, set `due` to a time in seconds, such as `unixepoch() + 600`.
+- **`add --key ann`** adds nothing if this queue has a job with this key that is not done and not dead. In SQL, use `INSERT OR IGNORE`.
+- **Ctrl-C** lets the running programs finish for up to 8 seconds. Then it ends them, and their jobs wait for the next worker. A second Ctrl-C does that at once.
+
+What it does not do:
+
+- It does not end a program that hangs. The worker holds its job for as long as the program runs. If you need a limit, build it into the program.
+- If only the worker is killed, its program goes on, also while another worker runs the job again.
+- The oldest job starts first, but with several workers, or after a failed try, a later one can be done before it.
+- The number of a job can be used again after the job is done. If you need a name that stays, put it into the body.
+
 ## More SQL
 
 Each example from here on starts with an empty file, as in `./bqlite more.db`.
@@ -391,6 +451,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_backup.py` | A copy has the bytes that `sqlite3` gives for the same commit, for every page size and also for tables that bqlite cannot read. While eight sessions and `sqlite3` write, each copy is the state after the first N commits, and has all that were answered before it began. After 30 kills, there is no backup or a right one. A damaged database or a name that exists gives an error, and changes no file |
 | `tests/compare_archive.py` | While both programs write, with `VACUUM`, checkpoints of all kinds, and long readers, no commit is missing in the archive, and each one comes back with the bytes that `sqlite3` gave for it. After 15 kills of the archiver and the writers, `history` says where commits can be missing. With `--keep`, each state that must stay comes back while old files go, also after kills. What happens to the database while no archiver runs is never taken for a log that goes on. For more than 400 damaged archives, there is the right file or an error |
 | `tests/compare_watch.py` | Random commits of both programs, with `VACUUM`, `ALTER TABLE`, and checkpoints. The lines of `watch --json` turn a copy of the first rows into the rows after each commit. Next to busy sessions, and together with an archiver, the log starts again |
+| `tests/compare_jobs.py` | While `sqlite3` adds jobs, 20 workers of `bqlite jobs` are killed. No job is lost, no two workers have one at the same time, and with `--sql` each one counts exactly once, with a log and with a journal. Fixed cases cover the time until a worker wakes, programs that fail, hang, or take longer than a hold, a worker that stands still, and Ctrl-C |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

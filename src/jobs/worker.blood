@@ -1,0 +1,237 @@
+namespace bqlite
+
+// `bqlite jobs work`: takes one job after the other, and runs a program for each.
+//
+//   thread 1    session 1    take, run ./send-mail, finish, take ...
+//   thread 2    session 2    take, run ./send-mail, finish, take ...
+//   main                     waits for Ctrl-C, and tells the others through `Stop`
+//
+// The program runs outside of any transaction. While it runs, its worker holds the job for longer three times in each `HOLD`.
+
+struct WorkOptions {
+    queue: str,
+    /// The program and its arguments. No shell reads them.
+    program: Vec<str>,
+    /// Whether the output of the program is SQL.
+    is_sql: bool,
+    /// Whether to end when no job is due.
+    once: bool,
+    /// See `test_hour`.
+    hour: i64,
+    /// What the program gets, without the three variables about its job.
+    environment: Vec<str>,
+}
+
+/// How the threads hear that they must end. Every time is one of `Clock.now`, in nanoseconds.
+struct Stop {
+    /// When the running programs are killed. 0 while nobody wants to stop.
+    at: std.sync.Atomic<u64>,
+    /// How many threads still work.
+    working: std.sync.Atomic<u64>,
+    /// How long the running programs can go on after the first Ctrl-C, in nanoseconds.
+    time_to_finish: u64,
+}
+
+/// The same time in milliseconds. In tests it is shorter: see `test_hour`.
+const TIME_TO_FINISH: i64 = 8000
+/// How often a worker looks for commits and for the end, in milliseconds. While something ends, the main thread looks more often.
+const WORKER_LOOKS_EVERY: i64 = 100
+const END_LOOKS_EVERY: u64 = 10
+/// For how long one try to get a lock waits. Between two tries, a worker sees that it must stop.
+const WORKER_PATIENCE: u64 = 1000
+/// How many bytes of the errors of a program stay in the table.
+const LONGEST_ERROR: u64 = 1000
+
+fn Stop.new(threads: u64, hour: i64) -> Stop {
+    Stop { at: std.sync.Atomic.new(0u64), working: std.sync.Atomic.new(threads), time_to_finish: (TIME_TO_FINISH * hour / 3600000).to_u64() * 1000000 }
+}
+
+/// The first call lets the running programs finish. The second one ends them now.
+fn Stop.ask(stop: Stop) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let (_, is_first) = stop.at.compare_exchange(0, now + stop.time_to_finish, .SeqCst, .SeqCst)
+    if !is_first { stop.at.store(now, .SeqCst) }
+}
+
+/// For a thread that ends because of an error. It does not count as a second Ctrl-C.
+fn Stop.ask_once(stop: Stop) needs { std.sys.Clock } { if !stop.is_asked() { stop.ask() } }
+
+fn Stop.is_asked(stop: Stop) -> bool { stop.at.load(.SeqCst) != 0 }
+
+/// Whether the time of the running programs is over.
+fn Stop.is_over(stop: Stop) -> bool needs { std.sys.Clock } { stop.is_asked() && std.sys.Clock.now() >= stop.at.load(.SeqCst) }
+
+/// What a thread did, and why it could not go on.
+struct WorkerReport { done: u64, failed: u64, error: Option<str> }
+
+/// The program cannot start at all. That is no fault of the job.
+struct CannotStart { reason: str }
+
+fn unix_time() -> i64 needs { std.sys.Clock } { std.i64.div_floor(std.sys.Clock.wall().ns, 1000000) }
+
+/// Works in this many threads until the user stops them, or with `once` until no job is due.
+fn work_together(database: Database, options: WorkOptions, threads: u64) -> WorkerReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let stop = Stop.new(threads, options.hour)
+    let all = WorkerReport { done: 0, failed: 0, error: .None }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<WorkerReport, std.tasks.NoError>>()
+        for i in 0..threads { tasks.push_linear(fork { work_alone(database.share(), i + 1, options, stop) }) }
+        while stop.working.load(.SeqCst) > 0 {
+            let pause = if options.once || stop.is_asked() { END_LOOKS_EVERY } else { WORKER_LOOKS_EVERY.to_u64() }
+            if (std.sys.Signals.wait(signals, .Some(pause * 1000000)) ?? .None) is .Some(_) { stop.ask() }
+        }
+        Vec.drain_with(move tasks) { move task =>
+            let report = task.join_ok()
+            all.done += report.done
+            all.failed += report.failed
+            if all.error.is_none() { all.error = report.error }
+        }
+    }
+    all
+}
+
+/// One thread. If the database or the program does not work, all threads stop.
+fn work_alone(move database: Database, number: u64, options: WorkOptions, stop: Stop) -> WorkerReport needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let report = WorkerReport { done: 0, failed: 0, error: .None }
+    defer {
+        database.close()
+        let _ = stop.working.fetch_sub(1, .SeqCst)
+    }
+    database.busy_timeout = WORKER_PATIENCE
+    try {
+        let queue = JobQueue.open(database, number, options.queue, options.hour)?
+        defer queue.close()
+        // The number of the process helps a person. The random one makes the text different for each thread, and on every computer.
+        queue.worker = "${std.sys.Process.pid()}-${queue.session.pager.facts.random.next() >> 32}"
+        while !stop.is_asked() {
+            let found = try { queue.look()? } catch { Refused { reason } => if is_busy(reason) { continue } else { fail Refused { reason } }, _ => ? }
+            match found {
+                .Job(job) => queue.run_job(job, options, stop, mut report)?,
+                .Nothing(next) => { if options.once { break }; queue.wait(database.path, next, stop)? }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path, .. } => report.error = .Some("$path: $kind"),
+        Refused { reason } => report.error = .Some(reason),
+    }
+    if report.error.is_some() { stop.ask_once() }
+    report
+}
+
+enum NextJob {
+    Job(Job),
+    /// When the next one is due, if somebody knows that.
+    Nothing(Option<i64>),
+}
+
+/// Takes a job if one is due. Only then this needs the lock of writers.
+fn JobQueue.look(mut q: JobQueue) -> NextJob needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        let next = q.next_due()?
+        let .Some(due) = next else { return .Nothing(.None) }
+        if due > unix_time() { return .Nothing(next) }
+        // Another worker can be faster. Then the next job is another one.
+        if q.take(unix_time())? is .Some(job) { return .Job(job) }
+    }
+}
+
+/// Sleeps until this time, or until somebody makes a commit.
+fn JobQueue.wait(mut q: JobQueue, path: str, until: Option<i64>, stop: Stop) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        let left = if until is .Some(time) { time - unix_time() } else { WORKER_LOOKS_EVERY }
+        if left <= 0 || stop.is_asked() { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(left, WORKER_LOOKS_EVERY)))
+        if !is_still_there(path, q.session.pager.file)? { fail Refused { reason: "somebody replaced or removed $path" } }
+        if (try { q.session.pager.is_behind()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => false, _ => ? }) { return }
+    }
+}
+
+/// Runs the program for this job, and writes how it ended.
+fn JobQueue.run_job(mut q: JobQueue, job: Job, options: WorkOptions, stop: Stop, mut report: WorkerReport) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let who = "job ${job.id} of ${q.name}"
+    let end = try { q.run_program(job, options, stop)? } catch {
+        CannotStart { reason } => {
+            let _ = q.finish_patiently(job, .GivenBack, stop)?
+            fail Refused { reason: "cannot start ${options.program[0]}: $reason. $who waits for the next worker" }
+        },
+        _ => ?
+    }
+    match if end is .Some(end) { q.finish_patiently(job, end, stop)? } else { JobFate.Lost } {
+        .Done => report.done += 1,
+        .Again { reason, wait } => { report.failed += 1; std.sys.Stdio.eprintln("$who failed in try ${job.tries} and gets the next one in ${(wait + 999) / 1000} seconds: $reason") }
+        .Dead(reason) => { report.failed += 1; std.sys.Stdio.eprintln("$who is dead after ${job.tries} tries: $reason") }
+        .GivenBack => std.sys.Stdio.eprintln("$who did not finish in time. It waits for the next worker"),
+        .Lost => std.sys.Stdio.eprintln("$who belongs to another worker now, because this one could not hold it. It can run twice"),
+    }
+}
+
+/// The end of a job must get into the table, however long somebody else is in the way. After the time to stop, the hold of the job must end
+/// by itself.
+fn JobQueue.finish_patiently(mut q: JobQueue, job: Job, end: JobEnd, stop: Stop) -> JobFate needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    loop {
+        try { return q.finish(job, end, unix_time())? } catch {
+            Refused { reason } => if !is_busy(reason) || stop.is_over() { fail Refused { reason: "the end of job ${job.id} was not saved, so it will run again: $reason" } },
+            _ => ?
+        }
+    }
+}
+
+/// Runs the program, and holds the job meanwhile. Returns `None` if another worker has the job now.
+fn JobQueue.run_program(mut q: JobQueue, job: Job, options: WorkOptions, stop: Stop) -> Option<JobEnd> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Refused, CannotStart } {
+    let command = std.sys.command(options.program[0])
+    command.args = options.program.view_of()[1..].to_vec()
+    let environment = options.environment.clone()
+    for line in ["BQLITE_QUEUE=${q.name}", "BQLITE_JOB=${job.id}", "BQLITE_TRY=${job.tries}"] { environment.push(line.clone()) }
+    command.env = .Some(environment)
+    // It has a process group of its own. So Ctrl-C does not reach it, and it can finish.
+    let piped = std.sys.SpawnOptions { stdout: if options.is_sql { .Capture } else { .Inherit }, ..std.sys.SpawnOptions.piped() }
+    let child = try { std.sys.spawn_io(command, piped)? } catch { std.sys.IoError { kind, .. } => fail CannotStart { reason: "$kind" } }
+    // This also ends what the program left running behind it.
+    defer child.abort()
+
+    let input = bytes_of(job.body)
+    let sent: u64 = 0
+    let errors = std.bytes.Bytes.new()
+    let third = q.time(HOLD).to_u64() * 1000000 / 3
+    let hold_again = std.sys.Clock.now() + third
+    let exit = loop {
+        if sent < input.len() {
+            sent += try { child.write_some(input.view_of()[sent..])? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                // A program does not have to read its input.
+                std.sys.IoError { .. } => input.len() - sent,
+            }
+        }
+        if sent == input.len() { child.close_stdin() }
+        let found = child.wait_within(if sent < input.len() { 1000000 } else { std.num.min(third, WORKER_LOOKS_EVERY.to_u64() * 1000000) })?
+        pass_errors_on(mut child, mut errors)
+        if found is .Some(exit) { break exit }
+        if stop.is_over() { return .Some(.GivenBack) }
+        if std.sys.Clock.now() >= hold_again {
+            // If somebody is in the way, the next round tries again.
+            let held = try { q.hold(job, unix_time())? } catch { Refused { reason } => if is_busy(reason) { continue } else { fail Refused { reason } }, _ => ? }
+            if !held { return .None }
+            hold_again = std.sys.Clock.now() + third
+        }
+    }
+    if !(exit is .Code { code: 0 }) {
+        let status = match exit { .Code { code } => "status $code", .Signal { number } => "signal $number", .Unknown => "an unknown status" }
+        let text = std.text.trim(std.sys.decode_utf8_lossy(errors.into_vec())).clone()
+        return .Some(.Failed(if text.is_empty() { status } else { "$status: $text" }))
+    }
+    let sql = std.bytes.Bytes.new()
+    if options.is_sql { while (child.read_stdout_within(mut sql, 0) ?? 0) > 0 {} }
+    .Some(try { JobEnd.Done(sql.to_str()?) } catch { std.Malformed { .. } => .Failed("its SQL is not UTF-8 text") })
+}
+
+/// Shows what the program wrote as errors since the last time, and keeps the end of it.
+fn pass_errors_on(mut child: std.sys.IoChild, mut last: std.bytes.Bytes) needs { std.sys.Stdio } {
+    let new = std.bytes.Bytes.new()
+    while (child.read_stderr_within(mut new, 0) ?? 0) > 0 {}
+    if new.is_empty() { return }
+    std.sys.Stdio.write_err_bytes(new) ?? ()
+    last.push_bytes(new)
+    if last.len() > LONGEST_ERROR { last = std.bytes.Bytes.from_vec(last.view_of()[last.len() - LONGEST_ERROR..].to_vec()) }
+}

@@ -28,7 +28,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 16. Block 17 is next.
+Done: blocks 1 to 17.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -1120,3 +1120,26 @@ before:   root - 4 5 6 7        after:   root - 4 5 9 6 7        the commit wrot
 - **The watcher must not keep the log.** sqlite3 copies the log only up to the oldest reader, and the watcher is one commit behind at that moment. So if the log is long, the watcher copies the rest itself.
 - **Measured:** a line comes about 70 ms after the commit, and 115 ms at most. In a table with 1,000,000 rows, a commit of one row costs 1 ms of CPU. To read the whole table takes 78 ms.
 - **Not covered:** next to eight sessions that never pause, the log grew to 77 to 91 MB, and not to 5. An archiver has the same effect. Next to a sqlite3 that never pauses, it grows until it does.
+
+### 17b: a queue in a plain table
+
+```text
+waiting ---- take ----> running ---- done ----> the row is deleted
+   ^                       |
+   +------- failed --------+---- the 20th try failed ----> dead ---- retry ----> waiting
+```
+
+| File | Owns |
+|---|---|
+| `src/jobs/queue.blood` | The table `jobs`, and every change of a job. Each one is a short transaction |
+| `src/jobs/worker.blood` | Threads, the program, holding a job while it runs, and Ctrl-C |
+| `src/jobs/commands.blood` | Arguments, and what the user sees |
+| `tests/compare_jobs.py` | 20 kills with a log and with a journal, slow and failing programs |
+
+- **A worker has no lock while its program runs.** That can take minutes. It only writes into the row who holds the job, and until when. If the worker is killed, this time ends, and another one takes the job.
+- **`due` always answers one question:** from when on may a worker take this job? For a running job, that is the end of its hold. So one index is enough for new jobs, delays, retries, and workers that are gone.
+- **The end counts only if the worker still holds the job.** Otherwise it writes nothing.
+- **At least once, or exactly once.** Nobody can send a mail and commit in one step, so a program can run twice. But with `--sql`, its output and the end of the job are one transaction. However often the program runs, its SQL counts once.
+- **Nobody asks the table again and again.** A worker without a job looks at the number of commits every 100 ms, and reads the table only if there is a new one.
+- **Measured:** one worker does about 80 jobs per second with the program `true`, and about 55 with `--sql`. It starts a program at most 270 ms after a commit of sqlite3.
+- **Not covered:** a program that hangs holds its job for as long as it runs. If only the worker is killed, its program goes on.

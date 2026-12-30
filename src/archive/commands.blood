@@ -16,7 +16,7 @@ fn run_archive_command(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, st
                 let (once, words): (bool, Vec<str>) = (false, [])
                 for i in 0..count { if i >= 3 && args[i] == "--once" && !once { once = true } else { words.push(args[i].clone()) } }
                 let .Some(keep) = read_options(words, 3, ["--keep"]) else { return say_wrong_usage(ARCHIVE_USAGE) }
-                archive_database(args[1], args[2], if keep[0] is .Some(text) { .Some(read_duration(text)?) } else { .None }, once)?
+                archive_database(args[1], args[2], if keep[0] is .Some(text) { .Some(read_duration(text, "hd") ?? fail Refused { reason: "$text is not a time for --keep. Write it like 7d for 7 days, or like 36h for 36 hours" }) } else { .None }, once)?
                 0
             }
             "history" => {
@@ -52,14 +52,16 @@ fn read_options(args: [str], first: u64, names: [str]) -> Option<Vec<Option<str>
     .Some(values)
 }
 
-/// Milliseconds from a text such as 7d or 36h. With the variable BQLITE_TEST_HOUR, an hour has fewer of them, because tests cannot wait so long.
-fn read_duration(text: str) -> i64 needs { std.sys.Env } fails { Refused } {
-    let hour = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_HOUR") ?? "") ?? 3600000
-    let hours: u64 = if text.ends_with("d") { 24 } else if text.ends_with("h") { 1 } else { 0 }
-    let count = if hours > 0 { std.num.parse_u64(text[..text.len() - 1]) ?? 0 } else { 0 }
-    if count == 0 || count > 1000000 { fail Refused { reason: "$text is not a time for --keep. Write it like 7d for 7 days, or like 36h for 36 hours" } }
-    (count * hours * hour).to_i64()
+/// Milliseconds from a text such as 7d or 36h. `units` are the letters that may stand behind the number. `None` if it is no such time.
+fn read_duration(text: str, units: str) -> Option<i64> needs { std.sys.Env } {
+    if text.is_empty() || !units.contains(text[text.floor_char_boundary(text.len() - 1)..]) { return .None }
+    let unit: i64 = match text.byte(text.len() - 1) { 's' => 1000, 'm' => 60000, 'h' => 3600000, _ => 86400000 }
+    let count = std.num.parse_u64(text[..text.len() - 1]) ?? 0
+    if count == 0 || count > 1000000 { .None } else { .Some(count.to_i64() * unit * test_hour() / 3600000) }
 }
+
+/// How many milliseconds an hour has. With the variable BQLITE_TEST_HOUR it has fewer, because tests cannot wait so long.
+fn test_hour() -> i64 needs { std.sys.Env } { (std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_HOUR") ?? "") ?? 3600000).to_i64() }
 
 fn archive_database(path: str, folder: str, keep_for: Option<i64>, once: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let database = open_database(path)
