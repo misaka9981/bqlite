@@ -1,0 +1,428 @@
+namespace bqlite
+
+// The archiver on the simulated disk: the power goes, a call fails, or somebody else commits, at every step. The database is the one of
+// group_tests.blood: a table of counters. tests/compare_archive.py uses real files, sqlite3, and programs that are killed.
+
+const ARCHIVE: str = "/data/archive"
+const RESTORED: str = "/data/restored.db"
+
+/// So many frames make the log long. One commit has two.
+const LONG_LOG: u64 = 5
+
+@derive(Copy, Eq, Show)
+priv enum ArchiveStep {
+    /// A commit of another program, by this session.
+    Commit(u64),
+    Start,
+    Look,
+    /// The archiver ends, and keeps no lock.
+    End,
+}
+
+/// The log starts again twice. One archiver goes on in a log with frames, and one in an empty log.
+const ARCHIVE_STORY: [ArchiveStep; 18] = [.Commit(1), .Start, .Commit(1), .Look, .Commit(2), .Commit(1), .Look, .End, .Start, .Commit(2), .Look, .End, .Commit(1), .Start, .Look, .Commit(2), .Commit(2), .Look]
+
+/// What happened in a story so far.
+priv struct ArchiveTruth {
+    /// The commits, each one by its session, and how many of them were answered. The last one can be without an answer.
+    commits: Vec<u64>,
+    answered: u64,
+    /// How many commits were there when the archiver answered the last time.
+    archived: u64,
+    /// The first error of the archiver.
+    error: Option<str>,
+}
+
+priv fn open_archiver() -> Archiver needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Refused } {
+    let db = Pager.open(SCHOOL)?
+    db.wal.many = LONG_LOG
+    Archiver.open(move db, SCHOOL, ARCHIVE)?
+}
+
+/// The call number `at` of one kind fails. The calls are counted outside, because a story has several archivers.
+priv layer FailsOnce(calls: std.sync.Shared<std.sync.Mutex<u64>>, kind: str, at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { fail_at(calls, at, kind == "look")?; std.sys.Fs.exists(path)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { fail_at(calls, at, kind == "look")?; std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { fail_at(calls, at, kind == "look")?; std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { fail_at(calls, at, kind == "look")?; std.sys.Fs.stat_fd(fd)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail_at(calls, at, kind == "look")?; std.sys.Fs.size(fd)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { fail_at(calls, at, kind == "open")?; std.sys.Fs.open(path, how)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail_at(calls, at, kind == "open")?; std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { fail_at(calls, at, kind == "open")?; std.sys.Fs.create_dir_mode(path, mode)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { fail_at(calls, at, kind == "lock" && !(how is .RangeUnlock { .. }))?; std.sys.Fs.lock(fd, how)? }
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail_at(calls, at, kind == "read")?; std.sys.Fs.read_at(fd, from, len, mut into)? }
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { fail_at(calls, at, kind == "write")?; std.sys.Fs.write_at(fd, from, bytes)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail_at(calls, at, kind == "write")?; std.sys.Fs.write_all(fd, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { fail_at(calls, at, kind == "write")?; std.sys.Fs.truncate(fd, len)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { fail_at(calls, at, kind == "sync")?; std.sys.Fs.sync(fd, how)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail_at(calls, at, kind == "sync")?; std.sys.Fs.sync_dir_os(dir)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail_at(calls, at, kind == "name")?; std.sys.Fs.link_os(from, to)? }
+    fn remove(path: str) fails { std.sys.IoError } { fail_at(calls, at, kind == "name")?; std.sys.Fs.remove(path)? }
+    ..
+}
+
+/// The writer does not wait for the disk, as sqlite3 with `PRAGMA synchronous = NORMAL`: it only syncs a new header of the log.
+priv layer SyncsOnlyHeader(new_headers: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, from: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if from == 0 && bytes.len() == WAL_HEADER_SIZE { std.sync.Shared.with_mutex<u64, ()>(new_headers, |mut n: u64| { n = 1 }) }
+        std.sys.Fs.write_at(fd, from, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sync.Shared.with_mutex<u64, u64>(new_headers, |mut n: u64| -> u64 { let old = n; n = 0; old }) == 1 { std.sys.Fs.sync(fd, how)? }
+    }
+    ..
+}
+
+/// Runs the story until something fails. Only calls of the archiver count for `FailsOnce`, and not those of the writer.
+priv fn tell(calls: std.sync.Shared<std.sync.Mutex<u64>>, kind: str, at: u64, syncs: bool) -> ArchiveTruth needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let truth = ArchiveTruth { commits: [], answered: 0, archived: 0, error: .None }
+    let writer = Pager.open(SCHOOL) ?? return truth
+    defer writer.kill()
+    let new_headers: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move new_headers)
+    // There is at most one.
+    let archivers = Vec.new_linear<Archiver>()
+    defer Vec.drain_with(move archivers) { move a => a.close() }
+    for step in ARCHIVE_STORY {
+        if step is .Commit(session) {
+            truth.commits.push(session)
+            try { if syncs { change_alone(mut writer, session)? } else { provide { SyncsOnlyHeader(new_headers) } { change_alone(mut writer, session)? } } } catch { std.sys.IoError { .. } | Refused { .. } => return truth }
+            truth.answered += 1
+            continue
+        }
+        let has_all = true
+        provide { FailsOnce(calls, kind, at) } {
+            try {
+                match step {
+                    .Start => {
+                        archivers.push_linear(open_archiver()?)
+                        has_all = !(archivers[0].start()? is .GoesOn)
+                    }
+                    .Look => assert archivers[0].look()?,
+                    _ => { if archivers.try_remove(0) is .Some(a) { a.close() } }
+                }
+            } catch {
+                std.sys.IoError { kind: why, .. } => { truth.error = .Some("$why") }
+                Refused { reason } => { truth.error = .Some(reason) }
+            }
+        }
+        if truth.error.is_some() { return truth }
+        if has_all { truth.archived = truth.commits.len() }
+    }
+    truth
+}
+
+/// Restores every commit of the archive, and checks that it is the state after the first commits of `commits`. In a run, each one has one
+/// commit more than the one before it. Returns how many commits the newest one has, and how many runs there are.
+priv fn check_all_commits(commits: [u64]) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let archive = Archive.open(ARCHIVE)?
+    assert archive.bad.is_empty()
+    let (newest, runs) = (0u64, 0u64)
+    for run in archive.summaries(true) {
+        assert run.problem is .None
+        let last = (run.last ?? run.first).commit
+        for commit in run.first.commit..last + 1 {
+            let found = archive.find(.Commit(commit))?
+            assert found.commit == commit && archive.restore(found, RESTORED)? is .None
+            let counters = counters_in(RESTORED)?
+            std.sys.Fs.remove(RESTORED)?
+            let count: u64 = 0
+            for text in counters { count += std.num.parse_u64(text) ?? 0 }
+            // Each commit changes two counters.
+            count /= 2
+            assert count <= commits.len() && counters == counters_after(commits[..count])
+            assert if commit == run.first.commit { count >= newest } else { count == newest + 1 }
+            newest = count
+        }
+        runs += 1
+    }
+    (newest, runs)
+}
+
+/// The next archiver has nothing in its way, and then everything is in the archive.
+priv fn check_next_archiver(commits: [u64]) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Damaged, Refused } {
+    {
+        let next = open_archiver()?
+        defer next.close()
+        let _ = next.start()?
+        assert next.look()?
+    }
+    for entry in std.sys.Fs.list(ARCHIVE)? { assert !entry.name.contains("-unfinished-") }
+    let (newest, runs) = check_all_commits(commits)?
+    assert newest == commits.len()
+    runs
+}
+
+/// The power goes at every step whose number has this rest, divided by 4. Blood runs the tests at the same time.
+priv fn lose_power_while_archiving(rest: u64, syncs: bool) fails { std.sys.IoError, Damaged, Refused } {
+    let file = make_counters()
+    let (steps, more, gaps): (u64, u64, u64) = (rest, 0, 0)
+    let done = false
+    while !done {
+        for seed in 0..8u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                put_back(file)?
+                let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+                defer std.sync.Shared.release_mutex(move calls)
+                let _ = std.sim.Disk.run(.Cut { at: steps, before: false })?
+                let truth = tell(calls, "", 0, syncs)
+                // The story has 8 commits.
+                done = truth.archived == 8
+                let _ = std.sim.Disk.run(.CutCrash { seed })?
+                // Without syncs of the writer, only the archiver makes its commits safe.
+                let left = commits_left(truth.commits, if syncs { truth.answered } else { truth.archived })?
+                let commits = truth.commits.view_of()[..left]
+                let archived: u64 = 0
+                if std.sys.Fs.exists(ARCHIVE)? {
+                    // A commit that the database lost would fail here.
+                    archived = check_all_commits(commits)?.0
+                }
+                assert archived >= truth.archived
+                if archived > truth.archived { more += 1 }
+                if check_next_archiver(commits)? > 1 { gaps += 1 }
+            }
+        }
+        steps += 4
+    }
+    dbg("steps: $steps, more than was answered: $more, new complete copies: $gaps")
+    assert steps > 100 && more > 0 && gaps > 0
+}
+
+test "after a power loss, everything that was archived is there, 1" { lose_power_while_archiving(1, true)? }
+test "after a power loss, everything that was archived is there, 2" { lose_power_while_archiving(2, true)? }
+test "after a power loss, everything that was archived is there, 3" { lose_power_while_archiving(3, true)? }
+test "after a power loss, everything that was archived is there, 4" { lose_power_while_archiving(4, true)? }
+test "after a power loss, the archive has no commit that the database lost, 1" { lose_power_while_archiving(1, false)? }
+test "after a power loss, the archive has no commit that the database lost, 2" { lose_power_while_archiving(2, false)? }
+test "after a power loss, the archive has no commit that the database lost, 3" { lose_power_while_archiving(3, false)? }
+test "after a power loss, the archive has no commit that the database lost, 4" { lose_power_while_archiving(4, false)? }
+
+/// Without `others`, nobody else touches the log after the error. Then the next archiver has nothing to doubt.
+priv fn fail_every_call(others: bool) fails { std.sys.IoError, Damaged, Refused } {
+    let file = make_counters()
+    for kind in ["look", "open", "lock", "read", "write", "sync", "name"] {
+        let (at, errors) = (0u64, 0u64)
+        let failed = true
+        while failed {
+            at += 1
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                put_back(file)?
+                // As long as this one has the file open, nobody deletes the log.
+                let other = Pager.open(SCHOOL)?
+                defer other.kill()
+                // As in real programs, everybody has other random numbers. Otherwise its next log would have the salts that the archiver chose.
+                other.facts = SessionFacts.new(7)
+                let _ = rows_now(mut other, READ_COUNTERS)?
+                let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+                defer std.sync.Shared.release_mutex(move calls)
+                let truth = tell(calls, kind, at, true)
+                failed = std.sync.Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n }) >= at
+                assert truth.answered == truth.commits.len()
+                if truth.error is .Some(_) { errors += 1 }
+                if others {
+                    change_alone(mut other, 2)?
+                    truth.commits.push(2)
+                    assert !other.checkpoint(.Truncate)?.busy
+                    change_alone(mut other, 1)?
+                    truth.commits.push(1)
+                }
+                let runs_before: u64 = 1
+                if std.sys.Fs.exists(ARCHIVE)? {
+                    let (newest, runs) = check_all_commits(truth.commits)?
+                    assert newest >= truth.archived
+                    runs_before = std.num.max(runs, 1)
+                }
+                let runs = check_next_archiver(truth.commits)?
+                assert others || runs == runs_before
+            }
+        }
+        dbg("$kind: ${at - 1} calls failed, and the archiver ended $errors times")
+        assert errors > 3
+    }
+}
+
+test "when a call fails, the archiver holds nothing any more, and others can start the log again" { fail_every_call(true)? }
+test "when a call fails, the next archiver goes on without a gap" { fail_every_call(false)? }
+
+test "the archiver does not start the log again under a reader of the newest state" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        put_back(make_counters())?
+        let writer = Pager.open(SCHOOL)?
+        defer writer.kill()
+        let reader = Pager.open(SCHOOL)?
+        defer reader.kill()
+        let a = open_archiver()?
+        defer a.close()
+        let _ = a.start()?
+        for _ in 0..3 { change_alone(mut writer, 1)? }
+        reader.begin()?
+        let salts = reader.wal.now.salts
+        for _ in 0..3 {
+            a.pause = 0
+            assert a.look()?
+            assert a.db.wal.index()?.salts()? == salts
+            change_alone(mut writer, 2)?
+        }
+        // It did not read a page before, so all of them come from the log now.
+        assert run(mut reader, READ_COUNTERS)? == counters_after([1, 1, 1])
+        reader.rollback()
+        a.pause = 0
+        assert a.look()? && a.db.wal.index()?.salts()? != salts
+        assert check_all_commits([1, 1, 1, 2, 2, 2])? == (6, 1)
+    }
+}
+
+/// Other sessions commit, and try to copy the log and to start it again, before any call of the archiver.
+test "nothing is missing in the archive when others commit or start the log again in the middle of a look" {
+    let file = make_counters()
+    for what in [Meanwhile.Commit, .CommitAndCopyLog, .StartLogAgain] {
+        let both: u64 = 0
+        for at in 1..90u64 {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                put_back(file)?
+                let database = Database.new(SCHOOL)
+                defer database.close()
+                let writer = database.open_session(1)?
+                defer writer.close()
+                for _ in 0..2 { change_alone(mut writer, 1)? }
+                {
+                    let a = open_archiver()?
+                    defer a.close()
+                    provide { Interrupted(database, what, at), std.sys.Clock.Fixed } { let _ = a.start()? }
+                    for _ in 0..3 { change_alone(mut writer, 1)? }
+                    provide { Interrupted(database, what, at), std.sys.Clock.Fixed } { for _ in 0..2 { let _ = a.look()? } }
+                    change_alone(mut writer, 1)?
+                    let _ = a.look()?
+                }
+                // The order of the commits is known, because nobody else changes the second counter.
+                let truth = rows_now(mut writer, READ_COUNTERS)?
+                let by_other = std.num.parse_u64(truth[1]) ?? 0
+                if by_other == 4 { both += 1 }
+                assert truth[0] == "6"
+                let (newest, runs) = check_order(by_other)?
+                assert runs == 1 && newest == 6 + by_other
+            }
+        }
+        dbg("$what: all commits of the other session worked $both times")
+        assert both > 20
+    }
+}
+
+// The second archiver finds the log of the first one, or one that starts again at any moment. It may go on only if it misses nothing.
+test "an archiver that starts again while others start the log again goes on only without a gap" {
+    let file = make_counters()
+    let (goes_on, copies): (u64, u64) = (0, 0)
+    for what in [Meanwhile.Commit, .StartLogAgain] {
+        // Whether the first archiver ends just after it started the log again. Then the archive knows only the salts of the new log.
+        for is_new_log in [false, true] {
+            for at in 1..50u64 {
+                provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                    put_back(file)?
+                    let database = Database.new(SCHOOL)
+                    defer database.close()
+                    let writer = database.open_session(1)?
+                    defer writer.close()
+                    for _ in 0..2 { change_alone(mut writer, 1)? }
+                    {
+                        let a = open_archiver()?
+                        defer a.close()
+                        let _ = a.start()?
+                        a.pause = if is_new_log { 0 } else { 9 }
+                        for _ in 0..3 { change_alone(mut writer, 1)? }
+                        assert a.look()? && a.state.next_log.is_some() == is_new_log
+                    }
+                    let is_sure = {
+                        let a = open_archiver()?
+                        defer a.close()
+                        let start = provide { Interrupted(database, what, at), std.sys.Clock.Fixed } { a.start()? }
+                        change_alone(mut writer, 1)?
+                        assert a.look()?
+                        start is .GoesOn
+                    }
+                    let by_other = std.num.parse_u64(rows_now(mut writer, READ_COUNTERS)?[1]) ?? 0
+                    let (newest, runs) = check_order(by_other)?
+                    assert newest == 6 + by_other && runs == if is_sure { 1 } else { 2 }
+                    if is_sure { goes_on += 1 } else { copies += 1 }
+                }
+            }
+        }
+    }
+    dbg("the archive goes on: $goes_on, a new copy: $copies")
+    assert goes_on > 50 && copies > 5
+}
+
+/// Like `check_all_commits`, but the sessions 1 and 2 can take turns in any order. Returns the number of commits in the newest state.
+priv fn check_order(by_other: u64) -> (u64, u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let archive = Archive.open(ARCHIVE)?
+    let (newest, runs) = (0u64, 0u64)
+    for run in archive.summaries(true) {
+        assert run.problem is .None
+        for commit in run.first.commit..(run.last ?? run.first).commit + 1 {
+            let _ = archive.restore(archive.find(.Commit(commit))?, RESTORED)?
+            let counters = counters_in(RESTORED)?
+            std.sys.Fs.remove(RESTORED)?
+            assert counters[0] == counters[4] && counters[1] == counters[5]
+            let (one, two) = (std.num.parse_u64(counters[0]) ?? 0, std.num.parse_u64(counters[1]) ?? 0)
+            assert two <= by_other && (commit == run.first.commit || one + two == newest + 1)
+            newest = one + two
+        }
+        runs += 1
+    }
+    (newest, runs)
+}
+
+test "a time never goes backwards in the archive, and a clock that does changes no answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        put_back(make_counters())?
+        let writer = Pager.open(SCHOOL)?
+        defer writer.kill()
+        let a = open_archiver()?
+        defer a.close()
+        std.sys.Clock.Test.advance(std.time.millis(5000))
+        let _ = a.start()?
+        // The clock goes back to 0, and later beyond the first time.
+        for (from_zero, wait) in [(false, 1000i64), (true, 1000), (false, 1000), (false, 9000)] {
+            if from_zero { std.sys.Clock.Test.reset() }
+            std.sys.Clock.Test.advance(std.time.millis(wait))
+            change_alone(mut writer, 1)?
+            assert a.look()?
+        }
+        let archive = Archive.open(ARCHIVE)?
+        let times = [archive.find(.Commit(commit))?.time - UNIX_START for commit in 1..6u64]
+        assert times == [5000, 6000, 6000, 6000, 11000]
+        for (time, commit) in [(5000i64, 1u64), (5999, 1), (6000, 4), (10999, 4), (11000, 5), (99999, 5)] { assert archive.find(.Time(UNIX_START + time))?.commit == commit }
+        assert try { let _ = archive.find(.Time(UNIX_START + 4999))?; false } catch { Refused { reason } => reason.contains("no commit from 1970-01-01 00:00:04.999Z or before"), _ => ? }
+    }
+}
+
+test "a full disk ends the archiver, the archive stays right, and the next one goes on" {
+    let file = make_counters()
+    let stopped: u64 = 0
+    for room in 0..12u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            put_back(file)?
+            let writer = Pager.open(SCHOOL)?
+            defer writer.kill()
+            let commits: Vec<u64> = [1, 2, 1]
+            {
+                let a = open_archiver()?
+                defer a.close()
+                let _ = a.start()?
+                for session in commits { change_alone(mut writer, session)? }
+                let used: u64 = 0
+                for path in [SCHOOL, SCHOOL_LOG, "$SCHOOL-shm", "$ARCHIVE/000001.db", "$ARCHIVE/000002.log"] { used += std.sys.Fs.read(path)?.len() }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used + room * 3000 })
+                let reason = try { let _ = a.look()?; "" } catch { Refused { reason } => reason, _ => ? }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if reason != "" {
+                    assert reason.contains("000002.log cannot be written") && a.state.commit == 1
+                    stopped += 1
+                }
+            }
+            assert check_all_commits(commits)?.1 == 1
+            assert check_next_archiver(commits)? == 1
+        }
+    }
+    dbg("the disk was full $stopped times")
+    assert stopped > 3 && stopped < 12
+}

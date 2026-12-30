@@ -1,0 +1,286 @@
+namespace bqlite
+
+// The files of an archive. They have one row of numbers, in the order in which they were made:
+//
+//   000001.db    a complete copy of the database. It is a database like any other one
+//   000002.log   the commits after it
+//   000003.log   more commits, because the archiver was started again and could go on
+//   000004.db    another complete copy, because it could not go on. Commits can be missing before it
+//   000005.log   the commits after that
+//
+// A .db counts only if the .log behind it describes it. So if the archiver stops between the two, that .db is only left over.
+//
+//   .log:      | header | record | record | ...
+//   header:    who the archive belongs to, where the .log before this one ended, and the hash of the .db before this one if it starts from that
+//   record:    | which commits, and when they were seen | the frames of the log of the database, as they are |
+//
+// Each header and each record has a hash (SHA-256) of itself, which includes the hash of the one before it. The hash of the frames is a part
+// of the record. So whoever has the last hash knows every byte before it, and a file that was changed or exchanged does not fit any more.
+//
+// Where does a file end? A killed archiver can leave a half of a record behind the last complete one. The same bytes in the middle are damage.
+// The two can be told apart, because the archiver writes a record only when everything before it is safe:
+//
+//   - If there is a next .log, its header says where this one ended.
+//   - If not, each record says up to where the file was safe when it was written (`safe`). So a bad record is damage if a later one says that
+//     the file was safe behind it. After each record with commits, a small one without commits follows at once, only to say this.
+//
+// All numbers have 8 bytes, or 4 where the log has 4, the high byte first.
+
+const HEADER_MAGIC: str = "bqlite archive 1"
+const RECORD_MAGIC: str = "commits:"
+const HASH_SIZE: u64 = 32
+/// The size of a header without the path.
+const HEADER_FIXED: u64 = 136
+const LONGEST_PATH: u64 = 65536
+const RECORD_SIZE: u64 = 200
+
+/// Something in the archive is not as it was written, or cannot be read.
+struct Damaged { reason: str }
+
+/// The start of a .log file.
+struct ArchiveHeader {
+    number: u64,
+    /// A random number that all files of an archive have.
+    id: u64,
+    /// The database that the archive belongs to: its path, and its number in the file system.
+    path: str,
+    inode: u64,
+    previous: FileEnd,
+    /// The hash of the .db file with the number before this one. `None` if this file goes on where the previous .log ended.
+    base: Option<[u8; 32]>,
+}
+
+/// Where a .log ended when the next one was made, and the hash of its last record. The number is 0 if there was none.
+@derive(Copy, Eq)
+struct FileEnd { number: u64, at: u64, hash: [u8; 32] }
+
+const NO_HASH: [u8; 32] = [0u8; 32]
+
+/// A state of the database that the archive has, and where that is in the log of the database.
+@derive(Copy)
+struct Archived {
+    /// The number of the commit in this archive. The first complete copy is commit 1.
+    commit: u64,
+    /// When the archiver saw it: milliseconds, as in src/exec/date.blood. This never goes backwards.
+    time: i64,
+    page_size: u32,
+    page_count: u32,
+    place: LogPlace,
+    /// If the archiver then started the log again: the salts of the next log. It writes them down before it does that, so after a crash the
+    /// database can have either log. In both, nothing is missing.
+    next_log: Option<Salts>,
+}
+
+/// The first `frames` frames of the log with these salts, and the sum behind them.
+@derive(Copy, Eq)
+struct LogPlace { salts: Salts, frames: u64, sum: Sum }
+
+struct ArchiveRecord {
+    /// Where the record starts in its file, and up to where the file was safe before.
+    at: u64,
+    safe: u64,
+    previous: [u8; 32],
+    /// The state after its commits, and how many commits it has. The first record of a file has none.
+    state: Archived,
+    commits: u64,
+    /// The frames behind the record: how many bytes, and their hash.
+    size: u64,
+    contents: [u8; 32],
+    hash: [u8; 32],
+}
+
+fn ArchiveRecord.end(r: ArchiveRecord) -> u64 { r.at + RECORD_SIZE + r.size }
+
+fn archive_name(number: u64, kind: str) -> str { "${std.text.repeat("0", 6 - std.num.min("$number".len(), 6))}$number.$kind" }
+
+/// The bytes of the header, and its hash.
+fn ArchiveHeader.encode(h: ArchiveHeader) -> (std.bytes.Bytes, [u8; 32]) {
+    let end = HEADER_FIXED + (h.path.len() + 7) / 8 * 8
+    let bytes = std.bytes.Bytes.zeroed(end + HASH_SIZE)
+    bytes.copy_from_str(0, HEADER_MAGIC, 0, 16)
+    let numbers = [end + HASH_SIZE, h.number, h.id, h.inode, h.previous.number, h.previous.at]
+    for i in 0..6u64 { bytes.put_u64_be(16 + i * 8, numbers[i]) }
+    bytes.copy_from_slice(64, h.previous.hash, 0, HASH_SIZE)
+    bytes.copy_from_slice(96, h.base ?? NO_HASH, 0, HASH_SIZE)
+    bytes.put_u64_be(128, h.path.len())
+    bytes.copy_from_str(HEADER_FIXED, h.path, 0, h.path.len())
+    let hash = std.crypto.sha256(bytes.view_of()[..end])
+    bytes.copy_from_slice(end, hash, 0, HASH_SIZE)
+    (bytes, hash)
+}
+
+/// Reads a header that belongs into the file with this number. `None` if any bit of it is wrong.
+fn ArchiveHeader.decode(bytes: [u8], number: u64) -> Option<(ArchiveHeader, [u8; 32])> {
+    if bytes.len() < HEADER_FIXED + HASH_SIZE || bytes[..16] != std.bytes.of_str(HEADER_MAGIC) { return .None }
+    let numbers = [std.bytes.load_u64_be(bytes, 16 + i * 8) for i in 0..6u64]
+    let (end, length) = (bytes.len() - HASH_SIZE, std.bytes.load_u64_be(bytes, 128))
+    if numbers[0] != bytes.len() || numbers[1] != number || length > end - HEADER_FIXED { return .None }
+    let hash = hash_at(bytes, end)
+    if std.crypto.sha256(bytes[..end]) != hash { return .None }
+    let base = hash_at(bytes, 96)
+    .Some((ArchiveHeader {
+        number,
+        id: numbers[2],
+        path: std.bytes.to_str(bytes[HEADER_FIXED..HEADER_FIXED + length]) ?? return .None,
+        inode: numbers[3],
+        previous: FileEnd { number: numbers[4], at: numbers[5], hash: hash_at(bytes, 64) },
+        base: if base == NO_HASH { .None } else { .Some(base) },
+    }, hash))
+}
+
+/// The bytes of a record in the file with this number. This also gives the record its hash.
+fn ArchiveRecord.encode(mut r: ArchiveRecord, number: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.zeroed(RECORD_SIZE)
+    let Archived { commit, time, page_size, page_count, place, next_log } = r.state
+    let next = next_log ?? NO_FRAMES.salts
+    bytes.copy_from_str(0, RECORD_MAGIC, 0, 8)
+    bytes.put_u64_be(8, number)
+    bytes.put_u64_be(16, r.at)
+    bytes.put_u64_be(24, r.safe)
+    bytes.copy_from_slice(32, r.previous, 0, HASH_SIZE)
+    bytes.put_u64_be(64, commit)
+    bytes.put_u64_be(72, r.commits)
+    bytes.put_u64_be(80, time.cast_unsigned())
+    let numbers = [page_size, page_count, place.salts.one, place.salts.two, place.sum.one, place.sum.two, next.one, next.two]
+    for i in 0..8u64 { bytes.put_u32_be(88 + i * 4, numbers[i]) }
+    bytes.put_u64_be(120, place.frames)
+    bytes.put_u64_be(128, r.size)
+    bytes.copy_from_slice(136, r.contents, 0, HASH_SIZE)
+    r.hash = std.crypto.sha256(bytes.view_of()[..RECORD_SIZE - HASH_SIZE])
+    bytes.copy_from_slice(RECORD_SIZE - HASH_SIZE, r.hash, 0, HASH_SIZE)
+    bytes
+}
+
+/// Reads a record that belongs to this place of the file with this number. `None` if any bit of it is wrong.
+fn ArchiveRecord.decode(bytes: [u8], number: u64, at: u64) -> Option<ArchiveRecord> {
+    if bytes.len() < RECORD_SIZE || bytes[..8] != std.bytes.of_str(RECORD_MAGIC) || std.bytes.load_u64_be(bytes, 8) != number || std.bytes.load_u64_be(bytes, 16) != at { return .None }
+    let hash = hash_at(bytes, RECORD_SIZE - HASH_SIZE)
+    if std.crypto.sha256(bytes[..RECORD_SIZE - HASH_SIZE]) != hash { return .None }
+    let next = salts_at(bytes, 112)
+    let state = Archived {
+        commit: std.bytes.load_u64_be(bytes, 64),
+        time: std.bytes.load_u64_be(bytes, 80).cast_signed(),
+        page_size: std.bytes.load_u32_be(bytes, 88),
+        page_count: std.bytes.load_u32_be(bytes, 92),
+        place: LogPlace { salts: salts_at(bytes, 96), frames: std.bytes.load_u64_be(bytes, 120), sum: sum_at(bytes, 104) },
+        next_log: if next == NO_FRAMES.salts { .None } else { .Some(next) },
+    }
+    .Some(ArchiveRecord { at, safe: std.bytes.load_u64_be(bytes, 24), previous: hash_at(bytes, 32), state, commits: std.bytes.load_u64_be(bytes, 72), size: std.bytes.load_u64_be(bytes, 128), contents: hash_at(bytes, 136), hash })
+}
+
+fn hash_at(bytes: [u8], at: u64) -> [u8; 32] {
+    let hash = NO_HASH
+    for i in 0..HASH_SIZE { hash[i] = bytes[at + i] }
+    hash
+}
+
+// --- Reading a .log file ---
+
+/// Reads the records of a .log file one after the other. An archiver can write behind them meanwhile.
+linear struct ArchiveReader {
+    file: std.os.Fd,
+    name: str,
+    header: ArchiveHeader,
+    /// Where the next record starts, and the hash of the one before it.
+    at: u64,
+    hash: [u8; 32],
+    /// What is behind this does not count: the end that the next .log gives, or the size when the file was opened. `known` is the hash that
+    /// the last record must have in the first case.
+    end: u64,
+    known: Option<[u8; 32]>,
+}
+
+/// Opens the file with this number. `next` is where it ended, if there is a next one.
+fn ArchiveReader.open(folder: str, number: u64, next: Option<FileEnd>) -> ArchiveReader needs { std.sys.Fs } fails { Damaged } {
+    let name = archive_name(number, "log")
+    let file = try { std.sys.Fs.open(std.path.join(folder, name), .Read)? } catch { e => fail Damaged { reason: "$name cannot be read: ${e.kind}" } }
+    errdefer std.sys.Fs.close_quiet(move file)
+    let size = try { std.sys.Fs.size(file)? } catch { e => fail Damaged { reason: "$name cannot be read: ${e.kind}" } }
+    let fixed = read_exactly(file, name, 0, std.num.min(size, HEADER_FIXED))?
+    // The magic letters, and then the size.
+    let length = if fixed.len() < HEADER_FIXED { 0 } else { std.bytes.load_u64_be(fixed, 16) }
+    if length > std.num.min(size, HEADER_FIXED + LONGEST_PATH + HASH_SIZE) { fail Damaged { reason: "$name is damaged at its start" } }
+    let .Some((header, hash)) = ArchiveHeader.decode(read_exactly(file, name, 0, length)?, number) else { fail Damaged { reason: "$name is damaged at its start, or it is another file with this name" } }
+    let (end, known): (u64, Option<[u8; 32]>) = if next is .Some(there) { (there.at, .Some(there.hash)) } else { (size, .None) }
+    ArchiveReader { file: move file, name, header, at: length, hash, end, known }
+}
+
+fn ArchiveReader.close(move r: ArchiveReader) needs { std.sys.Fs } {
+    let ArchiveReader { file, .. } = move r
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn read_exactly(file: std.os.Fd, name: str, at: u64, size: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Damaged } {
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let read = try { std.sys.Fs.read_at(file, at, size, mut bytes)? } catch { e => fail Damaged { reason: "$name cannot be read: ${e.kind}" } }
+    if read < size { fail Damaged { reason: "$name ends too early" } }
+    bytes
+}
+
+fn ArchiveReader.damaged(r: ArchiveReader, at: u64) -> Damaged { Damaged { reason: "${r.name} is damaged behind byte $at" } }
+
+/// The next complete record, or `None` behind the last one. Its frames are only checked if nothing else says that they are complete:
+/// `read_frames` checks them.
+fn ArchiveReader.next(mut r: ArchiveReader) -> Option<ArchiveRecord> needs { std.sys.Fs } fails { Damaged } {
+    if r.at == r.end && (r.known.is_none() || r.known == .Some(r.hash)) { return .None }
+    let found = r.record_at(r.at)?
+    if found is .Some(record) && record.previous == r.hash && record.end() <= r.end && r.is_complete(record)? {
+        r.at = record.end()
+        r.hash = record.hash
+        return .Some(record)
+    }
+    let is_foreign = found is .Some(other) && other.previous != r.hash
+    if r.known.is_some() || is_foreign || r.was_safe_behind(r.at)? { fail r.damaged(r.at) }
+    .None
+}
+
+fn ArchiveReader.record_at(r: ArchiveReader, at: u64) -> Option<ArchiveRecord> needs { std.sys.Fs } fails { Damaged } {
+    if at + RECORD_SIZE > r.end { return .None }
+    ArchiveRecord.decode(read_exactly(r.file, r.name, at, RECORD_SIZE)?, r.header.number, at)
+}
+
+/// Whether the frames of a record are there: because a later record says that they were safe, or because their hash is right.
+fn ArchiveReader.is_complete(r: ArchiveReader, record: ArchiveRecord) -> bool needs { std.sys.Fs } fails { Damaged } {
+    if r.record_at(record.end())? is .Some(later) && later.safe >= record.end() { return true }
+    r.hash_of(record)? == record.contents
+}
+
+/// Whether a record behind this place says that the file was safe there.
+fn ArchiveReader.was_safe_behind(r: ArchiveReader, place: u64) -> bool needs { std.sys.Fs } fails { Damaged } {
+    let magic = std.bytes.load_u64_be(std.bytes.of_str(RECORD_MAGIC), 0)
+    let at = place
+    while at < r.end {
+        let bytes = read_exactly(r.file, r.name, at, std.num.min(COPY_STEP, r.end - at))?
+        for i in 0..bytes.len() / 8 {
+            // All sizes in the file are multiples of 8, so a record can only start there.
+            if std.bytes.load_u64_be(bytes, i * 8) == magic && r.record_at(at + i * 8)? is .Some(later) && later.safe > place { return true }
+        }
+        at += bytes.len()
+    }
+    false
+}
+
+fn ArchiveReader.hash_of(r: ArchiveReader, record: ArchiveRecord) -> [u8; 32] needs { std.sys.Fs } fails { Damaged } {
+    let hash = std.crypto.Sha256.new()
+    let done: u64 = 0
+    while done < record.size {
+        let bytes = read_exactly(r.file, r.name, record.at + RECORD_SIZE + done, std.num.min(COPY_STEP, record.size - done))?
+        hash.update(bytes)
+        done += bytes.len()
+    }
+    hash.finish()
+}
+
+/// Gives each frame of a record to `use_frame`. Fails at the end if a byte of them is wrong, and then what was done with them counts for nothing.
+fn ArchiveReader.read_frames(r: ArchiveReader, record: ArchiveRecord, use_frame: [u8] -> () fails E) needs { std.sys.Fs } fails { Damaged, E } {
+    let frame = FRAME_HEADER_SIZE + record.state.page_size.to_u64()
+    let hash = std.crypto.Sha256.new()
+    let done: u64 = 0
+    while done < record.size {
+        let bytes = read_exactly(r.file, r.name, record.at + RECORD_SIZE + done, std.num.min(std.num.max(COPY_STEP / frame, 1) * frame, record.size - done))?
+        hash.update(bytes)
+        for i in 0..bytes.len() / frame { use_frame(bytes.view_of()[i * frame..(i + 1) * frame])? }
+        done += bytes.len()
+    }
+    if hash.finish() != record.contents { fail r.damaged(record.at) }
+}

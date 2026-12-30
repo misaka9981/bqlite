@@ -31,12 +31,6 @@ fn Session.close(move session: Session) needs { std.sys.Fs } {
 
 fn Session.in_transaction(session: Session) -> bool { session.begun.is_some() || session.pager.in_transaction() }
 
-/// Each session gets other numbers from `random()`. Without the random bytes of the system, the time must do.
-fn new_facts() -> SessionFacts needs { std.sys.Clock, std.sys.Random } {
-    let seed = try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) } catch { std.os.Errno { .. } => std.sys.Clock.wall().ns.cast_unsigned() }
-    SessionFacts.new(seed)
-}
-
 /// The next statements belong to this session. If there is none with this number, this opens the file once more for it.
 fn Shell.go_to_session(mut shell: Shell, number: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     if number == shell.session.number { return }

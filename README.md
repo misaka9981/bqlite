@@ -99,6 +99,51 @@ To use a backup, open it, or copy it to a new name with `cp`. There is no `.rest
 0 3 * * * cd "$HOME/school" && ./bqlite school.db "PRAGMA busy_timeout = 60000" ".backup school-$(date +\%F).db"
 ```
 
+### Every commit in a folder
+
+A backup from the night does not help against a wrong `DELETE` at 15:00. `bqlite archive` follows a database and keeps each commit in a folder, and `bqlite restore` makes a new database from any of them:
+
+```sh
+./bqlite shop.db "PRAGMA journal_mode = WAL" "CREATE TABLE orders(id INTEGER PRIMARY KEY, item)"
+./bqlite archive shop.db archive > archiver.txt &
+sleep 1
+./bqlite shop.db "INSERT INTO orders(item) VALUES ('tea'), ('cake')"
+./bqlite shop.db "DELETE FROM orders"      # the mistake: there is no WHERE
+sleep 1
+./bqlite history archive --from 2000-01-01
+./bqlite restore archive saved.db --commit 2
+./bqlite saved.db "SELECT * FROM orders"
+kill %1
+```
+
+As a script, this prints:
+
+```text
+wal
+1  2026-12-30 05:59:01.029Z  2 pages, a complete copy
+2  2026-12-30 05:59:02.133Z  1 page
+3  2026-12-30 05:59:02.133Z  1 page
+saved.db is the database after commit 2, from 2026-12-30 05:59:02.133Z
+the next commit in the archive is 3, from 2026-12-30 05:59:02.133Z
+The times are UTC, and Z says so. The clock of this computer shows UTC+09:00.
+1|tea
+2|cake
+```
+
+- **`archive FILE FOLDER`** runs until Ctrl-C. The database needs a [write-ahead log](#what-it-can-do), and any program can write to it. If the archiver is killed, start it again. It goes on if it is certain that no commit is missing. If not, it makes a new complete copy and says why. For example, the log is deleted when the last program closes the database, and then nobody can tell. So let the archiver run all the time. With `--once`, it only adds what is there now.
+- **`history FOLDER`** shows from when to when the archive has every commit, and where some can be missing. It reads and checks all files. With `--from TIME` or `--to TIME`, it shows each commit.
+- **`restore FOLDER NEW_FILE`** takes the newest commit, the one of `--commit NUMBER`, or the last one up to `--time TIME`. Like `.backup`, it never writes over a file, and checks the new one. If a file of the archive is damaged, the error names it and says which commits can still be restored.
+
+A time is when the archiver saw the commit, about 0.1 seconds late. Without an offset, `--time` means UTC, as in the date functions. For a clock that is 9 hours ahead, write `--time '2026-12-30 14:59:02+09:00'`.
+
+This does not protect from everything:
+
+- A folder on the same disk is lost with the disk. Put it on another one, or copy it there. The files never change, only the newest one grows.
+- A commit from the last 0.1 seconds can be missing, if the disk with the database breaks.
+- If somebody removes the newest `.log`, or cuts off its end, nobody can tell that commits were there. Damage in any other place is found.
+- The folder only grows, because each commit keeps its pages. To begin again, stop the archiver and take a new folder.
+- While the archiver starts the log again, writers wait for a few syncs. A program that does not wait for locks can get `database is locked` then.
+
 ## More SQL
 
 Each example from here on starts with an empty file, as in `./bqlite more.db`.
@@ -272,7 +317,7 @@ The last digit of a number can differ for functions such as `sin` and `log`, bec
 ## Test it
 
 ```sh
-tools/test-all    # everything below, in about two minutes
+tools/test-all    # everything below, in about three minutes
 ```
 
 Most scripts answer the syncs of bqlite at once, because a sync matters only if the power fails, and the unit tests try that. This needs the C compiler `cc`. Without it, the scripts wait for the disk, and take about twice as long.
@@ -290,7 +335,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_names.py` | The same random queries with `WITH`, recursive `WITH`, and views, inside each other, also before `INSERT`, `UPDATE`, and `DELETE`. Both refuse the same wrong ones. Each program reads the views that the other one made. Counting to a million takes no more memory than counting to ten |
 | `tests/compare_joins.py` | Random joins of up to 5 tables, whose columns have almost equal values such as `1`, `'1'`, and 2^53 + 1, give the same rows with the chosen plan, with hash joins, with loops, and in random orders. On larger tables, the script prints how often the chosen plan needs at most twice the pages and the time of the best one, and the worst case |
 | `tests/compare_slt.py` | bqlite's answers to the public queries. All of them must be right |
-| `tests/compare_tree.py` | The same for tables of many pages, up to a million rows. It also prints how many pages a search and a scan read |
+| `tests/compare_tree.py` | The same for tables of many pages, up to 200,000 rows. It also prints how many pages a search and a scan read |
 | `tests/compare_indexes.py` | The same for indexes, each checked after every kind of change. It also prints how long a large index takes |
 | `tests/compare_statistics.py` | `ANALYZE` of both programs writes the same numbers, and each one uses those of the other. Random queries on 100,000 rows give the same rows with every index that can be forced. The plan that bqlite chooses seldom reads more than twice the pages of the best one, and the script prints the worst case |
 | `tests/compare_types.py` | Random statements on tables with enums and domains give the rows that `sqlite3` gives for plain numbers and texts, with and without indexes and with every kind of join. `sqlite3` finds the same rules in the files of bqlite, and changes them in the same way |
@@ -301,8 +346,9 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_match_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, an index that is old or not whole, and 450 damaged ones |
 | `tests/compare_rank.py` | Random queries give the `rank`, `bm25`, `highlight`, `snippet`, and order of FTS5. For all scripts, and inside joins, groups, subqueries, views, and `UPDATE`, a second program computes them from the words. The values are the same with an index, without one, with an old one, and after `REINDEX` |
 | `tests/compare_rank_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, sessions that keep numbers about the texts while others change them, and 300 damaged indexes |
-| `tests/compare_check.py` | For 3,000 damaged files, `PRAGMA integrity_check` and `quick_check` of both programs say `ok`, or both do not. The script counts the files where they may disagree, with the reason. One damage for each rule must be found at the right place. While four sessions write, both always say `ok` |
-| `tests/compare_backup.py` | A copy has the bytes that `sqlite3` gives for the same commit, for every page size and also for tables that bqlite cannot read. While eight sessions and `sqlite3` write, each copy is the state after the first N commits, and has all that were answered before it began. After 100 kills, there is no backup or a right one. A damaged database or a name that exists gives an error, and changes no file |
+| `tests/compare_check.py` | For 1,000 damaged files, `PRAGMA integrity_check` and `quick_check` of both programs say `ok`, or both do not. The script counts the files where they may disagree, with the reason. One damage for each rule must be found at the right place. While four sessions write, both always say `ok` |
+| `tests/compare_backup.py` | A copy has the bytes that `sqlite3` gives for the same commit, for every page size and also for tables that bqlite cannot read. While eight sessions and `sqlite3` write, each copy is the state after the first N commits, and has all that were answered before it began. After 30 kills, there is no backup or a right one. A damaged database or a name that exists gives an error, and changes no file |
+| `tests/compare_archive.py` | While both programs write, with `VACUUM`, checkpoints of all kinds, and long readers, no commit is missing in the archive, and each one comes back with the bytes that `sqlite3` gave for it. After 10 kills of the archiver and the writers, `history` says where commits can be missing. What happens to the database while no archiver runs is never taken for a log that goes on. For 500 damaged archives, there is the right file or an error |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |
@@ -314,7 +360,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_shell.py` | Rows with odd names and values look the same in every mode and with every setting, byte for byte. `.dump` writes the same text, each program makes the same database from the text of the other one, and a dump of a damaged file does not look complete. `.import` and `.read` do the same as in `sqlite3`. A pseudo terminal plays a person, and the examples of this file run as they stand |
 | `tests/compare_waiting.py` | bqlite and `sqlite3` wait for the same locks, in every combination of the two programs, and refuse the same statements at once. When many sessions of `parallel` write at the same time, nobody is refused and nothing is lost |
 
-`tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 120 and 80. A second number is the first seed, and a history that fails is written to a file. `tests/compare_check.py 60000` damages 60,000 files, and takes a second number too. `tests/compare_parallel.py 500` kills 500 times instead of 40, and `tests/compare_shell.py 2000` plays 2,000 random sessions instead of 120.
+`tests/compare_transactions.py 5000` plays 5,000 random histories of each kind instead of 150 and 40. A second number is the first seed, and a history that fails is written to a file. `tests/compare_check.py 60000` damages 60,000 files, and takes a second number too. `tests/compare_parallel.py 500` kills 500 times instead of 20, and `tests/compare_shell.py 2000` plays 2,000 random sessions instead of 120.
 
 `python3 -I tests/postgres_types.py` compares enums and domains with PostgreSQL 18: about 14,000 random statements must give the same rows and the same refusals. It also has the list of all differences on purpose, with their reasons. It needs Docker, so `tools/test-all` does not run it, and it takes about 15 seconds.
 
@@ -328,7 +374,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 
 `python3 -I tests/measure_readers.py` shows how often a reader or a writer is refused while another program works, with a journal and with a log, and how long the log gets while one reader stays open. It takes about 70 seconds.
 
-`python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, with `BEGIN CONCURRENT`, with single statements, and with `BEGIN IMMEDIATE`, next to SQLite. It also shows how long one commit takes with its wait: the median, the 99th percentile, and the longest. Then it shows how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute and a half.
+`python3 -I tests/measure_writers.py` counts the commits and syncs per second of 1 to 16 sessions that write at the same time, with `BEGIN CONCURRENT`, with single statements, and with `BEGIN IMMEDIATE`, next to SQLite. It also shows how long one commit takes with its wait: the median, the 99th percentile, and the longest. Then it shows how fast 1 to 8 sessions read. It needs `cc` too, and takes about a minute and a half. With `--archive`, it shows instead what `bqlite archive` costs the writers.
 
 `python3 -I tests/measure_search.py` shows how long full-text indexes take next to FTS5, with 100,000 rows: to build them, to change rows, and to answer 27 kinds of queries. It checks that both find the same rows. `--only often,count` picks some of them. It takes about two and a half minutes.
 

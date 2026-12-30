@@ -1,0 +1,401 @@
+namespace bqlite
+
+// `bqlite archive FILE FOLDER`: follows a database, and keeps every commit.
+//
+//   every 100 ms   is there a new state in the index of the log?
+//     1  sync the log       so the archive never has a commit that the database can still lose
+//     2  copy the frames    behind the last record, then the record in front of them, and sync the archive
+//     3  move the mark      only now a checkpoint may go further
+//
+// The archiver is a reader that holds a mark all the time: see wal_index.blood. So nobody can start the log again before the archive has all of
+// it. But then nobody at all could do that, and the log would grow for ever. So if the log is long, the archiver does it itself:
+//
+//   writers    commit, commit, commit ......... commit | wait ................................. | commit
+//   archiver   copies the log into the file            | the last frames, starts the log again  |
+//                                                       with the write lock, a few syncs
+//
+// It holds the write lock from its last look at the old log until it has a mark in the new one. So no commit can be between the two.
+//
+// When the archiver starts again, it must be certain that it missed nothing. That is so if the log is still the same, and has the last frame
+// that the archive knows. In any other case, it makes a new complete copy, and commits can be missing before that.
+
+linear struct Archiver {
+    db: Pager,
+    /// Two more ways into the index of the log, because each lock belongs to an open file. One of them holds the mark. For the next mark, the
+    /// other one takes it first, and then the first one gives its mark back.
+    held: WalIndex,
+    spare: WalIndex,
+    /// The real path of the database, and the folder of the archive.
+    path: str,
+    folder: str,
+    /// Nobody else writes into the folder as long as this file is locked.
+    lock: std.os.Fd,
+    id: u64,
+    /// The .log that grows. `None` until there is something to write.
+    file: Option<std.os.Fd>,
+    /// The highest number of a file.
+    number: u64,
+    /// The end of the last .log, and up to where it is safe.
+    end: FileEnd,
+    safe: u64,
+    /// What the archive has for sure. Commit 0 is nothing.
+    state: Archived,
+    /// How many looks to wait before the log can start again, because a reader was in the way.
+    pause: u64,
+}
+
+/// For how many milliseconds the archiver waits for a program that has the database for itself.
+const ARCHIVE_PATIENCE: u64 = 5000
+const LOOK_EVERY: i64 = 100
+/// How long it asks for the write lock, and how long it waits for readers while it has that lock.
+const WAIT_FOR_WRITER: u64 = 50
+const WAIT_FOR_LAST_READERS: u64 = 10
+const LOOKS_AFTER_READER: u64 = 5
+
+const NOTHING_ARCHIVED: Archived = Archived { commit: 0, time: 0, page_size: 0, page_count: 0, place: LogPlace { salts: Salts { one: 0, two: 0 }, frames: 0, sum: Sum { one: 0, two: 0 } }, next_log: .None }
+
+/// Takes over the open database, and refuses it if it has no log. Nothing is in the folder yet, but nobody else can write there.
+fn Archiver.open(move db: Pager, path: str, folder: str) -> Archiver needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Refused } {
+    errdefer db.close_and_keep_log()
+    db.facts = new_facts()
+    db.busy_timeout = ARCHIVE_PATIENCE
+    db.begin_patiently()?
+    let has_log = db.has_log()
+    db.rollback()
+    if !has_log { fail Refused { reason: "$path has no write-ahead log, and only a log has every commit. To turn it on, run: bqlite $path \"PRAGMA journal_mode = WAL\"" } }
+    let real = std.sys.Fs.resolve(path)?
+    let lock = lock_folder(folder, db.permissions()?)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let held = WalIndex.open(db.wal.index_path)?
+    errdefer held.close()
+    let spare = WalIndex.open(db.wal.index_path)?
+    Archiver { db: move db, held: move held, spare: move spare, path: real, folder: folder.clone(), lock: move lock, id: 0, file: .None, number: 0, end: FileEnd { number: 0, at: 0, hash: NO_HASH }, safe: 0, state: NOTHING_ARCHIVED, pause: 0 }
+}
+
+/// Gives all locks back. The log stays, so that the next archiver can find out that it is the same.
+fn Archiver.close(move a: Archiver) needs { std.sys.Fs } {
+    let Archiver { db, held, spare, lock, file, .. } = move a
+    close_files(move file, .None)
+    held.close()
+    spare.close()
+    db.close_and_keep_log()
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Makes the folder if there is none, and keeps other archivers away. The lock goes when this program ends, however it ends.
+fn lock_folder(folder: str, permissions: u32) -> std.os.Fd needs { std.sys.Fs } fails { Refused } {
+    try {
+        // Whoever may read the files must be able to enter the folder.
+        if !std.sys.Fs.exists(folder)? {
+            std.sys.Fs.create_dir_mode(folder, permissions | permissions >> 2 & 0o111)?
+            let parent = std.path.parent(folder) ?? "."
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+        }
+        let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(folder, "lock")), .ReadWriteCreate, permissions)?
+        errdefer std.sys.Fs.close_quiet(move lock)
+        if !try_lock(lock, .RangeExclusive { start: 0, len: 1 })? { fail Refused { reason: "another archiver writes into $folder now" } }
+        move lock
+    } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "nobody can write into the folder $folder: $kind" }, _ => ? }
+}
+
+/// Other programs can open, close, or repair the log now, which takes a moment.
+fn Pager.begin_patiently(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let patience = p.patience()
+    loop {
+        try { return p.begin()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => if !patience.pause() { fail Refused { reason: FILE_IN_USE } }, _ => ? }
+    }
+}
+
+// --- The start ---
+
+/// What the archiver found when it started.
+enum ArchiveStart { New, GoesOn, NewCopy(str) }
+
+/// Finds out whether the archive can go on, and makes a complete copy if not.
+fn Archiver.start(mut a: Archiver) -> ArchiveStart needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let archive = Archive.open(a.folder)?
+    a.remove_unfinished()?
+    a.number = archive.highest
+    a.db.give_log_salts()?
+    let now = a.hold_newest()?
+    if archive.logs.is_empty() && archive.bad.is_empty() {
+        a.id = a.db.facts.random.next()
+        a.copy_all()?
+        return .New
+    }
+    let why = try { a.why_not_certain(archive, now)? } catch { Damaged { reason } => fail Refused { reason: "the end of the archive ${a.folder} cannot be read, so nothing was added: $reason. Take a new folder for the next commits, and keep this one." }, _ => ? }
+    if why.is_empty() { return .GoesOn }
+    a.copy_all()?
+    .NewCopy(why)
+}
+
+/// Files that an archiver left when it was killed. No other one runs, so nobody needs them.
+fn Archiver.remove_unfinished(a: Archiver) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(a.folder)? {
+        let name = entry.name[..entry.name.find("-unfinished-") ?? continue]
+        if file_number(name, "db").is_some() || file_number(name, "log").is_some() { std.sys.Fs.remove(std.path.join(a.folder, entry.name))? }
+    }
+}
+
+/// A log without a frame can have no salts yet, and then nobody could say later whether it is still the same. So this writes its header now.
+fn Pager.give_log_salts(mut p: Pager) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    p.begin_patiently()?
+    let has_salts = p.wal.now.salts != NO_FRAMES.salts
+    p.rollback()
+    if has_salts { return }
+    p.begin_to_write()?
+    defer p.rollback()
+    // Somebody else can have made a commit meanwhile.
+    if p.wal.now.salts != NO_FRAMES.salts { return }
+    p.wal.write_header(mut p.facts.random)?
+    p.wal.publish(p.wal.now)?
+}
+
+/// Takes a mark for the newest state. As long as the archiver has a mark, the log only grows.
+fn Archiver.hold_newest(mut a: Archiver) -> Snapshot needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let patience = a.db.patience()
+    loop {
+        for _ in 0..TRIES {
+            let .Some(now) = a.db.wal.newest_snapshot()? else { continue }
+            if a.held.take_mark(now.frames)?.is_none() { continue }
+            // Before this program got its mark, the log could start again.
+            if a.held.snapshot()? == .Some(now) { return now }
+            a.held.unlock(READ_LOCKS, MARK_COUNT)
+        }
+        if !patience.pause() { fail Refused { reason: FILE_IN_USE } }
+    }
+}
+
+/// Takes the last state from the archive. Returns why commits can be missing since then, or the empty text if that is impossible.
+fn Archiver.why_not_certain(mut a: Archiver, archive: Archive, now: Snapshot) -> str needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let last = archive.logs.len()
+    // The archive can end with a file that nobody can read. Its commits have numbers that nobody knows.
+    if last == 0 || archive.bad.contains(archive.highest) { fail Damaged { reason: archive.bad.values_view()[archive.bad.len() - 1].clone() } }
+    let header = archive.logs[last - 1].header
+    if header.path != a.path { fail Refused { reason: "the archive ${a.folder} belongs to the database ${header.path}, and not to ${a.path}. Choose another folder." } }
+    a.id = header.id
+    let _ = archive.read_run(last - 1) { reader, record =>
+        a.state = record.state
+        a.end = FileEnd { number: reader.header.number, at: record.end(), hash: record.hash }
+        true
+    }?
+    // The last archiver can have been killed before its last sync.
+    let file = std.sys.Fs.open(std.path.join(a.folder, archive_name(header.number, "log")), .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(a.folder))?
+
+    // New commits are worth nothing if the files that they build on are damaged.
+    let runs = archive.summaries(false)
+    if runs.is_empty() { return "the files before ${archive_name(header.number, "log")} are missing" }
+    if runs[runs.len() - 1].problem is .Some(problem) { return problem.clone() }
+    if std.sys.Fs.stat_fd(a.db.file)?.inode != header.inode { return "${a.path} is another file than before" }
+    if a.state.next_log is .Some(_) && a.has_place(a.place(), now)? { return "" }
+    // The archiver stopped before it started the log again, or after a power loss the old log is back.
+    if a.has_place(a.state.place, now)? {
+        a.state.next_log = .None
+        return ""
+    }
+    "the log of ${a.path} is not the one that the archive knows, so nobody can tell what happened since commit ${a.state.commit}"
+}
+
+/// Where the archive goes on in the log.
+fn Archiver.place(a: Archiver) -> LogPlace { if a.state.next_log is .Some(salts) { LogPlace { salts, frames: 0, sum: Sum { one: 0, two: 0 } } } else { a.state.place } }
+
+/// Whether the log is the one of this place, and has all frames up to it. The sum of the last frame depends on all frames before it. In front
+/// of the first frame, the salts say it all.
+fn Archiver.has_place(a: Archiver, place: LogPlace, now: Snapshot) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if now.salts != place.salts || now.frames < place.frames { return false }
+    if place.frames == 0 { return true }
+    let start = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(a.db.wal.log()?, a.db.wal.place_of(place.frames - 1), FRAME_HEADER_SIZE, mut start)?
+    start.len() == FRAME_HEADER_SIZE && salts_at(start, 8) == place.salts && sum_at(start, 16) == place.sum
+}
+
+// --- Writing files ---
+
+/// The time now, but never before the last one.
+fn Archiver.time_now(a: Archiver) -> i64 needs { std.sys.Clock } { std.num.max(a.state.time, milliseconds_of(std.sys.Clock.wall())) }
+
+/// Makes a complete copy of the newest commit, and the .log that goes on from there.
+fn Archiver.copy_all(mut a: Archiver) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    a.db.begin_patiently()?
+    defer a.db.rollback()
+    let now = a.db.wal.now
+    let state = Archived { commit: a.state.commit + 1, time: a.time_now(), page_size: a.db.header.page_size, page_count: a.db.header.page_count, place: LogPlace { salts: now.salts, frames: now.frames, sum: now.sum }, next_log: .None }
+    a.db.wal.make_safe(now)?
+    a.number += 1
+    let name = archive_name(a.number, "db")
+    let target = NewFile { path: std.path.join(a.folder, name), what: "complete copy", is_database: true }
+    let _ = target.make(a.db.permissions()?) { file, unfinished => a.db.copy_pages(file, target, unfinished)? }?
+    let hash = try { read_and_hash(a.folder, name) { _ => () }? } catch { Damaged { reason } => fail Refused { reason } }
+    a.make_log(state, .Some(hash))?
+    a.move_mark(now.frames)?
+}
+
+/// Makes the next .log. Its first record has this state and no commits.
+fn Archiver.make_log(mut a: Archiver, state: Archived, base: Option<[u8; 32]>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    a.number += 1
+    let (header, hash) = ArchiveHeader { number: a.number, id: a.id, path: a.path.clone(), inode: std.sys.Fs.stat_fd(a.db.file)?.inode, previous: a.end, base }.encode()
+    a.end = FileEnd { number: a.number, at: header.len(), hash }
+    a.safe = header.len()
+    let target = NewFile { path: std.path.join(a.folder, archive_name(a.number, "log")), what: "new file in the archive", is_database: false }
+    let start = a.next_record(state, 0, 0, std.crypto.sha256([]))
+    let _ = target.make(a.db.permissions()?) { file, unfinished => try { std.sys.Fs.write_all(file, header)?; std.sys.Fs.write_all(file, start)? } catch { e => fail target.cannot_write(unfinished, e.kind) } }?
+    close_files(std.mem.replace(mut a.file, .Some(std.sys.Fs.open(target.path, .ReadWrite)?)), .None)
+    a.safe = a.end.at
+    a.state = state
+}
+
+/// The bytes of the record behind the last one. From here on, the next one goes behind this.
+fn Archiver.next_record(mut a: Archiver, state: Archived, commits: u64, size: u64, contents: [u8; 32]) -> std.bytes.Bytes {
+    let record = ArchiveRecord { at: a.end.at, safe: a.safe, previous: a.end.hash, state, commits, size, contents, hash: NO_HASH }
+    let bytes = record.encode(a.end.number)
+    a.end = FileEnd { number: a.end.number, at: record.end(), hash: record.hash }
+    bytes
+}
+
+fn Archiver.log_name(a: Archiver) -> str { archive_name(a.end.number, "log") }
+
+fn Archiver.log_file(a: Archiver) -> view std.os.Fd from { a } fails { Refused } { match a.file { .Some(file) => file, .None => fail Refused { reason: "${a.log_name()} is not open" } } }
+
+/// Adds all commits that the archive does not have yet, up to `now`. With `next_log`, this also writes down that the log starts again behind them.
+fn Archiver.keep(mut a: Archiver, now: Snapshot, next_log: Option<Salts>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // First the log, then the archive. Otherwise a power loss could leave a commit in the archive that the database does not have.
+    a.db.wal.make_safe(now)?
+    let old = a.state
+    if a.file.is_none() { a.make_log(old, .None)? }
+    let seen = a.time_now()
+    let state = Archived { page_count: now.page_count, place: LogPlace { salts: now.salts, frames: now.frames, sum: now.sum }, next_log, ..old }
+    let at = a.end.at
+    let (commits, contents) = a.copy_new_frames(now)?
+    if commits > 0 { state.commit += commits; state.time = seen }
+    let record = a.next_record(state, commits, (now.frames - a.place().frames) * (FRAME_HEADER_SIZE + now.page_size.to_u64()), contents)
+    try {
+        let _ = std.sys.Fs.write_at(a.log_file()?, at, record)?
+        std.sys.Fs.sync(a.log_file()?, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "${a.log_name()} cannot be written: $kind" }, _ => ? }
+    // The system also writes into a file that somebody removed, and says nothing.
+    if !is_still_there(std.path.join(a.folder, a.log_name()), a.log_file()?)? { fail Refused { reason: "${a.log_name()} is not in ${a.folder} any more" } }
+    a.safe = a.end.at
+    a.state = state
+    // This one only says that the last one is safe, so it needs no sync itself.
+    at = a.end.at
+    let marker = a.next_record(state, 0, 0, std.crypto.sha256([]))
+    try { let _ = std.sys.Fs.write_at(a.log_file()?, at, marker)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "${a.log_name()} cannot be written: $kind" }, _ => ? }
+}
+
+/// Copies the frames behind the last archived one into the .log, and leaves room for the record in front of them. Returns how many commits they
+/// have, and their hash. The sums of the log are checked, so a damaged log never gets into the archive.
+fn Archiver.copy_new_frames(a: Archiver, now: Snapshot) -> (u64, [u8; 32]) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let size = FRAME_HEADER_SIZE + now.page_size.to_u64()
+    let (from, sum) = (a.place().frames, a.place().sum)
+    let bytes = std.bytes.Bytes.new()
+    if from == 0 && now.frames > 0 {
+        // The sums start with the header of the log.
+        let _ = std.sys.Fs.read_at(a.db.wal.log()?, 0, WAL_HEADER_SIZE, mut bytes)?
+        if bytes.len() == WAL_HEADER_SIZE { sum = sum_at(bytes, 24) }
+    }
+    let (at, commits, hash) = (from, 0u64, std.crypto.Sha256.new())
+    while at < now.frames {
+        let count = std.num.min(std.num.max(COPY_STEP / size, 1), now.frames - at)
+        bytes.clear()
+        let _ = std.sys.Fs.read_at(a.db.wal.log()?, a.db.wal.place_of(at), count * size, mut bytes)?
+        for i in 0..count {
+            let frame = if bytes.len() == count * size { bytes.view_of()[i * size..(i + 1) * size] } else { fail a.damaged_log() }
+            sum = sum.add_frame(frame, now.high_byte_first)
+            if salts_at(frame, 8) != now.salts || sum_at(frame, 16) != sum { fail a.damaged_log() }
+            if std.bytes.load_u32_be(frame, 4) != 0 { commits += 1 }
+        }
+        hash.update(bytes)
+        try { let _ = std.sys.Fs.write_at(a.log_file()?, a.end.at + RECORD_SIZE + (at - from) * size, bytes)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "${a.log_name()} cannot be written: $kind" }, _ => ? }
+        at += count
+    }
+    (commits, hash.finish())
+}
+
+fn Archiver.damaged_log(a: Archiver) -> Refused { Refused { reason: "the write-ahead log ${a.db.wal.path} is damaged behind commit ${a.state.commit} of the archive" } }
+
+/// Whether the file at this path is still the one that is open.
+fn is_still_there(path: str, file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { kind: .NotFound, .. } => return false, _ => ? }
+    let open = std.sys.Fs.stat_fd(file)?
+    there.inode == open.inode && there.dev == open.dev
+}
+
+// --- One look ---
+
+/// Looks again and again, or only until the first look that finds a complete state.
+fn Archiver.follow(mut a: Archiver, once: bool) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let patience = a.db.patience()
+    loop {
+        let has_looked = try { a.look()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => false, _ => ? }
+        if !once { std.sys.Clock.sleep(std.time.millis(LOOK_EVERY)) } else if has_looked { return } else if !patience.pause() { fail Refused { reason: FILE_IN_USE } }
+    }
+}
+
+/// Archives what is new. If the log is long, it starts again. Returns false if somebody writes the state of the log just now.
+fn Archiver.look(mut a: Archiver) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    if !is_still_there(a.path, a.db.file)? || !is_still_there(a.db.wal.path, a.db.wal.log()?)? { fail Refused { reason: "somebody replaced or removed ${a.path} or its log" } }
+    let .Some(now) = a.db.wal.newest_snapshot()? else { return false }
+    let place = a.place()
+    // Because of the mark, this can only happen if somebody ignores the locks. An empty log can get other salts with its first commit.
+    if now.frames < place.frames || place.frames > 0 && now.salts != place.salts { fail Refused { reason: "somebody replaced the log of ${a.path}" } }
+    if now.frames > place.frames {
+        a.keep(now, .None)?
+        a.move_mark(now.frames)?
+    }
+    if a.pause > 0 { a.pause -= 1 } else if now.frames >= a.db.wal.many { a.start_log_again()? }
+    true
+}
+
+/// Takes a mark for a newer state, and only then gives the old one back.
+fn Archiver.move_mark(mut a: Archiver, frames: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for _ in 0..TRIES {
+        if a.spare.take_mark(frames)?.is_none() { continue }
+        a.held.unlock(READ_LOCKS, MARK_COUNT)
+        return std.mem.swap(mut a.held, mut a.spare)
+    }
+    // The old mark is still there, so nothing is lost. The next look tries it again.
+}
+
+/// Copies the whole log into the database file, and starts the log from its beginning. If somebody is in the way, the log only stays long.
+fn Archiver.start_log_again(mut a: Archiver) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // Most of the work comes first, while everybody goes on.
+    let .Some((all, copied)) = a.db.copy_log(.Passive, Patience.new(0))?.frames else { return }
+    if all >= copied + a.db.wal.many { return }
+
+    defer a.db.wal.stop()
+    let index = a.db.wal.index()?
+    let tries: u64 = 0
+    while !index.lock(WRITE_LOCK, 1)? {
+        if tries == WAIT_FOR_WRITER { return }
+        tries += 1
+        sleep(1000000)
+    }
+    // From here on, all writers wait.
+    if !index.lock(CHECKPOINT_LOCK, 1)? { return }
+    let .Some(now) = index.snapshot()? else { return }
+    if now.frames >= a.place().frames + a.db.wal.many { return }
+    // The write lock keeps the log as it is, so the mark is not needed now. It would be in the way of this program itself.
+    a.held.unlock(READ_LOCKS, MARK_COUNT)
+    if !a.restart_alone(now)? { a.pause = LOOKS_AFTER_READER }
+    for _ in 0..TRIES { if a.held.take_mark(if a.state.next_log.is_some() { 0 } else { now.frames })?.is_some() { return } }
+    fail Refused { reason: FILE_IN_USE }
+}
+
+/// The part for which everybody waits. Returns false if a reader is in the way.
+fn Archiver.restart_alone(mut a: Archiver, now: Snapshot) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let patience = Patience.new(WAIT_FOR_LAST_READERS)
+    a.db.copy_frames(now, mut patience)?
+    // Now the file has everything. So whoever begins to read needs no other mark than this one.
+    a.db.wal.index()?.unlock(READ_LOCKS, 1)
+    if a.db.wal.index()?.copied()? < now.frames { return false }
+    while !a.db.wal.index()?.lock(READ_LOCKS + 1, MARK_COUNT - 1)? { if !patience.pause() { return false } }
+    let salts = now.salts.next(mut a.db.facts.random)
+    // The archive must know the next log before there is one.
+    a.keep(now, .Some(salts))?
+    a.db.wal.index()?.start_again(now, salts)?
+    a.db.wal.index()?.unlock(READ_LOCKS + 1, MARK_COUNT - 1)
+    true
+}

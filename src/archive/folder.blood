@@ -1,0 +1,153 @@
+namespace bqlite
+
+// All files of an archive together.
+//
+//   000001.db  000002.log  000003.log       a run: a complete copy, and all commits after it without a gap
+//   000004.db  000005.log                   the next run
+//
+// To get a commit back, one needs the .db of its run and the .log files up to it. So a damaged file only matters for the commits behind it in
+// the same run.
+
+struct Archive {
+    folder: str,
+    /// The .log files with a right start, in their order.
+    logs: Vec<ArchiveLog>,
+    /// Why the others cannot be used, by their numbers.
+    bad: Map<u64, str>,
+    databases: Vec<u64>,
+    /// The highest number that a file has.
+    highest: u64,
+}
+
+/// `first` is the state at the start of the file.
+struct ArchiveLog { header: ArchiveHeader, first: Archived }
+
+/// Looks which files there are, and reads the start of each .log.
+fn Archive.open(folder: str) -> Archive needs { std.sys.Fs } fails { Refused } {
+    let names = try { std.sys.Fs.list(folder)? } catch { e => fail Refused { reason: "the archive $folder cannot be read: ${e.kind}" } }
+    let (numbers, archive): (Vec<u64>, Archive) = ([], Archive { folder: folder.clone(), logs: [], bad: Map.new(), databases: [], highest: 0 })
+    for entry in names {
+        if file_number(entry.name, "log") is .Some(number) { numbers.push(number) }
+        if file_number(entry.name, "db") is .Some(number) { archive.databases.push(number) }
+    }
+    numbers.sort()
+    for number in numbers {
+        try { archive.logs.push(archive.read_start(number)?) } catch { Damaged { reason } => archive.bad.insert(number, reason) }
+    }
+    for number in numbers { archive.highest = std.num.max(archive.highest, number) }
+    for number in archive.databases { archive.highest = std.num.max(archive.highest, number) }
+    archive
+}
+
+/// The number in the name of a file with this ending. Other files have none, such as one that is not finished.
+fn file_number(name: str, kind: str) -> Option<u64> {
+    if !name.ends_with(".$kind") { return .None }
+    let number = std.num.parse_u64(name[..name.len() - kind.len() - 1]) ?? return .None
+    if number > 0 && archive_name(number, kind) == name { .Some(number) } else { .None }
+}
+
+fn Archive.read_start(archive: Archive, number: u64) -> ArchiveLog needs { std.sys.Fs } fails { Damaged } {
+    let reader = ArchiveReader.open(archive.folder, number, .None)?
+    defer reader.close()
+    let name = reader.name.clone()
+    // The start was safe before the file got its name, so this is never a half of a record.
+    let .Some(record) = reader.next()? else { fail Damaged { reason: "$name is damaged at its start" } }
+    if !archive.logs.is_empty() && archive.logs[0].header.id != reader.header.id { fail Damaged { reason: "$name belongs to another archive than ${archive_name(archive.logs[0].header.number, "log")}" } }
+    ArchiveLog { header: reader.header.clone(), first: record.state }
+}
+
+/// The places in `logs` where a run starts.
+fn Archive.runs(archive: Archive) -> Vec<u64> { [i for i in 0..archive.logs.len() if archive.logs[i].header.base.is_some()] }
+
+/// Gives each record of a run to `use_record`, up to the end of the run, or until that returns false. Then this returns how many bytes are
+/// behind the last complete record. That is not 0 if the archiver was killed there, or if it writes now.
+fn Archive.read_run(archive: Archive, start: u64, use_record: (ArchiveReader, ArchiveRecord) -> bool fails E) -> u64 needs { std.sys.Fs } fails { Damaged, E } {
+    for i in start..archive.logs.len() {
+        let next: Option<FileEnd> = if i + 1 < archive.logs.len() { .Some(archive.logs[i + 1].header.previous) } else { .None }
+        let number = archive.logs[i].header.number
+        let reader = ArchiveReader.open(archive.folder, number, if next is .Some(end) && end.number == number { next } else { .None })?
+        defer reader.close()
+        while reader.next()? is .Some(record) { if !use_record(reader, record)? { return 0 } }
+        if !archive.goes_on_behind(i)? { return reader.end - reader.at }
+    }
+    0
+}
+
+/// Whether the next .log goes on where this one ends. Fails if there was another file between them.
+fn Archive.goes_on_behind(archive: Archive, i: u64) -> bool fails { Damaged } {
+    let number = archive.logs[i].header.number
+    let is_last = i + 1 == archive.logs.len()
+    let next = if is_last { std.u64.MAX } else { archive.logs[i + 1].header.number }
+    for between in number + 1..std.num.min(next, archive.highest + 1) { if archive.bad.get_cloned(between) is .Some(reason) { fail Damaged { reason } } }
+    if is_last { return false }
+    let header = archive.logs[i + 1].header
+    if header.previous.number != number { fail Damaged { reason: "${archive_name(header.previous.number, "log")} is missing" } }
+    header.base.is_none()
+}
+
+/// Reads the .db of a run from its start to its end, and gives the bytes to `use_bytes`. Fails if it is not the one that the .log describes.
+fn Archive.read_base(archive: Archive, start: u64, use_bytes: [u8] -> () fails E) needs { std.sys.Fs } fails { Damaged, E } {
+    let name = archive_name(archive.logs[start].header.number - 1, "db")
+    if archive.logs[start].header.base != .Some(read_and_hash(archive.folder, name, use_bytes)?) { fail Damaged { reason: "$name is damaged, or it is another file with this name" } }
+}
+
+/// Reads a whole file, and returns its hash.
+fn read_and_hash(folder: str, name: str, use_bytes: [u8] -> () fails E) -> [u8; 32] needs { std.sys.Fs } fails { Damaged, E } {
+    let file = try { std.sys.Fs.open(std.path.join(folder, name), .Read)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Damaged { reason: "$name is missing" },
+        e => fail Damaged { reason: "$name cannot be read: ${e.kind}" },
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    let at: u64 = 0
+    let bytes = std.bytes.Bytes.with_capacity(COPY_STEP)
+    loop {
+        bytes.clear()
+        let read = try { std.sys.Fs.read_at(file, at, COPY_STEP, mut bytes)? } catch { e => fail Damaged { reason: "$name cannot be read: ${e.kind}" } }
+        if read == 0 { return hash.finish() }
+        hash.update(bytes)
+        use_bytes(bytes)?
+        at += read
+    }
+}
+
+// --- What an archive has ---
+
+/// The commits of a run that are there.
+struct RunSummary {
+    first: Archived,
+    /// `None` if not even the first one can be restored.
+    last: Option<Archived>,
+    /// Why the run ends too early.
+    problem: Option<str>,
+    /// What `Archive.read_run` returned.
+    rest: u64,
+}
+
+/// Without `all_bytes`, this trusts the frames and the .db files. The records are checked in any case.
+fn Archive.summaries(archive: Archive, all_bytes: bool) -> Vec<RunSummary> needs { std.sys.Fs } {
+    let found: Vec<RunSummary> = []
+    for start in archive.runs() {
+        let run = RunSummary { first: archive.logs[start].first, last: .None, problem: .None, rest: 0 }
+        try {
+            if all_bytes { archive.read_base(start) { _ => () }? } else if !archive.databases.contains(archive.logs[start].header.number - 1) {
+                fail Damaged { reason: "${archive_name(archive.logs[start].header.number - 1, "db")} is missing" }
+            }
+            run.last = .Some(run.first)
+            run.rest = archive.read_run(start) { reader, record =>
+                if all_bytes { reader.read_frames(record) { _ => () }? }
+                run.last = .Some(record.state)
+                true
+            }?
+        } catch { Damaged { reason } => run.problem = .Some(reason) }
+        found.push(run)
+    }
+    found
+}
+
+/// For the message after an error. This reads the whole archive.
+fn Archive.what_is_left(archive: Archive) -> str needs { std.sys.Fs } {
+    let ranges: Vec<str> = []
+    for run in archive.summaries(true) { if run.last is .Some(last) { ranges.push(if last.commit == run.first.commit { "${last.commit}" } else { "${run.first.commit} to ${last.commit}" }) } }
+    if ranges.is_empty() { "No commit can be restored." } else { "These commits can still be restored: ${std.text.join(ranges, ", ")}." }
+}

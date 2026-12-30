@@ -1,0 +1,86 @@
+namespace bqlite
+
+// `bqlite history FOLDER`: which commits an archive has.
+
+/// A time in a form that `--time` reads again.
+fn time_text(time: i64) -> str {
+    let text = std.bytes.Bytes.new()
+    date_of(split_days(time).0).push(mut text)
+    text.push_byte(' ')
+    clock_of(time).push(mut text, true)
+    text.push_byte('Z')
+    std.bytes.to_str(text) ?? ""
+}
+
+/// Reads a time as the date functions do. Without an offset such as +09:00, it is UTC.
+fn read_time_text(text: str) -> i64 needs { std.sys.Clock } fails { Refused } {
+    let .Some(shown) = shown_time([Value.Text(text.clone())], Asked { function: .DateTime, now: Now.of(std.sys.Clock.wall()) })? else {
+        fail Refused { reason: "$text is not a time. Write it like '2026-12-30 05:59:00' for UTC, or like '2026-12-30 14:59:00+09:00' for the time of a clock that is 9 hours ahead" }
+    }
+    shown.time
+}
+
+/// What the times mean, and how far the clock of this computer is from that.
+fn about_times() -> str needs { std.sys.Clock } {
+    let minutes = (std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? return "The times are UTC, and Z says so.") / 60
+    let ahead = std.i64.abs(minutes)
+    let offset = std.bytes.Bytes.new()
+    push_padded(mut offset, ahead / 60, 2, '0')
+    offset.push_byte(':')
+    push_padded(mut offset, ahead % 60, 2, '0')
+    "The times are UTC, and Z says so. The clock of this computer shows UTC${if minutes < 0 { "-" } else { "+" }}${std.bytes.to_str(offset) ?? ""}."
+}
+
+/// The ranges without a gap, and everything that is wrong with the archive. The second part is empty if nothing is wrong.
+fn Archive.describe(archive: Archive) -> (Vec<str>, Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let (lines, problems): (Vec<str>, Vec<str>) = ([], [])
+    if archive.logs.is_empty() {
+        for number in archive.bad.keys() { problems.push(archive.bad.get_cloned(number) ?? "") }
+        if problems.is_empty() { problems.push("there is no archive in ${archive.folder}") }
+        return (lines, problems)
+    }
+    lines.push("the database is ${archive.logs[0].header.path}")
+    let before = archive.logs[0].header.previous.number
+    if before != 0 { problems.push("${archive_name(before, "log")} and all files before it are missing") }
+    let last: Option<u64> = .None
+    for run in archive.summaries(true) {
+        if last is .Some(commit) && commit != run.first.commit { lines.push("  commits can be missing here") }
+        if run.last is .Some(end) { lines.push(if end.commit == run.first.commit { "commit ${end.commit}, from ${time_text(end.time)}" } else { "commits ${run.first.commit} to ${end.commit}, from ${time_text(run.first.time)} to ${time_text(end.time)}" }) }
+        if run.rest > 0 { lines.push("  behind it are ${run.rest} bytes of a record that is not complete. The archiver writes it now, or it was stopped there") }
+        if run.problem is .Some(problem) {
+            lines.push("  commits are missing here: $problem")
+            problems.push(problem.clone())
+        }
+        last = .Some((run.last ?? run.first).commit)
+    }
+    if archive.has_loose_copy() { lines.push("  ${archive_name(archive.highest, "db")} does not count, because no .log describes it. The archiver was stopped after it, or that .log was removed") }
+    lines.push(about_times())
+    (lines, problems)
+}
+
+/// Whether the last file is a .db without its .log.
+fn Archive.has_loose_copy(archive: Archive) -> bool { archive.databases.contains(archive.highest) && !archive.bad.contains(archive.highest) }
+
+/// Prints a line for each commit in this time: its number, its time, and how many pages it wrote.
+fn Archive.list_commits(archive: Archive, from: i64, to: i64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Damaged } {
+    for start in archive.runs() {
+        let first = archive.logs[start].first
+        if first.time > to { return }
+        if first.time >= from { std.sys.Stdio.write_out("${first.commit}  ${time_text(first.time)}  ${first.page_count} pages, a complete copy\n")? }
+        let _ = archive.read_run(start) { reader, record =>
+            let time = record.state.time
+            if record.commits == 0 || time < from { return true }
+            if time > to { return false }
+            let (commit, pages) = (record.state.commit - record.commits, 0u64)
+            reader.read_frames(record) { frame =>
+                pages += 1
+                if std.bytes.load_u32_be(frame, 4) != 0 {
+                    commit += 1
+                    std.sys.Stdio.write_out("$commit  ${time_text(time)}  $pages page${if pages == 1 { "" } else { "s" }}\n")?
+                    pages = 0
+                }
+            }?
+            true
+        }?
+    }
+}

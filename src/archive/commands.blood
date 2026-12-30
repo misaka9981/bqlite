@@ -1,0 +1,105 @@
+namespace bqlite
+
+// `bqlite archive`, `bqlite history`, and `bqlite restore`: their arguments, and what they print.
+
+const ARCHIVE_USAGE: str = "usage: bqlite archive FILE FOLDER [--once]"
+const HISTORY_USAGE: str = "usage: bqlite history FOLDER [--from TIME] [--to TIME]"
+const RESTORE_USAGE: str = "usage: bqlite restore FOLDER NEW_FILE [--commit NUMBER | --time TIME]"
+
+/// Runs one of the three. Returns the exit status: 0 for success, 1 for failure, 2 for wrong arguments.
+fn run_archive_command(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let command = args[0].clone()
+    let count = args.len()
+    try {
+        match command {
+            "archive" => {
+                let once = count == 4 && args[3] == "--once"
+                if count != 3 && !once { return say_wrong_usage(ARCHIVE_USAGE) }
+                archive_database(args[1], args[2], once)?
+                0
+            }
+            "history" => {
+                let .Some(times) = read_options(args, 2, ["--from", "--to"]) else { return say_wrong_usage(HISTORY_USAGE) }
+                show_history(args[1], times)?
+            }
+            _ => {
+                let .Some(which) = read_options(args, 3, ["--commit", "--time"]) else { return say_wrong_usage(RESTORE_USAGE) }
+                if which[0].is_some() && which[1].is_some() { return say_wrong_usage(RESTORE_USAGE) }
+                restore_database(args[1], args[2], which)?
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path, .. } => say_no("$command: $path: $kind"),
+        Refused { reason } => say_no("$command: $reason"),
+        Damaged { reason } => say_no("$command: the archive is damaged: $reason"),
+    }
+}
+
+fn say_no(text: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text); 1 }
+
+/// The values of the options, which come in pairs behind the first arguments. `None` if the arguments are wrong.
+fn read_options(args: [str], first: u64, names: [str]) -> Option<Vec<Option<str>>> {
+    let values: Vec<Option<str>> = [.None for _ in names]
+    if args.len() < first || (args.len() - first) % 2 != 0 { return .None }
+    for i in 0..(args.len() - first) / 2 {
+        let name = args[first + 2 * i]
+        let at = names.find_index({ known => known == name }) ?? return .None
+        if values[at].is_some() { return .None }
+        values[at] = .Some(args[first + 2 * i + 1].clone())
+    }
+    .Some(values)
+}
+
+fn archive_database(path: str, folder: str, once: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let database = open_database(path)
+    defer database.close()
+    let archiver = Archiver.open(database.open_session(1)?, path, folder)?
+    defer archiver.close()
+    let why = try {
+        let start = archiver.start()?
+        let commit = archiver.state.commit
+        std.sys.Stdio.write_out(match start {
+            .New => "commit 1 is a complete copy of $path\n",
+            .GoesOn => "the archive goes on after commit $commit\n",
+            .NewCopy(why) => "commit $commit is a new complete copy, and commits can be missing before it: $why\n",
+        })?
+        if !once { std.sys.Stdio.write_out("following $path. Ctrl-C ends this, and the next start goes on\n")? }
+        archiver.follow(once)?
+        let more = archiver.state.commit - commit
+        return std.sys.Stdio.write_out("$more more commit${if more == 1 { "" } else { "s" }}, now up to commit ${archiver.state.commit}\n")?
+    } catch { std.sys.IoError { kind, path: file, .. } => "$file: $kind", Refused { reason } => reason }
+    fail Refused { reason: "$why\n${if archiver.state.commit == 0 { "Nothing was added to" } else { "Everything up to commit ${archiver.state.commit} is safe in" }} $folder." }
+}
+
+fn show_history(folder: str, times: Vec<Option<str>>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Damaged, Refused } {
+    let archive = Archive.open(folder)?
+    if times[0].is_some() || times[1].is_some() {
+        let from = if times[0] is .Some(text) { read_time_text(text)? } else { 0 }
+        let to = if times[1] is .Some(text) { read_time_text(text)? } else { LAST_TIME }
+        archive.list_commits(from, to)?
+        return 0
+    }
+    let (lines, problems) = archive.describe()
+    for line in lines { std.sys.Stdio.write_out("$line\n")? }
+    for problem in problems { std.sys.Stdio.eprintln("history: the archive is damaged: $problem") }
+    if problems.is_empty() { 0 } else { 1 }
+}
+
+fn restore_database(folder: str, to: str, which: Vec<Option<str>>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let archive = Archive.open(folder)?
+    let wanted = WantedCommit.Newest
+    if which[0] is .Some(text) { wanted = .Commit(std.num.parse_u64(text) ?? fail Refused { reason: "$text is not the number of a commit" }) }
+    if which[1] is .Some(text) { wanted = .Time(read_time_text(text)?) }
+    let (found, unchecked) = try {
+        let found = archive.find(wanted)?
+        (found, archive.restore(found, to)?)
+    } catch { Damaged { reason } => fail Refused { reason: "there is no $to, because the archive is damaged: $reason. ${archive.what_is_left()}" }, _ => ? }
+    std.sys.Stdio.write_out("$to is the database after commit ${found.commit}, from ${time_text(found.time)}\n")?
+    std.sys.Stdio.write_out(if found.next is .Some(next) {
+        "the next commit in the archive is ${next.commit}, from ${time_text(next.time)}${if next.after_gap { ". Commits can be missing between the two" } else { "" }}\n"
+    } else { "this is the newest commit in the archive\n" })?
+    if found.next.is_none() && archive.has_loose_copy() { std.sys.Stdio.write_out("${archive_name(archive.highest, "db")} is newer, but no .log describes it. The archiver was stopped after it, or that .log was removed\n")? }
+    if unchecked is .Some(reason) { std.sys.Stdio.write_out("not everything was checked: $reason\n")? }
+    std.sys.Stdio.write_out("${about_times()}\n")?
+}

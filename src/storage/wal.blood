@@ -396,11 +396,7 @@ fn Wal.start_again(mut w: Wal, mut random: std.rand.Rng) needs { std.sys.Fs } fa
     let others = READ_LOCKS + 1
     if w.now.frames > 0 && w.index()?.lock(others, MARK_COUNT - 1)? {
         defer w.index()?.unlock(others, MARK_COUNT - 1)
-        w.index()?.start_again(w.now, mut random)?
-        // Frames that are used again stay, because a file that has its size already is faster. The rest goes, as with
-        // `PRAGMA journal_size_limit` of sqlite3. If that fails, the file is only longer than it must be.
-        let most = w.place_of(2 * w.many)
-        if std.sys.Fs.size(w.log()?)? > most { std.sys.Fs.truncate(w.log()?, most) ?? () }
+        w.index()?.start_again(w.now, w.now.salts.next(mut random))?
     }
     w.stop_reading()
     w.read_with_log()?
@@ -436,6 +432,11 @@ fn Wal.write_header(mut w: Wal, mut random: std.rand.Rng) needs { std.sys.Fs } f
     w.now.page_size = w.page_size
     w.now.high_byte_first = false
     w.now.sum = sum
+    // Frames that are used again stay, because a file that has its size already is faster. The rest goes, as with
+    // `PRAGMA journal_size_limit` of sqlite3. If that fails, the file is only longer than it must be. This comes after the sync: as long as
+    // the old header is there, a shorter log would be an old state of the database.
+    let most = w.place_of(2 * w.many)
+    if std.sys.Fs.size(w.log()?)? > most { std.sys.Fs.truncate(w.log()?, most) ?? () }
 }
 
 /// Makes the frames up to a snapshot safe from a power loss, if this program did not do that already.
@@ -476,9 +477,9 @@ fn Sum.add(s: Sum, bytes: [u8], high_byte_first: bool) -> Sum {
 }
 
 /// Adds the page number, the page count, and the page. The salts and the sums themselves are left out.
-fn Sum.add_frame(s: Sum, frame: std.bytes.Bytes, high_byte_first: bool) -> Sum {
-    s.add(frame.view_of()[..8], high_byte_first).add(frame.view_of()[FRAME_HEADER_SIZE..], high_byte_first)
+fn Sum.add_frame(s: Sum, frame: [u8], high_byte_first: bool) -> Sum {
+    s.add(frame[..8], high_byte_first).add(frame[FRAME_HEADER_SIZE..], high_byte_first)
 }
 
 /// The two sums that are stored at a place.
-fn sum_at(bytes: std.bytes.Bytes, at: u64) -> Sum { Sum { one: std.bytes.load_u32_be(bytes, at), two: std.bytes.load_u32_be(bytes, at + 4) } }
+fn sum_at(bytes: [u8], at: u64) -> Sum { Sum { one: std.bytes.load_u32_be(bytes, at), two: std.bytes.load_u32_be(bytes, at + 4) } }

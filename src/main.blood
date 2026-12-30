@@ -12,6 +12,11 @@ const USAGE: str = r#"bqlite is a small SQL database that reads and writes the f
   bqlite --help            show this text
   bqlite --version         show the version
 
+These keep every commit of a database in a folder, and make a new database from any of them:
+  bqlite archive FILE FOLDER      follow the database until Ctrl-C. With --once, only keep what is there now
+  bqlite history FOLDER           show which commits are there. With --from TIME or --to TIME, show each one
+  bqlite restore FOLDER NEW_FILE  restore the newest commit, or the one of --commit NUMBER or --time TIME
+
 These are for tests and for looking inside:
   bqlite create FOLDER NAME       make an empty database
   bqlite info FILE                show the header of the file
@@ -34,6 +39,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             "info" => if count == 2 { run_info(args[1])? } else { say_wrong_usage("usage: bqlite info FILE") },
             "shell" => if count == 2 { run_shell(args[1], false, [])? } else { say_wrong_usage("usage: bqlite shell FILE") },
             "parallel" => if count >= 3 { run_parallel(args[1], args.view_of()[2..])? } else { say_wrong_usage("usage: bqlite parallel FILE SCRIPT...") },
+            "archive" | "history" | "restore" => run_archive_command(args),
             "parse" => if count == 2 { run_parse(args[1])? } else { say_wrong_usage("usage: bqlite parse SCRIPT") },
             _ => {
                 if args[0].starts_with("-") { return say_wrong_usage("there is no option ${args[0]}. To see what bqlite can do, run: bqlite --help") }

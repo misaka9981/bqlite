@@ -1024,7 +1024,7 @@ monday.db                 a second name (hard link) for the same file: the syste
 |---|---|
 | `src/exec/backup.blood` | The copy, and its way from the first name to the last one |
 | `src/storage/wal_index.blood`, `Salts` | Which log a frame belongs to |
-| `tests/compare_backup.py` | Backups beside eight writers and sqlite3, damaged sources, 100 kills |
+| `tests/compare_backup.py` | Backups beside eight writers and sqlite3, damaged sources, 30 kills |
 
 - **The backup is an ordinary reader.** With a log, it stops nobody. But the log cannot start again before all pages are copied, so it grows for that long. The sync and the check come after that, without the lock. With a journal, commits wait for the copying.
 - **A page comes from the log if the snapshot finds it there, and from the file otherwise.** A checkpoint may write into the file meanwhile, but only pages that this snapshot finds in the log. So 1 MB can be read at once, and the pages from the log go over it. The cache is not used.
@@ -1034,3 +1034,30 @@ monday.db                 a second name (hard link) for the same file: the syste
 - **Two random salts for each new log.** When a log starts again, the first one grows by 1 and the second one is random. Until now they began at 0. If a log was deleted and another one began, both could have the same salts, and frames of the old log could fit into the new one.
 - **Measured:** 1,000,000 rows with 2 indexes take 0.28 seconds with the check, and 2.2 seconds in sqlite3. A file of 358 MB needs 28 MB of log while eight sessions write. The memory stays at 8 MB.
 - **Not covered:** a file system without hard links refuses the backup, but only after the copy. A killed backup leaves its unfinished file, and nobody removes it.
+
+### 16c: every commit in a folder
+
+```text
+archive/000001.db     commit 1, a complete copy. It is an ordinary database
+archive/000002.log    commits 2 to 940:  | header | record | record | ...     a record has the frames of the log as they are
+archive/000003.log    commits 941 to 1200, because the archiver was started again and could go on
+archive/000004.db     commit 1201, because it could not go on: commits can be missing before it
+```
+
+| File | Owns |
+|---|---|
+| `src/archive/format.blood` | Headers, records, and their chain of hashes. Which bad bytes are damage, and which are only a torn end |
+| `src/archive/folder.blood` | All files together: runs without a gap |
+| `src/archive/archiver.blood` | Follows the log, and starts it again |
+| `src/archive/restore.blood`, `history.blood`, `commands.blood` | Finding and writing a commit, and what the user sees |
+| `tests/compare_archive.py` | Every commit against sqlite3, kills, what happens while no archiver runs, 500 kinds of damage |
+
+- **The log is already the history.** Each commit is a few whole pages with checksums. The archiver copies them every 0.1 seconds. To restore commit N: take the complete copy before it, and write the pages of all commits up to N over it.
+- **First the log is synced, then the archive.** Otherwise the archive could have a commit that the database loses in a power failure.
+- **The archiver holds a read mark all the time**, so nobody can start the log again before everything is copied. But then the log would grow for ever. So the archiver starts it again itself, with the write lock. It first writes the salts of the next log into the archive. After a crash, the database has the old log or the new one, and the archive knows both.
+- **Never guess.** After a restart, the archiver goes on only if the salts are the same and the last archived frame is there with the same sum. That sum depends on every frame before it. In any other case it makes a new complete copy and says why.
+- **Each hash includes the one before it.** So a missing, changed, or exchanged file is found. A half record at the end is normal after a crash. It is damage if a later record says that the file was safe behind it.
+- **The number of a commit belongs to the archive**, and its time is when the archiver saw it.
+- **Two old bugs came out here.** When a log started again, the file was made shorter before its new header was written, and the number "already copied" was reset after the new state. If the program was killed between these steps, old data came back, or later commits were lost. The order is now the other way round.
+- **Measured by the tests:** an archiver costs up to 8% of the commits per second. With 4 or 16 writers, the slowest 1% of the commits take about 60 ms and not 20.
+- **Not covered:** nobody can tell if the newest `.log` was removed. The folder only grows: see 16d.

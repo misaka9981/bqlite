@@ -19,7 +19,9 @@ const UNIX_START: i64 = 210866760000000
 /// 9999-12-31 23:59:59.999
 const LAST_TIME: i64 = 464269060799999
 
-pub fn Now.of(t: std.time.Timestamp) -> Now { .At(std.i64.div_floor(t.ns, 1000000) + UNIX_START) }
+pub fn Now.of(t: std.time.Timestamp) -> Now { .At(milliseconds_of(t)) }
+
+fn milliseconds_of(t: std.time.Timestamp) -> i64 { std.i64.div_floor(t.ns, 1000000) + UNIX_START }
 
 // --- The calendar ---
 

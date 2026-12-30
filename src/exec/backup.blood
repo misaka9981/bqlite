@@ -21,84 +21,107 @@ pub struct Backup { pub pages: u32, pub bytes: u64, pub unchecked: Option<str> }
 
 /// Copies the database into a new file. Fails if something with that name exists, or if the copy is damaged. Then there is no new file.
 pub fn Pager.back_up(mut p: Pager, to: str) -> Backup needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } requires !p.in_transaction() {
-    check_free_name(to)?
+    let target = NewFile { path: to.clone(), what: "backup", is_database: true }
+    target.check_free_name()?
     p.begin()?
     defer p.rollback()
-    let (file, unfinished) = open_unfinished(to, p.permissions()?)?
+    let backup = Backup { pages: p.header.page_count, bytes: p.header.page_count.to_u64() * p.header.page_size.to_u64(), unchecked: .None }
+    backup.unchecked = target.make(p.permissions()?) { file, unfinished =>
+        p.copy_pages(file, target, unfinished)?
+        // From here on, the log can start again.
+        p.rollback()
+    }?
+    backup
+}
+
+/// A file that gets its name only when it is complete and safe. The archive makes its files in the same way.
+struct NewFile {
+    path: str,
+    /// What it is, for the messages.
+    what: str,
+    /// Whether it must pass the check of PRAGMA integrity_check.
+    is_database: bool,
+}
+
+/// Lets `fill` write the file under another name, syncs it, and checks it. Then the file gets its name. Returns what bqlite cannot check.
+fn NewFile.make(target: NewFile, permissions: u32, fill: |std.os.Fd, str| -> () fails E) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { Refused, E } {
+    let (file, unfinished) = target.open_unfinished(permissions)?
     defer std.sys.Fs.close_quiet(move file)
     let has_name = false
     // Nobody can do more about a file that cannot be removed.
     defer { if !has_name { std.sys.Fs.remove(unfinished) ?? () } }
-
-    let backup = Backup { pages: p.header.page_count, bytes: p.header.page_count.to_u64() * p.header.page_size.to_u64(), unchecked: .None }
-    p.copy_pages(file, unfinished)?
-    // From here on, the log can start again.
-    p.rollback()
-    try { std.sys.Fs.sync(file, .Stable)? } catch { e => fail cannot_write(unfinished, e) }
-
-    let found = try { check_alone(unfinished)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "there is no backup, because $unfinished cannot be read again: $kind" }, _ => ? }
-    if !found.problems.is_empty() {
-        let more = if found.problems.len() > 1 { " This is the first of ${found.problems.len()} problems." } else { "" }
-        fail Refused { reason: "the database is damaged, so there is no backup: ${found.problems[0]}.$more To see all, run: PRAGMA integrity_check;" }
-    }
-    backup.unchecked = found.unchecked
-
-    try { std.sys.Fs.link_os(std.path.OsPath.from_str(unfinished), std.path.OsPath.from_str(to))? } catch {
-        std.sys.IoError { kind: .Exists, .. } => fail name_is_taken(to),
-        std.sys.IoError { kind, .. } => fail Refused { reason: "the backup cannot get the name $to: $kind. This needs a folder where a file can have two names (hard links). Some USB sticks and network folders have none." },
+    fill(file, unfinished)?
+    try { std.sys.Fs.sync(file, .Stable)? } catch { e => fail target.cannot_write(unfinished, e.kind) }
+    let unchecked = if target.is_database { target.check(unfinished)? } else { .None }
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(unfinished), std.path.OsPath.from_str(target.path))? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail target.name_is_taken(),
+        std.sys.IoError { kind, .. } => fail Refused { reason: "the ${target.what} cannot get the name ${target.path}: $kind. This needs a folder where a file can have two names (hard links). Some USB sticks and network folders have none." },
     }
     has_name = true
     std.sys.Fs.remove(unfinished) ?? ()
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(to) ?? "."))? } catch {
-        e => fail Refused { reason: "$to is complete and was checked, but the last sync failed: ${e.kind}. A power loss could still remove it." },
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(target.path) ?? "."))? } catch {
+        e => fail Refused { reason: "${target.path} is complete and was checked, but the last sync failed: ${e.kind}. A power loss could still remove it." },
     }
-    backup
+    unchecked
+}
+
+/// Reads the unfinished file again, and refuses a database with a problem. Returns what bqlite cannot check.
+fn NewFile.check(target: NewFile, unfinished: str) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { Refused } {
+    let found = try { check_alone(unfinished)? } catch { std.sys.IoError { kind, .. } => fail Refused { reason: "there is no ${target.what}, because $unfinished cannot be read again: $kind" }, _ => ? }
+    if !found.problems.is_empty() {
+        let more = if found.problems.len() > 1 { " This is the first of ${found.problems.len()} problems." } else { "" }
+        fail Refused { reason: "the database is damaged, so there is no ${target.what}: ${found.problems[0]}.$more To see all, run: PRAGMA integrity_check;" }
+    }
+    found.unchecked
 }
 
 /// Refuses a name that exists, or that belongs to another database.
-fn check_free_name(to: str) needs { std.sys.Fs } fails { Refused } {
-    let folder = std.path.parent(to) ?? ""
-    if !folder.is_empty() && !is_there(folder)? { fail Refused { reason: "there is no folder $folder for the backup" } }
+fn NewFile.check_free_name(target: NewFile) needs { std.sys.Fs } fails { Refused } {
+    let NewFile { path, what } = target
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() && !target.is_there(folder)? { fail Refused { reason: "there is no folder $folder for the $what" } }
     for end in ["-journal", "-wal", "-shm"] {
         // sqlite3 and bqlite would take it for their own file, and delete it. macOS does not see the case of letters.
-        if std.text.ascii_lower_str(to).ends_with(end) { fail Refused { reason: "a file whose name ends with $end belongs to the database before it. Choose another name for the backup." } }
+        if std.text.ascii_lower_str(path).ends_with(end) { fail Refused { reason: "a file whose name ends with $end belongs to the database before it. Choose another name for the $what." } }
     }
-    if is_there(to)? { fail name_is_taken(to) }
-    // They would count as a part of the backup.
-    for beside in ["$to-journal", "$to-wal"] { if is_there(beside)? { fail Refused { reason: "$beside is left from another database with this name. Choose another name for the backup, or move that file away first." } } }
+    if target.is_there(path)? { fail target.name_is_taken() }
+    // They would count as a part of the new database.
+    for beside in ["$path-journal", "$path-wal"] { if target.is_there(beside)? { fail Refused { reason: "$beside is left from another database with this name. Choose another name for the $what, or move that file away first." } } }
 }
 
 /// Whether anything has this name, also a link to nothing.
-fn is_there(path: str) -> bool needs { std.sys.Fs } fails { Refused } { try { std.sys.Fs.exists(path)? } catch { e => fail Refused { reason: "there is no backup, because nobody can see whether $path exists: ${e.kind}" } } }
+fn NewFile.is_there(target: NewFile, path: str) -> bool needs { std.sys.Fs } fails { Refused } { try { std.sys.Fs.exists(path)? } catch { e => fail Refused { reason: "there is no ${target.what}, because nobody can see whether $path exists: ${e.kind}" } } }
 
-fn name_is_taken(to: str) -> Refused { Refused { reason: "$to exists already, and it was not changed. Choose another name for the backup, or move that file away first." } }
+fn NewFile.name_is_taken(target: NewFile) -> Refused { Refused { reason: "${target.path} exists already, and it was not changed. Choose another name for the ${target.what}, or move that file away first." } }
 
-fn cannot_write(path: str, error: std.sys.IoError) -> Refused { Refused { reason: "there is no backup, because $path cannot be written: ${error.kind}" } }
+fn NewFile.cannot_write(target: NewFile, path: str, kind: std.sys.IoKind) -> Refused { Refused { reason: "there is no ${target.what}, because $path cannot be written: $kind" } }
 
 /// Whoever may not read the database may not read its backup either.
-fn Pager.permissions(p: Pager) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_fd(p.file)?.mode.to_u32() & 0o777 }
+fn Pager.permissions(p: Pager) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { permissions_of(p.file)? }
 
-/// Makes a new file beside `to`, and returns it with its name.
-fn open_unfinished(to: str, permissions: u32) -> (std.os.Fd, str) needs { std.sys.Fs } fails { Refused } {
+fn permissions_of(file: std.os.Fd) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat_fd(file)?.mode.to_u32() & 0o777 }
+
+/// Makes a new file beside the target, and returns it with its name.
+fn NewFile.open_unfinished(target: NewFile, permissions: u32) -> (std.os.Fd, str) needs { std.sys.Fs } fails { Refused } {
     let number: u64 = 1
     loop {
-        let path = "$to-unfinished-$number"
+        let path = "${target.path}-unfinished-$number"
         try { return (std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, permissions)?, path) } catch {
             std.sys.IoError { kind: .Exists, .. } => number += 1,
-            e => fail cannot_write(path, e),
+            std.sys.IoError { kind, .. } => fail target.cannot_write(path, kind),
         }
     }
 }
 
 /// Writes all pages of the snapshot into a file. They do not go through the cache, so the pages there stay.
-fn Pager.copy_pages(p: Pager, file: std.os.Fd, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Pager.copy_pages(p: Pager, file: std.os.Fd, target: NewFile, unfinished: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
     let count = (COPY_STEP / p.header.page_size.to_u64()).to_u32()
     let bytes = std.bytes.Bytes.with_capacity(COPY_STEP)
     let first: u32 = 1
     while first <= p.header.page_count {
         let next = first + std.num.min(count, p.header.page_count - first + 1)
         p.read_pages(first, next, mut bytes)?
-        try { let _ = std.sys.Fs.write_at(file, p.place_of(first), bytes)? } catch { e => fail cannot_write(path, e) }
+        try { let _ = std.sys.Fs.write_at(file, p.place_of(first), bytes)? } catch { e => fail target.cannot_write(unfinished, e.kind) }
         first = next
     }
 }

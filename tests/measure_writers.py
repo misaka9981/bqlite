@@ -2,12 +2,15 @@
 one commit takes with its wait for the others. Then the same for SQLite, and how fast several sessions read together. This is not a
 check.
 
-Run from the repository root: python3 -I tests/measure_writers.py
+Run from the repository root: python3 -I tests/measure_writers.py [--archive]
+
+With --archive, it only compares bqlite without and with `bqlite archive`, which follows the database meanwhile.
 
 Both programs sync with F_FULLFSYNC, which waits until the disk has written everything: see measure_wal.py. Each writer adds
 rows to one table, with one row in each commit. It starts the next commit at once, so the lock is never free.
 """
 
+import contextlib
 import fcntl
 import os
 import pathlib
@@ -73,14 +76,53 @@ def note_times(pipe, times):
             before = now
 
 
-def write(folder, name, kind, writers):
-    db = folder / f"{name}-{kind}-{writers}.db".replace(" ", "-")
+@contextlib.contextmanager
+def archived(db):
+    """An archiver follows the database. In the end, the archive must have all commits."""
+    archive = db.with_name(f"{db.name}-archive")
+    process = programs.start([programs.bqlite, "archive", db, archive], stdout=subprocess.PIPE, text=True)
+    process.stdout.readline(), process.stdout.readline()
+    yield
+    time.sleep(0.5)
+    process.kill()
+    process.communicate()
+    commits = len(subprocess.run([programs.bqlite, "history", archive, "--from", "2000-01-01"], capture_output=True, text=True, check=True).stdout.splitlines())
+    with sqlite3.connect(db) as file:
+        # The first one is the complete copy.
+        check(file.execute("SELECT count(*) FROM t").fetchone() == (commits - 1,), "the archive misses a commit", commits)
+
+
+@contextlib.contextmanager
+def watched(db, sizes):
+    """Looks again and again how long the log is."""
+    log, done = db.with_name(f"{db.name}-wal"), threading.Event()
+
+    def watch():
+        while not done.wait(0.005):
+            with contextlib.suppress(FileNotFoundError): sizes.append(log.stat().st_size)
+
+    thread = threading.Thread(target=watch)
+    thread.start()
+    yield
+    done.set()
+    thread.join()
+
+
+def write(folder, name, kind, writers, archive=False):
+    with contextlib.ExitStack() as stack:
+        write_with(stack, folder, name, kind, writers, archive)
+
+
+def write_with(stack, folder, name, kind, writers, archive):
+    db = folder / f"{name}-{kind}-{writers}{'-archived' * archive}.db".replace(" ", "-")
     programs.create(db)
     programs.run_bqlite(db, "PRAGMA journal_mode = WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, writer, n);")
     each = COMMITS if name == "bqlite" and kind != "BEGIN IMMEDIATE" else ONE_BY_ONE // writers
     files = [folder / f"{number}.sql" for number in range(writers)]
     lines = [[KINDS[kind].format(insert=f"INSERT INTO t(writer, n) VALUES ({number}, {i});") + "\n" for i in range(each)] for number in range(writers)]
-    times = []
+    times, sizes = [], [0]
+    if archive: stack.enter_context(archived(db))
+    stack.enter_context(watched(db, sizes))
     if name == "bqlite":
         # This statement prints a line without a transaction, so it waits for nobody.
         pipes = [folder / f"{number}.pipe" for number in range(writers)]
@@ -102,8 +144,8 @@ def write(folder, name, kind, writers):
     with sqlite3.connect(db) as file:
         check(file.execute("SELECT count(*) FROM t").fetchone() == (commits,), "rows are missing")
     times.sort()
-    print(f"{name:7} {kind:16} {writers:7} {commits / seconds:9,.0f} {syncs / seconds:8,.0f} {commits / syncs:16.2f} "
-          f"{times[len(times) // 2] * 1000:7.1f} {times[len(times) * 99 // 100] * 1000:7.1f} {times[-1] * 1000:8.1f}", flush=True)
+    print(f"{'archive' if archive else name:7} {kind:16} {writers:7} {commits / seconds:9,.0f} {syncs / seconds:8,.0f} {commits / syncs:16.2f} "
+          f"{times[len(times) // 2] * 1000:7.1f} {times[len(times) * 99 // 100] * 1000:7.1f} {times[-1] * 1000:8.1f} {max(sizes) / 1e6:7.1f}", flush=True)
 
 
 def read(folder, db, sessions, alone):
@@ -126,7 +168,13 @@ def main():
         sync = measure_wal.one_sync(folder, lambda fd: fcntl.fcntl(fd, fcntl.F_FULLFSYNC))
         print(f"One sync takes {sync:.2f} ms, so there can be at most {1000 / sync:.0f} per second, one after another.\n")
         print(f"{'':42} {'commits':>17}  ms for one commit, with its wait")
-        print(f"{'program':7} {'each commit':16} {'writers':>7} {'commits/s':>9} {'syncs/s':>8} {'per sync':>16} {'median':>7} {'99 %':>7} {'longest':>8}")
+        print(f"{'program':7} {'each commit':16} {'writers':>7} {'commits/s':>9} {'syncs/s':>8} {'per sync':>16} {'median':>7} {'99 %':>7} {'longest':>8} {'log MB':>7}")
+        if "--archive" in sys.argv:
+            for kind in KINDS:
+                for writers in (1, 4, 16):
+                    for archive in (False, True):
+                        write(folder, "bqlite", kind, writers, archive)
+            return
         for writers in (1, 2, 4, 8, 16):
             write(folder, "bqlite", "BEGIN CONCURRENT", writers)
         for kind in ("INSERT", "BEGIN IMMEDIATE"):

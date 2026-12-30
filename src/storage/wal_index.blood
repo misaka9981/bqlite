@@ -185,7 +185,7 @@ fn WalIndex.snapshot(index: WalIndex) -> Option<Snapshot> needs { std.sys.Fs } f
 /// The salts of the newest state. While another program writes the header, they can be half new, and then they are no salts of a log.
 fn WalIndex.salts(index: WalIndex) -> Salts needs { std.sys.Fs } fails { std.sys.IoError } { salts_at(index.read(SALTS, 8)?, 0) }
 
-fn salts_at(bytes: std.bytes.Bytes, at: u64) -> Salts { Salts { one: std.bytes.load_u32_be(bytes, at), two: std.bytes.load_u32_be(bytes, at + 4) } }
+fn salts_at(bytes: [u8], at: u64) -> Salts { Salts { one: std.bytes.load_u32_be(bytes, at), two: std.bytes.load_u32_be(bytes, at + 4) } }
 
 /// Makes this the newest state. Everything that it counts must be in the log and in the blocks before.
 /// Only with the write lock.
@@ -208,14 +208,19 @@ fn WalIndex.write_snapshot(index: WalIndex, now: Snapshot) needs { std.sys.Fs } 
     index.write(0, bytes.view_of())?
 }
 
+/// The salts of the log after this one.
+fn Salts.next(old: Salts, mut random: std.rand.Rng) -> Salts { Salts { one: old.one.wrapping_add(1), two: random_u32(mut random) } }
+
 /// The state before the first frame of a log that starts again. The new salts make the old frames worthless.
 /// Needs the write lock and the locks of marks 1 to 4, so that nobody reads the old frames.
-fn WalIndex.start_again(index: WalIndex, old: Snapshot, mut random: std.rand.Rng) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn WalIndex.start_again(index: WalIndex, old: Snapshot, salts: Salts) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // This number goes first. If this program is killed behind the snapshot, the old number would say about the next frames that they are
+    // in the database file already. Then the log would start again without them, and their commits would be lost.
+    index.set_number(COPIED, 0)?
     let now = old
     now.frames = 0
-    now.salts = Salts { one: old.salts.one.wrapping_add(1), two: random_u32(mut random) }
+    now.salts = salts
     index.write_snapshot(now)?
-    index.set_number(COPIED, 0)?
     index.set_number(TRIED, 0)?
     index.set_mark(1, 0)?
     for i in 2..MARK_COUNT { index.set_mark(i, UNUSED_MARK)? }

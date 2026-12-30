@@ -27,7 +27,7 @@ IN_WAL_MODE = "BQLITE_TEST_WAL" in os.environ or CONCURRENT
 
 checks = 0
 bqlite = None
-empty, creating = None, threading.Lock()
+empty, guard, creating = None, None, threading.Lock()
 
 
 def check(ok, what, *details):
@@ -69,6 +69,24 @@ def build(folder, syncs=True):
         (folder / "no_sync.c").write_text(NO_SYNC)
         subprocess.run(["cc", "-dynamiclib", "-o", str(folder / "no_sync.dylib"), str(folder / "no_sync.c")], check=True)
         os.environ["DYLD_INSERT_LIBRARIES"] = str(folder / "no_sync.dylib")
+
+
+def start(command, **options):
+    """Starts a program that would run for ever, such as an archiver. It is killed when this script ends, however that happens: the guard
+    waits until its input closes, and then it kills its process group, which has all these programs."""
+    global guard
+    with creating:
+        if guard is None:
+            guard = subprocess.Popen(["/bin/sh", "-c", "read line; kill -KILL 0"], stdin=subprocess.PIPE, process_group=0)
+    return subprocess.Popen(command, process_group=guard.pid, **options)
+
+
+def stop_started():
+    """Kills what still runs, so that nobody writes into a folder while it is removed."""
+    global guard
+    if guard is not None:
+        guard.communicate()
+        guard = None
 
 
 def create(db):
@@ -162,9 +180,13 @@ def public_records(path):
             yield lines
 
 
-def run_together(jobs):
-    """Runs (function, arguments...) tuples at the same time. The first difference ends the program."""
-    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+# How many jobs of one script run at the same time. The computer should stay usable for other work.
+JOBS = int(os.environ.get("BQLITE_TEST_JOBS", "3"))
+
+
+def run_together(jobs, at_once=JOBS):
+    """Runs (function, arguments...) tuples, a few at the same time. The first difference ends the program."""
+    with concurrent.futures.ThreadPoolExecutor(at_once) as pool:
         return [job.result() for job in [pool.submit(*job) for job in jobs]]
 
 

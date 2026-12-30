@@ -158,6 +158,12 @@ fn open_as(path: str, how: std.sys.OpenHow, session: u64, common: Common) -> Pag
 pub fn Pager.close(move p: Pager) needs { std.sys.Fs } {
     p.rollback()
     if p.wal.is_open() { p.leave_log() }
+    p.close_and_keep_log()
+}
+
+/// The same, but the log stays beside the file, also if nobody else has it open.
+fn Pager.close_and_keep_log(move p: Pager) needs { std.sys.Fs } {
+    p.rollback()
     let Pager { file, wal, common, .. } = move p
     std.sync.Shared.with_mutex(common.recent) { mut recent => recent.sessions -= 1 }
     common.release()

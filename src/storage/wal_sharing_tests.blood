@@ -538,6 +538,63 @@ test "a program that is killed at any call does not disturb the others" {
     assert deaths > 100 && repaired > 0
 }
 
+// The commit starts a long log again and makes it shorter. As long as the file has the header of the old log, its first frames alone would be
+// an old state of the database.
+test "a program that is killed while it makes the log shorter does not bring old commits back" {
+    let at: u64 = 1
+    let finished = false
+    while !finished {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            make_number()?
+            {
+                let db = Pager.open(SCHOOL)?
+                defer db.kill()
+                for _ in 0..9 { add_one(mut db)? }
+                let _ = db.checkpoint(.Passive)?
+                db.wal.many = 2
+                provide { Killed(at) } { finished = try { add_one(mut db)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false } }
+                if finished { assert std.sys.Fs.read(SCHOOL_LOG)?.len() == db.wal.place_of(4) }
+            }
+            // Nobody has the file open now, so the next program reads the whole log.
+            let next = Pager.open(SCHOOL)?
+            defer next.kill()
+            let n = number_now(mut next)? ?? 99
+            assert n == 10 || !finished && n == 9
+        }
+        at += 1
+    }
+    assert at > 10
+}
+
+// The other program has the index open all the time, so nobody makes it again from the log.
+test "a program that is killed while it starts the log again does not make later commits disappear" {
+    let at: u64 = 1
+    let finished = false
+    while !finished {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            make_number()?
+            let other = Pager.open(SCHOOL)?
+            defer other.kill()
+            assert number_now(mut other)? == .Some(0)
+            {
+                let db = Pager.open(SCHOOL)?
+                defer db.kill()
+                for _ in 0..3 { add_one(mut db)? }
+                let _ = db.checkpoint(.Passive)?
+                provide { Killed(at) } { finished = try { add_one(mut db)?; true } catch { std.sys.IoError { .. } | Refused { .. } => false } }
+            }
+            let before = number_now(mut other)? ?? 99
+            assert before == 4 || !finished && before == 3
+            add_one(mut other)?
+            // This starts the log again too, if it believes that the file has everything.
+            assert !other.checkpoint(.Truncate)?.busy
+            assert number_now(mut other)? == .Some(before + 1)
+        }
+        at += 1
+    }
+    assert at > 10
+}
+
 // --- Rules of the index ---
 
 test "the log grows while a reader needs it, and starts again after that" {

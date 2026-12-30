@@ -49,7 +49,7 @@ fn Pager.copy_log(mut p: Pager, mode: CheckpointMode, most: Patience) -> Checkpo
         if !patience.pause() { return CheckpointResult { busy: true, frames: .Some((now.frames, copied)) } }
     }
     if mode == .Restart { return CheckpointResult { busy: false, frames: .Some((now.frames, copied)) } }
-    p.wal.index()?.start_again(now, mut p.facts.random)?
+    p.wal.index()?.start_again(now, now.salts.next(mut p.facts.random))?
     std.sys.Fs.truncate(p.wal.log()?, 0)?
     CheckpointResult { busy: false, frames: .Some((0, 0)) }
 }
