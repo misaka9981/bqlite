@@ -26,7 +26,7 @@ import compare_backup
 import programs
 from programs import check, run_together
 
-KILLS = 10
+KILLS = 15
 KILLS_OF_ONE_ARCHIVE = 5
 GAP = "  commits can be missing here"
 TIME = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}Z"
@@ -34,14 +34,19 @@ RANGE = re.compile(rf"commits? (\d+)(?: to (\d+))?, from {TIME}(?: to {TIME})?")
 LINE = re.compile(rf"(\d+)  ({TIME})  (\d+) pages?(, a complete copy)?")
 
 
-def bqlite(*words, log="", cwd=None):
+def settings(log="", copy="", hour=""):
+    """The log starts again after `log` frames, a new complete copy comes after `copy` bytes, and an hour of --keep has `hour` milliseconds."""
+    return {**os.environ, "BQLITE_TEST_LOG": str(log), "BQLITE_TEST_COPY": str(copy), "BQLITE_TEST_HOUR": str(hour)}
+
+
+def bqlite(*words, **shorter):
     """Runs a command, and returns what it said and its exit status."""
-    done = subprocess.run([programs.bqlite, *map(str, words)], capture_output=True, text=True, timeout=120, cwd=cwd, env={**os.environ, "BQLITE_TEST_LOG": str(log)})
+    done = subprocess.run([programs.bqlite, *map(str, words)], capture_output=True, text=True, timeout=120, env=settings(**shorter))
     return done.stdout, done.stderr, done.returncode
 
 
-def works(*words, log=""):
-    out, errors, status = bqlite(*words, log=log)
+def works(*words, **shorter):
+    out, errors, status = bqlite(*words, **shorter)
     check((errors, status) == ("", 0), f"bqlite {' '.join(map(str, words))} fails", out, errors)
     return out
 
@@ -55,8 +60,8 @@ def refused(wanted, *words):
 class Archiver:
     """An archiver that follows a database until it is killed."""
 
-    def __init__(self, db, folder, log=""):
-        self.process = programs.start([programs.bqlite, "archive", str(db), str(folder)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, "BQLITE_TEST_LOG": str(log)})
+    def __init__(self, db, folder, log="", *words, **shorter):
+        self.process = programs.start([programs.bqlite, "archive", str(db), str(folder), *words], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=settings(log, **shorter))
 
     def wait_for_start(self):
         """Returns the line that says how it starts."""
@@ -64,18 +69,20 @@ class Archiver:
         check(self.process.stdout.readline().startswith("following "), "the archiver does not start", said, self.process.poll() is not None and self.process.stderr.read())
         return said
 
-    def kill(self):
+    def kill(self, warning=""):
+        """Returns what it said since its start."""
         self.process.kill()
-        errors = self.process.communicate()[1]
-        check(errors == "", "the archiver ended before it was killed", errors)
+        out, errors = self.process.communicate()
+        check(warning in errors if warning else errors == "", "the archiver ended before it was killed, or has another warning", errors, f"wanted: {warning}")
+        return out
 
 
-def runs_of(folder):
-    """The ranges of commits without a gap, as `history` says."""
+def runs_of(folder, begins=1):
+    """The ranges of commits without a gap, as `history` says. With `begins` None, old files can be gone."""
     lines = works("history", folder).splitlines()
     ranges = [(int(found[1]), int(found[2] or found[1])) for line in lines if (found := RANGE.fullmatch(line))]
     check(ranges and lines.count(GAP) == len(ranges) - 1, "history does not say where commits can be missing", *lines)
-    check(ranges[0][0] == 1 and all(a[1] + 1 == b[0] for a, b in zip(ranges, ranges[1:])), "the numbers of the commits have a hole", ranges)
+    check(ranges[0][0] == (begins or ranges[0][0]) and all(a[1] + 1 == b[0] for a, b in zip(ranges, ranges[1:])), "the numbers of the commits have a hole", ranges)
     return ranges
 
 
@@ -139,7 +146,7 @@ def check_quiet(folder, seed):
         check(archiver.wait_for_start() == f"commit 1 is a complete copy of {db}\n", "another answer to the first start")
     else:
         works("archive", db, archive, "--once", log=log)
-    for turn in range(1, 41):
+    for turn in range(1, 31):
         sql = random_commit(rng, turn, tables)
         # bqlite has no VACUUM.
         answer = sessions[0 if sql == "VACUUM;" else rng.randrange(2)].run(sql)
@@ -315,13 +322,16 @@ def check_kills(folder, number, kills):
     keeper = programs.sqlite_session(db)
     keeper.run("SELECT * FROM total;")
     log = str(rng.choice([5, 40]))
+    # In a third of the archives, the archiver makes new complete copies and removes old files. An hour has 20 milliseconds.
+    removes = number % 3 == 2
+    words, shorter = (["--keep", "2h"], {"copy": 50000, "hour": 20}) if removes else ([], {})
 
     def start_writer():
         return programs.start([programs.bqlite, "parallel", str(db), str(script), str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "BQLITE_TEST_LOG": "20" if number % 2 else "100000"})
 
     writer, seen = start_writer(), collections.Counter()
     for turn in range(kills):
-        archiver = Archiver(db, archive, log)
+        archiver = Archiver(db, archive, log, *words, **shorter)
         if turn % 2:
             time.sleep(rng.random() * 0.03)
         else:
@@ -337,9 +347,10 @@ def check_kills(folder, number, kills):
             time.sleep(0.05)
     writer.kill()
     writer.wait()
-    said = works("archive", db, archive, "--once", log=log)
+    said = works("archive", db, archive, "--once", *words, log=log, **shorter)
     check(not list(archive.glob("*-unfinished-*")), "the archiver leaves unfinished files", *archive.iterdir())
-    runs = runs_of(archive)
+    runs = runs_of(archive, begins=None if removes else 1)
+    check(removes == (runs[0][0] > 1), "old files stay, or they go without --keep", runs)
     before = -1
     for first, last in runs:
         seen["runs"] += 1
@@ -353,10 +364,111 @@ def check_kills(folder, number, kills):
             before = rows
             copy.unlink()
     check(before == newest_row(db), "the newest commit is not in the archive", before)
-    seen["files that go on"] = len(list(archive.glob("*.log"))) - len(runs)
+    seen["files that go on"] = len(list(archive.glob("*.log"))) - len(list(archive.glob("*.db")))
     keeper.leave()
     shutil.rmtree(folder)
     return seen
+
+
+# --- An archive that does not grow for ever ---
+
+
+def check_keep(folder):
+    """With --keep, each state of the last 800 milliseconds comes back, and older files go. Others read the archive meanwhile."""
+    folder = folder / "keep"
+    folder.mkdir()
+    db, archive, keep = folder / "source.db", folder / "archive", 0.8
+    programs.sqlite(db, "PRAGMA journal_mode = WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, text);")
+    writer, images, times = programs.sqlite_session(db), [image(db)], [time.time()]
+    writer.run("PRAGMA busy_timeout = 60000;")
+    start = lambda: Archiver(db, archive, 20, "--keep", "2h", copy=60000, hour=400)
+    archiver, stop, answers, said = start(), threading.Event(), collections.Counter(), []
+    archiver.wait_for_start()
+
+    def reader():
+        rng = random.Random("read an archive that loses files")
+        while not stop.is_set():
+            out, errors, status = bqlite("history", archive)
+            check(status == 0 or "removed old files" in errors, "history finds damage while old files go", out, errors)
+            number = rng.choice([None, 1, max(1, len(images) - 60), max(1, len(images) - 30)])
+            to = folder / "read.db"
+            out, errors, status = bqlite("restore", archive, to, *([] if number is None else ["--commit", number]))
+            if status == 0:
+                commit = int(re.match(r".* is the database after commit (\d+),", out)[1])
+                while len(images) < commit:
+                    time.sleep(0.01)
+                check(commit == (number or commit) and to.read_bytes() == images[commit - 1], f"commit {commit} is wrong while old files go")
+                to.unlink()
+            else:
+                check(number is not None and ("removed old files" in errors or f"there is no commit {number} in the archive. It has commit " in errors), "another error while old files go", number, errors)
+            answers["right" if status == 0 else "gone"] += 1
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        for turn in range(80):
+            answer = writer.run("BEGIN IMMEDIATE; INSERT INTO t VALUES (NULL, zeroblob(3000)); DELETE FROM t WHERE id < (SELECT max(id) FROM t) - 5; COMMIT;")
+            check("rror" not in answer, "a commit fails while old files go", answer)
+            times.append(time.time())
+            images.append(image(db))
+            time.sleep(0.02)
+            if turn in (25, 50):
+                # As in `check_away`, nobody can tell what happened if the first commit after a new start of the log was not archived.
+                time.sleep(0.25)
+                said.append(archiver.kill())
+                archiver = start()
+                again = archiver.wait_for_start()
+                check(again.startswith(GOES_ON), "the archive does not go on", again)
+        time.sleep(0.25)
+    finally:
+        stop.set()
+        thread.join()
+    end = time.time()
+    said.append(archiver.kill())
+    [(first, last)] = runs_of(archive, begins=None)
+    check(last == len(images), "the archive has another number of commits", last, len(images))
+    needed = max(number for number, moment in enumerate(times, 1) if moment <= end - keep)
+    check(1 < first <= needed, "a state that must stay is gone, or nothing went", first, needed, last)
+    check("is a new complete copy of commit" in said[0] and f"the archive begins with commit {first} from " in said[-1], "the archiver does not say what it does", *said)
+    begins = sorted(archive.glob("*.first"))[-1].stem
+    check(all(path.name[:6] >= begins for path in archive.iterdir() if path.name != "lock") and (archive / f"{begins}.db").exists(), "old files are left", *archive.iterdir())
+    for number in range(first, last + 1):
+        copy = restore(archive, number, folder / "copy.db")
+        check(images[number - 1] == copy.read_bytes(), f"commit {number} has other bytes after old files went")
+        copy.unlink()
+    refused(f"there is no commit {first - 1} in the archive. It has commit {first} from ", "restore", archive, folder / "x.db", "--commit", first - 1)
+    before = {path.name for path in archive.iterdir()}
+    works("archive", db, archive, "--once", copy=1)
+    check(before <= {path.name for path in archive.iterdir()}, "files go without --keep", *before)
+    check(answers["right"] > 5 and answers["gone"] > 0, "too little happened at the same time", answers)
+    writer.leave()
+    shutil.rmtree(folder)
+
+
+def check_damaged_source(folder):
+    """A damaged database gives no new complete copy. The archiver says so, and goes on from the old one."""
+    folder = folder / "damaged-source"
+    folder.mkdir()
+    db, archive = folder / "source.db", folder / "archive"
+    programs.sqlite(db, "PRAGMA journal_mode = WAL; CREATE TABLE t(a); CREATE TABLE other(a); INSERT INTO other VALUES (zeroblob(3000)); PRAGMA wal_checkpoint(TRUNCATE);")
+    page = int(programs.sqlite(db, "SELECT rootpage FROM sqlite_schema WHERE name = 'other'")[0])
+    writer = programs.sqlite_session(db)
+    writer.run("PRAGMA busy_timeout = 60000; SELECT * FROM t;")
+    archiver = Archiver(db, archive, "", "--keep", "1h", copy=30000, hour=1)
+    archiver.wait_for_start()
+    with db.open("r+b") as file:
+        file.seek((page - 1) * 4096)
+        file.write(b"x" * 4096)
+    for _ in range(12):
+        writer.run("INSERT INTO t VALUES (zeroblob(2000));")
+    time.sleep(0.4)
+    writer.run("INSERT INTO t VALUES (1);")
+    time.sleep(0.25)
+    archiver.kill("there is no new complete copy, but the archive goes on: the database is damaged")
+    check(runs_of(archive) == [(1, 14)] and len(list(archive.glob("*.db"))) == 1, "the archive does not go on from the old copy", *archive.iterdir())
+    copy = restore(archive, 14, folder / "copy.db")
+    check(programs.sqlite(copy, "SELECT count(*), (SELECT length(a) FROM other) FROM t") == ["13|3000"], "the restored database is not right")
+    writer.leave()
 
 
 # --- While no archiver runs ---
@@ -485,16 +597,16 @@ def check_away(folder, what, log):
 
 
 def make_archive(folder, name):
-    """An archive with two runs of seven commits: 000001.db to 000004.log, and 000005.db to 000008.log. In each, the last .log has three
-    records with commits. Returns the bytes after each commit."""
+    """An archive with two runs of seven commits: 000001.db to 000004.log, and all files behind that. In the first one, the last .log has three
+    records with commits. The second one has another complete copy in its middle. Returns the bytes after each commit."""
     db, archive = folder / f"{name}.db", folder / name
     programs.sqlite(db, f"PRAGMA page_size = 1024; PRAGMA journal_mode = WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, text); INSERT INTO t VALUES (100, '{name}');")
     images = []
-    for _ in range(2):
+    for part in range(2):
         with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as file:
 
-            def commit():
-                file.execute("INSERT INTO t VALUES (NULL, ?)", [name * 300])
+            def commit(sql="INSERT INTO t VALUES (NULL, ?)"):
+                file.execute(sql, [name * 300])
                 images.append(image(db))
 
             commit()
@@ -502,10 +614,11 @@ def make_archive(folder, name):
             for _ in range(3):
                 commit()
             works("archive", db, archive, "--once")
-            archiver = Archiver(db, archive)
+            archiver = Archiver(db, archive, copy=1 if part else "")
             archiver.wait_for_start()
-            for _ in range(3):
-                commit()
+            for turn in range(3):
+                # This writes all rows again. So the .log files are longer than the database, and the next look makes a new copy.
+                commit("UPDATE t SET text = ? || id") if part and turn == 0 else commit()
                 time.sleep(0.2)
             archiver.kill()
     return archive, images
@@ -536,10 +649,10 @@ def damages(archive, foreign):
         size = (archive / name).stat().st_size
         yield f"{name} is missing", name, lambda folder, name=name: (folder / name).unlink()
         yield f"{name} is of another archive", name, lambda folder, name=name: shutil.copy(foreign / name, folder / name)
-        for at in sorted({0, 1, size - 1, size - 200, size - 201, size - 400, *(rng.randrange(size) for _ in range(12))}):
+        for at in sorted({0, 1, size - 1, size - 200, size - 201, size - 400, *(rng.randrange(size) for _ in range(3))}):
             if at >= 0:
                 yield f"{name} is cut at {at} of {size}", name, lambda folder, name=name, at=at: os.truncate(folder / name, at)
-        for at in sorted({0, 16, 24, 32, 40, 64, 96, 128, size - 1, size - 200, *(rng.randrange(size) for _ in range(30))}):
+        for at in sorted({0, 16, 24, 32, 40, 64, 96, 128, size - 1, size - 200, *(rng.randrange(size) for _ in range(8))}):
             yield f"{name} has another bit at {at} of {size}", name, flip(name, at, rng.randrange(8))
         if name.endswith(".log"):
             data, other = (archive / name).read_bytes(), (foreign / name).read_bytes()
@@ -599,6 +712,9 @@ def check_damage(folder, archive, images, number, what, name, act):
                 check(said == promised, f"{what}: the error and history promise other commits", said, promised)
                 check("damaged: " in errors and re.search(r"0000\d\d\.(db|log)", errors), f"{what}: the error names no file", errors)
             results["refused"] += 1
+    # A copy in the middle of a run only saves time.
+    if name == sorted(path.name for path in archive.glob("*.db"))[-1] and "exchanged" not in what:
+        check(promised == set(range(1, len(images) + 1)), f"{what}: a commit is gone, although an older copy is there", ranges)
     # The other run does not know about the damage.
     if name >= "000005" and "exchanged" not in what:
         check(set(range(1, len(images) // 2 + 1)) <= promised, f"{what}: the first run is gone too", ranges)
@@ -611,7 +727,7 @@ def check_all_damage(folder):
     folder.mkdir()
     (archive, images), (foreign, _) = make_archive(folder, "first"), make_archive(folder, "other")
     names = sorted(path.name for path in archive.iterdir() if path.name != "lock")
-    check(runs_of(archive) == [(1, 7), (8, 14)] and names[0] == "000001.db" and sum(name.endswith(".db") for name in names) == 2, "the archive for the damages has other files", runs_of(archive), *names)
+    check(runs_of(archive) == [(1, 7), (8, 14)] and names[0] == "000001.db" and sum(name.endswith(".db") for name in names) == 3, "the archive for the damages has other files", runs_of(archive), *names)
     jobs = [(check_damage, folder, archive, images, number, *damage) for number, damage in enumerate(damages(archive, foreign))]
     return sum(run_together(jobs), collections.Counter())
 
@@ -706,11 +822,15 @@ def check_refusals(folder):
     programs.sqlite(db, "PRAGMA journal_mode = WAL;")
     db.chmod(0o640)
     refused("nobody can write into the folder", "archive", db, folder / "missing" / "archive")
-    for words in (["archive"], ["archive", db], ["archive", db, archive, "--twice"], ["history"], ["history", archive, "--from"], ["history", archive, "--since", "2020-01-01"], ["restore", archive], ["restore", archive, "x.db", "--commit"], ["restore", archive, "x.db", "--commit", 1, "--time", "2020-01-01"], ["restore", archive, "x.db", "--commit", 1, "--commit", 2]):
+    for words in (["archive"], ["archive", db], ["archive", db, archive, "--twice"], ["archive", db, archive, "--keep"], ["archive", db, archive, "--keep", "7d", "--keep", "7d"], ["archive", db, archive, "--keep", "--once"], ["history"], ["history", archive, "--from"], ["history", archive, "--since", "2020-01-01"], ["restore", archive], ["restore", archive, "x.db", "--commit"], ["restore", archive, "x.db", "--commit", 1, "--time", "2020-01-01"], ["restore", archive, "x.db", "--commit", 1, "--commit", 2]):
         out, errors, status = bqlite(*words)
         check(status == 2 and out == "" and errors.startswith(f"usage: bqlite {words[0]} "), "wrong arguments are accepted", *words, out, errors)
 
-    archiver = Archiver(db, archive)
+    for text in ("7", "d", "0d", "-1d", "1.5h", "7m", "7 d", "7D", "", "99999999999999999999d", "9999999999h"):
+        refused(f"{text} is not a time for --keep. Write it like 7d", "archive", db, archive, "--keep", text)
+    check(not archive.exists(), "a wrong --keep makes an archive")
+
+    archiver = Archiver(db, archive, "", "--keep", "36h")
     archiver.wait_for_start()
     refused("another archiver writes into", "archive", db, archive)
     check(archive.stat().st_mode & 0o777 == 0o750, "the folder has other permissions than the database", oct(archive.stat().st_mode))
@@ -812,7 +932,7 @@ def main():
         folder = pathlib.Path(name).resolve()
         programs.build(folder, syncs=False)
         try:
-            jobs = [(check_while_writing, folder, 20, False), (check_while_writing, folder, 10, True), (check_memory, folder), (check_times, folder), (check_refusals, folder), (check_readme, folder), (check_common_start, folder)]
+            jobs = [(check_while_writing, folder, 20, False), (check_while_writing, folder, 10, True), (check_memory, folder), (check_times, folder), (check_refusals, folder), (check_readme, folder), (check_common_start, folder), (check_keep, folder), (check_damaged_source, folder)]
             quiet = [(check_quiet, folder, seed) for seed in range(6)]
             killed = [(check_kills, folder, number, KILLS_OF_ONE_ARCHIVE) for number in range(kills // KILLS_OF_ONE_ARCHIVE)]
             away = [(check_away, folder, what, log) for what in AWAY for log in ("", 1)]

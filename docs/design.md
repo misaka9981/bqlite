@@ -28,7 +28,7 @@ These choices were tested with experiments before block 1. The research notes an
 
 ## Blocks
 
-Done: blocks 1 to 15.
+Done: blocks 1 to 16.
 
 1. One-page file. 2. One table. 3. Atomic commit. 4. B-tree. 5. SQL and executor. 6. Types and constraints.
 7. Secondary indexes. 8. WAL. 9. MVCC. 10. Statistics and hash joins. 11. User-defined types.
@@ -982,7 +982,7 @@ bqlite restore ./archive shop-new.db --time '2026-12-30 14:59:00'     the state 
 | 16a | `PRAGMA integrity_check`: is the whole file right |
 | 16b | A backup of one state while others write, and logs that nobody can mix up |
 | 16c | A copy of every commit in a folder, and restoring any of them |
-| 16d | An archive that does not grow for ever: new full copies, removing old files, `verify` |
+| 16d | An archive that does not grow for ever: new complete copies, and `--keep 7d` |
 
 - **A copy that nobody checked is no backup.** So the check comes first, and backup and restore use it.
 - **The log already has every commit** as whole pages, in order, with checksums. To keep a copy of it is to keep the history.
@@ -1050,7 +1050,7 @@ archive/000004.db     commit 1201, because it could not go on: commits can be mi
 | `src/archive/folder.blood` | All files together: runs without a gap |
 | `src/archive/archiver.blood` | Follows the log, and starts it again |
 | `src/archive/restore.blood`, `history.blood`, `commands.blood` | Finding and writing a commit, and what the user sees |
-| `tests/compare_archive.py` | Every commit against sqlite3, kills, what happens while no archiver runs, 500 kinds of damage |
+| `tests/compare_archive.py` | Every commit against sqlite3, kills, what happens while no archiver runs, more than 400 kinds of damage |
 
 - **The log is already the history.** Each commit is a few whole pages with checksums. The archiver copies them every 0.1 seconds. To restore commit N: take the complete copy before it, and write the pages of all commits up to N over it.
 - **First the log is synced, then the archive.** Otherwise the archive could have a commit that the database loses in a power failure.
@@ -1060,4 +1060,23 @@ archive/000004.db     commit 1201, because it could not go on: commits can be mi
 - **The number of a commit belongs to the archive**, and its time is when the archiver saw it.
 - **Two old bugs came out here.** When a log started again, the file was made shorter before its new header was written, and the number "already copied" was reset after the new state. If the program was killed between these steps, old data came back, or later commits were lost. The order is now the other way round.
 - **Measured by the tests:** an archiver costs up to 8% of the commits per second. With 4 or 16 writers, the slowest 1% of the commits take about 60 ms and not 20.
-- **Not covered:** nobody can tell if the newest `.log` was removed. The folder only grows: see 16d.
+- **Not covered:** nobody can tell if the newest `.log` was removed.
+
+### 16d: an archive that does not grow for ever
+
+```text
+000004.first   000004.db  000005.log   000006.db  000007.log   000008.db  000009.log
+     |             |                       |
+     |             commit 1201             commit 3400, a copy of the state where 000005.log ends: nothing is missing before it
+     empty. The archive begins with 000004.db, and nobody needs the files before it
+```
+
+- **A new complete copy comes when the `.log` files after the last one are larger than the database**, and at least 16 MB. So a restore never reads much more than twice the database, and old files can go.
+- **The format did not change.** The first record of a `.log` has the commit where the file starts. If that is the commit where the last one ended, nothing is missing. After a gap, it is the next number.
+- **`--keep 7d` removes what is before the last copy that the 7 days need.** The archiver first reads this copy and checks its hash. Then it writes the empty `.first` file and syncs the folder, and only then the old files go. If it is stopped in between, the rest does not count, and the next start removes it. A file that somebody else removed is still damage.
+- **The clock can be wrong.** So the newest two copies and all commits after them stay, whatever it says.
+- **A copy in the middle of a run is never the only way.** If it is damaged, `restore` takes an older one and more of the `.log` files. If the database is damaged, there is no new copy, and the archiver says so and goes on.
+- **There is no `verify`.** `history` reads every byte and compares every hash, and each copy passed the check of 16a before it got its name.
+- **An old bug came out here:** the last record of a `.log` was not synced before the next file named it as the end. After a power loss, that looked like damage.
+- **Measured** with a database of 40 MB: a copy takes 0.07 to 0.14 seconds. Writers do not wait for it: the longest commit took 37 ms during the copies, and 47 ms at other times.
+- **Not covered:** while a copy is made, new commits are only in the database. If the clock was ahead and is then corrected, commits with a time in the future stay until that time is over.

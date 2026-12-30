@@ -2,7 +2,7 @@ namespace bqlite
 
 // `bqlite archive`, `bqlite history`, and `bqlite restore`: their arguments, and what they print.
 
-const ARCHIVE_USAGE: str = "usage: bqlite archive FILE FOLDER [--once]"
+const ARCHIVE_USAGE: str = "usage: bqlite archive FILE FOLDER [--keep TIME] [--once]"
 const HISTORY_USAGE: str = "usage: bqlite history FOLDER [--from TIME] [--to TIME]"
 const RESTORE_USAGE: str = "usage: bqlite restore FOLDER NEW_FILE [--commit NUMBER | --time TIME]"
 
@@ -13,9 +13,10 @@ fn run_archive_command(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, st
     try {
         match command {
             "archive" => {
-                let once = count == 4 && args[3] == "--once"
-                if count != 3 && !once { return say_wrong_usage(ARCHIVE_USAGE) }
-                archive_database(args[1], args[2], once)?
+                let (once, words): (bool, Vec<str>) = (false, [])
+                for i in 0..count { if i >= 3 && args[i] == "--once" && !once { once = true } else { words.push(args[i].clone()) } }
+                let .Some(keep) = read_options(words, 3, ["--keep"]) else { return say_wrong_usage(ARCHIVE_USAGE) }
+                archive_database(args[1], args[2], if keep[0] is .Some(text) { .Some(read_duration(text)?) } else { .None }, once)?
                 0
             }
             "history" => {
@@ -51,11 +52,23 @@ fn read_options(args: [str], first: u64, names: [str]) -> Option<Vec<Option<str>
     .Some(values)
 }
 
-fn archive_database(path: str, folder: str, once: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
+/// Milliseconds from a text such as 7d or 36h. With the variable BQLITE_TEST_HOUR, an hour has fewer of them, because tests cannot wait so long.
+fn read_duration(text: str) -> i64 needs { std.sys.Env } fails { Refused } {
+    let hour = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_HOUR") ?? "") ?? 3600000
+    let hours: u64 = if text.ends_with("d") { 24 } else if text.ends_with("h") { 1 } else { 0 }
+    let count = if hours > 0 { std.num.parse_u64(text[..text.len() - 1]) ?? 0 } else { 0 }
+    if count == 0 || count > 1000000 { fail Refused { reason: "$text is not a time for --keep. Write it like 7d for 7 days, or like 36h for 36 hours" } }
+    (count * hours * hour).to_i64()
+}
+
+fn archive_database(path: str, folder: str, keep_for: Option<i64>, once: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let database = open_database(path)
     defer database.close()
     let archiver = Archiver.open(database.open_session(1)?, path, folder)?
     defer archiver.close()
+    archiver.keep_for = keep_for
+    // For tests.
+    archiver.many_bytes = std.num.parse_u64(std.sys.Env.var("BQLITE_TEST_COPY") ?? "") ?? archiver.many_bytes
     let why = try {
         let start = archiver.start()?
         let commit = archiver.state.commit
@@ -65,6 +78,7 @@ fn archive_database(path: str, folder: str, once: bool) needs { std.sys.Clock, s
             .NewCopy(why) => "commit $commit is a new complete copy, and commits can be missing before it: $why\n",
         })?
         if !once { std.sys.Stdio.write_out("following $path. Ctrl-C ends this, and the next start goes on\n")? }
+        archiver.remove_old()
         archiver.follow(once)?
         let more = archiver.state.commit - commit
         return std.sys.Stdio.write_out("$more more commit${if more == 1 { "" } else { "s" }}, now up to commit ${archiver.state.commit}\n")?
@@ -77,13 +91,22 @@ fn show_history(folder: str, times: Vec<Option<str>>) -> u8 needs { std.sys.Cloc
     if times[0].is_some() || times[1].is_some() {
         let from = if times[0] is .Some(text) { read_time_text(text)? } else { 0 }
         let to = if times[1] is .Some(text) { read_time_text(text)? } else { LAST_TIME }
-        archive.list_commits(from, to)?
+        try { archive.list_commits(from, to)? } catch { Damaged { reason } => {
+            archive.check_nothing_went()?
+            fail Damaged { reason }
+        }, _ => ? }
         return 0
     }
     let (lines, problems) = archive.describe()
+    if !problems.is_empty() { archive.check_nothing_went()? }
     for line in lines { std.sys.Stdio.write_out("$line\n")? }
     for problem in problems { std.sys.Stdio.eprintln("history: the archive is damaged: $problem") }
     if problems.is_empty() { 0 } else { 1 }
+}
+
+/// After a problem: whether it comes from an archiver that removed old files since the archive was opened.
+fn Archive.check_nothing_went(archive: Archive) needs { std.sys.Fs } fails { Refused } {
+    if Archive.open(archive.folder)?.begins > archive.begins { fail Refused { reason: "the archiver removed old files from ${archive.folder} while this read them. Run the same command again" } }
 }
 
 fn restore_database(folder: str, to: str, which: Vec<Option<str>>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
@@ -94,12 +117,15 @@ fn restore_database(folder: str, to: str, which: Vec<Option<str>>) needs { std.s
     let (found, unchecked) = try {
         let found = archive.find(wanted)?
         (found, archive.restore(found, to)?)
-    } catch { Damaged { reason } => fail Refused { reason: "there is no $to, because the archive is damaged: $reason. ${archive.what_is_left()}" }, _ => ? }
+    } catch { Damaged { reason } => {
+        archive.check_nothing_went()?
+        fail Refused { reason: "there is no $to, because the archive is damaged: $reason. ${archive.what_is_left()}" }
+    }, _ => ? }
     std.sys.Stdio.write_out("$to is the database after commit ${found.commit}, from ${time_text(found.time)}\n")?
     std.sys.Stdio.write_out(if found.next is .Some(next) {
         "the next commit in the archive is ${next.commit}, from ${time_text(next.time)}${if next.after_gap { ". Commits can be missing between the two" } else { "" }}\n"
     } else { "this is the newest commit in the archive\n" })?
-    if found.next.is_none() && archive.has_loose_copy() { std.sys.Stdio.write_out("${archive_name(archive.highest, "db")} is newer, but no .log describes it. The archiver was stopped after it, or that .log was removed\n")? }
+    if found.next.is_none() && archive.has_loose_copy() { std.sys.Stdio.write_out("${archive_name(archive.highest, "db")} was not used, because no .log describes it. The archiver was stopped after it, or that .log was removed\n")? }
     if unchecked is .Some(reason) { std.sys.Stdio.write_out("not everything was checked: $reason\n")? }
     std.sys.Stdio.write_out("${about_times()}\n")?
 }

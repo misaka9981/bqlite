@@ -105,7 +105,7 @@ A backup from the night does not help against a wrong `DELETE` at 15:00. `bqlite
 
 ```sh
 ./bqlite shop.db "PRAGMA journal_mode = WAL" "CREATE TABLE orders(id INTEGER PRIMARY KEY, item)"
-./bqlite archive shop.db archive > archiver.txt &
+./bqlite archive shop.db archive --keep 7d > archiver.txt &
 sleep 1
 ./bqlite shop.db "INSERT INTO orders(item) VALUES ('tea'), ('cake')"
 ./bqlite shop.db "DELETE FROM orders"      # the mistake: there is no WHERE
@@ -131,17 +131,19 @@ The times are UTC, and Z says so. The clock of this computer shows UTC+09:00.
 ```
 
 - **`archive FILE FOLDER`** runs until Ctrl-C. The database needs a [write-ahead log](#what-it-can-do), and any program can write to it. If the archiver is killed, start it again. It goes on if it is certain that no commit is missing. If not, it makes a new complete copy and says why. For example, the log is deleted when the last program closes the database, and then nobody can tell. So let the archiver run all the time. With `--once`, it only adds what is there now.
-- **`history FOLDER`** shows from when to when the archive has every commit, and where some can be missing. It reads and checks all files. With `--from TIME` or `--to TIME`, it shows each commit.
+- **`--keep 7d`** keeps every state of the last 7 days, and `--keep 36h` those of the last 36 hours. Older files go. When the new commits take more room than the database, and at least 16 MB, the archiver makes another complete copy. No commit is missing there, and a restore can start from it. At its start and after each such copy, it removes what is in front of the last copy that the 7 days need. The newest two copies and all commits after them always stay. Without `--keep`, nothing is ever removed. Do not remove old files by hand: then `history` calls the archive damaged.
+- **`history FOLDER`** shows from when to when the archive has every commit, and where some can be missing. It reads every byte of all files, and the exit status is 1 if one is wrong. Each complete copy also passed `PRAGMA integrity_check` before it got its name. So there is no other command to verify an archive. With `--from TIME` or `--to TIME`, it shows each commit.
 - **`restore FOLDER NEW_FILE`** takes the newest commit, the one of `--commit NUMBER`, or the last one up to `--time TIME`. Like `.backup`, it never writes over a file, and checks the new one. If a file of the archive is damaged, the error names it and says which commits can still be restored.
 
 A time is when the archiver saw the commit, about 0.1 seconds late. Without an offset, `--time` means UTC, as in the date functions. For a clock that is 9 hours ahead, write `--time '2026-12-30 14:59:02+09:00'`.
 
 This does not protect from everything:
 
-- A folder on the same disk is lost with the disk. Put it on another one, or copy it there. The files never change, only the newest one grows.
+- A folder on the same disk is lost with the disk. Put it on another one, or copy it there. The files never change, only the newest one grows. With `--keep`, remove files there too, or that folder keeps all of them.
 - A commit from the last 0.1 seconds can be missing, if the disk with the database breaks.
 - If somebody removes the newest `.log`, or cuts off its end, nobody can tell that commits were there. Damage in any other place is found.
-- The folder only grows, because each commit keeps its pages. To begin again, stop the archiver and take a new folder.
+- `--keep` believes the clock. If it jumps ahead by a year, everything before the newest two complete copies goes, also if it is only an hour old.
+- While the archiver makes a complete copy, it archives nothing, and the log of the database grows. Writers go on. If there can be no copy, for example because the database is damaged, the archiver says so and goes on without it. Then older files stay longer.
 - While the archiver starts the log again, writers wait for a few syncs. A program that does not wait for locks can get `database is locked` then.
 
 ## More SQL
@@ -348,7 +350,7 @@ It runs `tools/blood check`, `lint`, and `test` (unit tests and simulated power 
 | `tests/compare_rank_cases.py` | The same with fixed cases: one for each rule, message, and line of `EXPLAIN`, sessions that keep numbers about the texts while others change them, and 300 damaged indexes |
 | `tests/compare_check.py` | For 1,000 damaged files, `PRAGMA integrity_check` and `quick_check` of both programs say `ok`, or both do not. The script counts the files where they may disagree, with the reason. One damage for each rule must be found at the right place. While four sessions write, both always say `ok` |
 | `tests/compare_backup.py` | A copy has the bytes that `sqlite3` gives for the same commit, for every page size and also for tables that bqlite cannot read. While eight sessions and `sqlite3` write, each copy is the state after the first N commits, and has all that were answered before it began. After 30 kills, there is no backup or a right one. A damaged database or a name that exists gives an error, and changes no file |
-| `tests/compare_archive.py` | While both programs write, with `VACUUM`, checkpoints of all kinds, and long readers, no commit is missing in the archive, and each one comes back with the bytes that `sqlite3` gave for it. After 10 kills of the archiver and the writers, `history` says where commits can be missing. What happens to the database while no archiver runs is never taken for a log that goes on. For 500 damaged archives, there is the right file or an error |
+| `tests/compare_archive.py` | While both programs write, with `VACUUM`, checkpoints of all kinds, and long readers, no commit is missing in the archive, and each one comes back with the bytes that `sqlite3` gave for it. After 15 kills of the archiver and the writers, `history` says where commits can be missing. With `--keep`, each state that must stay comes back while old files go, also after kills. What happens to the database while no archiver runs is never taken for a log that goes on. For more than 400 damaged archives, there is the right file or an error |
 | `tests/compare_long_rows.py` | The same for rows longer than a page, and for pages used again |
 | `tests/compare_parser.py` | Both read the same SQL the same way: 154,705 public queries, random expressions, and broken texts |
 | `tests/compare_recovery.py` | Both programs repair and share files alike |

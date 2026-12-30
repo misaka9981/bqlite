@@ -13,7 +13,8 @@ const USAGE: str = r#"bqlite is a small SQL database that reads and writes the f
   bqlite --version         show the version
 
 These keep every commit of a database in a folder, and make a new database from any of them:
-  bqlite archive FILE FOLDER      follow the database until Ctrl-C. With --once, only keep what is there now
+  bqlite archive FILE FOLDER      follow the database until Ctrl-C. With --once, only add what is there now. With --keep 7d,
+                                  remove what the last 7 days do not need
   bqlite history FOLDER           show which commits are there. With --from TIME or --to TIME, show each one
   bqlite restore FOLDER NEW_FILE  restore the newest commit, or the one of --commit NUMBER or --time TIME
 

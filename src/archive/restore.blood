@@ -3,19 +3,19 @@ namespace bqlite
 // `bqlite restore FOLDER FILE`: makes a new database from any commit of an archive.
 //
 //   1  find the commit: only the records are read, and not their frames
-//   2  copy the .db of its run
+//   2  copy the last .db before it. If that one is damaged, an older one of the same run does it too
 //   3  write the pages of all commits up to this one over it, in their order, and check every hash
 //   4  the check of PRAGMA integrity_check, and only then the file gets its name: see `NewFile` in backup.blood
 //
-// This needs no lock, because an archiver never changes what is there.
+// This needs no lock, because an archiver never changes what is there. If it removes a file that this needs, there is an error and no new file.
 
 /// Which commit somebody wants.
 @derive(Copy)
 enum WantedCommit { Newest, Commit(u64), Time(i64) }
 
-/// A commit that was found, and when the archiver saw it. `run` is the place in `Archive.logs` where its run starts.
+/// A commit that was found, and when the archiver saw it. `copy` is the place in `Archive.logs` with the last complete copy before it.
 @derive(Copy)
-struct FoundCommit { run: u64, commit: u64, time: i64, next: Option<NextCommit> }
+struct FoundCommit { copy: u64, commit: u64, time: i64, next: Option<NextCommit> }
 
 /// `after_gap` says that commits can be missing before it.
 @derive(Copy)
@@ -23,19 +23,19 @@ struct NextCommit { commit: u64, time: i64, after_gap: bool }
 
 /// Finds a commit. A damaged file is no problem if it is behind the answer.
 fn Archive.find(archive: Archive, wanted: WantedCommit) -> FoundCommit needs { std.sys.Fs } fails { Damaged, Refused } {
-    let runs = archive.runs()
-    let run: Option<u64> = .None
-    for start in runs {
+    let copies = archive.copies()
+    let copy: Option<u64> = .None
+    for start in copies {
         let first = archive.logs[start].first
-        if match wanted { .Newest => true, .Commit(number) => first.commit <= number, .Time(time) => first.time <= time } { run = .Some(start) }
+        if match wanted { .Newest => true, .Commit(number) => first.commit <= number, .Time(time) => first.time <= time } { copy = .Some(start) }
     }
-    let .Some(run) = run else { fail archive.why_nothing(wanted) }
-    let first = archive.logs[run].first
-    let found = FoundCommit { run, commit: first.commit, time: first.time, next: .None }
+    let .Some(copy) = copy else { fail archive.why_nothing(wanted) }
+    let first = archive.logs[copy].first
+    let found = FoundCommit { copy, commit: first.commit, time: first.time, next: .None }
     // Whether no later record can change the answer.
     let is_sure = match wanted { .Commit(number) => number == first.commit, _ => false }
     try {
-        let _ = archive.read_run(run) { _, record =>
+        let _ = archive.read_run(copy) { _, record =>
             let last = record.state.commit
             let seen = NextCommit { commit: last - record.commits + 1, time: record.state.time, after_gap: false }
             if record.commits == 0 { return true }
@@ -53,9 +53,9 @@ fn Archive.find(archive: Archive, wanted: WantedCommit) -> FoundCommit needs { s
     } catch { problem => if !is_sure { fail problem } else { return found } }
     if found.next is .Some(_) { return found }
     if wanted is .Commit(number) && !is_sure { fail Refused { reason: "there is no commit $number in the archive. ${archive.range()}" } }
-    for start in runs {
-        if start <= run { continue }
+    for start in copies {
         let after = archive.logs[start].first
+        if after.commit <= found.commit { continue }
         found.next = .Some(NextCommit { commit: after.commit, time: after.time, after_gap: true })
         break
     }
@@ -64,7 +64,7 @@ fn Archive.find(archive: Archive, wanted: WantedCommit) -> FoundCommit needs { s
 
 /// The error for a commit before the first one.
 fn Archive.why_nothing(archive: Archive, wanted: WantedCommit) -> Refused needs { std.sys.Fs } {
-    if archive.runs().is_empty() { return Refused { reason: "there is no commit in ${archive.folder} that can be restored${if archive.bad.is_empty() { "" } else { ": ${archive.bad.values_view()[0]}" }}" } }
+    if archive.copies().is_empty() { return Refused { reason: "there is no commit in ${archive.folder} that can be restored${if archive.bad.is_empty() { "" } else { ": ${archive.bad.values_view()[0]}" }}" } }
     Refused { reason: match wanted { .Time(time) => "the archive has no commit from ${time_text(time)} or before. ${archive.range()}", .Commit(number) => "there is no commit $number in the archive. ${archive.range()}", .Newest => archive.range() } }
 }
 
@@ -81,22 +81,48 @@ fn Archive.restore(archive: Archive, found: FoundCommit, to: str) -> Option<str>
     target.check_free_name()?
     let folder = std.path.parent(to) ?? "."
     if std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder })? == std.sys.Fs.resolve(archive.folder)? { fail Refused { reason: "$to would be in the folder of the archive. Choose another folder for the restored database." } }
-    let base = std.sys.Fs.open(std.path.join(archive.folder, archive_name(archive.logs[found.run].header.number - 1, "db")), .Read) ?? fail Damaged { reason: "${archive_name(archive.logs[found.run].header.number - 1, "db")} is missing" }
-    defer std.sys.Fs.close_quiet(move base)
-    target.make(permissions_of(base)?) { file, unfinished => try { archive.write_state(found, file)? } catch { std.sys.IoError { kind, .. } => fail target.cannot_write(unfinished, kind), _ => ? } }?
+    let problem: Option<str> = .None
+    let copies = archive.copies()
+    copies.reverse()
+    for copy in copies {
+        if copy > found.copy { continue }
+        let has_base = false
+        try { return archive.restore_from(copy, found.commit, target, mut has_base)? } catch {
+            Damaged { reason } => {
+                problem = .Some(problem ?? reason)
+                // An older copy needs the same .log files, and more.
+                if has_base { break }
+            }
+            _ => ?
+        }
+    }
+    fail Damaged { reason: problem ?? "there is no complete copy" }
 }
 
-/// Writes the database as it was after this commit.
-fn Archive.write_state(archive: Archive, found: FoundCommit, file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
-    let at: u64 = 0
-    archive.read_base(found.run) { bytes => at += std.sys.Fs.write_at(file, at, bytes)? }?
-    let first = archive.logs[found.run].first
+/// Makes the new file from this complete copy. `has_base` says afterwards whether the .db was right.
+fn Archive.restore_from(archive: Archive, copy: u64, commit: u64, target: NewFile, mut has_base: bool) -> Option<str> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let name = archive_name(archive.logs[copy].header.number - 1, "db")
+    let base = std.sys.Fs.open(std.path.join(archive.folder, name), .Read) ?? fail Damaged { reason: "$name is missing" }
+    defer std.sys.Fs.close_quiet(move base)
+    target.make(permissions_of(base)?) { file, unfinished =>
+        try {
+            let at: u64 = 0
+            archive.read_base(copy) { bytes => at += std.sys.Fs.write_at(file, at, bytes)? }?
+            has_base = true
+            archive.write_commits(copy, commit, file)?
+        } catch { std.sys.IoError { kind, .. } => fail target.cannot_write(unfinished, kind), _ => ? }
+    }?
+}
+
+/// Writes the pages of all commits after this complete copy over it, up to the commit `last`.
+fn Archive.write_commits(archive: Archive, copy: u64, last: u64, file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let first = archive.logs[copy].first
     let (commit, page_count, page_size) = (first.commit, first.page_count, first.page_size.to_u64())
-    if commit < found.commit {
-        let _ = archive.read_run(found.run) { reader, record =>
+    if commit < last {
+        let _ = archive.read_run(copy) { reader, record =>
             reader.read_frames(record) { frame =>
                 // The record can have later commits too. Their frames only count for its hash.
-                if commit == found.commit { return }
+                if commit == last { return }
                 let page = std.bytes.load_u32_be(frame, 0)
                 // No page has this number, so the frame is damaged. The hash behind the last frame says so.
                 if page == 0 { return }
@@ -105,8 +131,10 @@ fn Archive.write_state(archive: Archive, found: FoundCommit, file: std.os.Fd) ne
                 let pages = std.bytes.load_u32_be(frame, 4)
                 if pages != 0 { commit += 1; page_count = pages }
             }?
-            commit < found.commit
+            commit < last
         }?
     }
+    // An older copy can be in the run before this one.
+    if commit != last { fail Damaged { reason: "commits are missing before commit $last" } }
     std.sys.Fs.truncate(file, page_count.to_u64() * page_size)?
 }

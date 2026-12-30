@@ -7,6 +7,12 @@ namespace bqlite
 //   000003.log   more commits, because the archiver was started again and could go on
 //   000004.db    another complete copy, because it could not go on. Commits can be missing before it
 //   000005.log   the commits after that
+//   000006.db    a copy of the commit where 000005.log ends, because the .log files became long. Nothing is missing before it
+//   000007.log   the commits after that
+//   000004.first is empty. It says that the archive begins with 000004.db, and that nobody needs the files before it
+//
+// The first record of a .log has the state where the file starts, and says whether something is missing: if that is the commit where the .log
+// before it ended, nothing is. A copy after a gap gets the next number instead.
 //
 // A .db counts only if the .log behind it describes it. So if the archiver stops between the two, that .db is only left over.
 //

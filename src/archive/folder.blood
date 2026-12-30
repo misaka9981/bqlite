@@ -2,11 +2,11 @@ namespace bqlite
 
 // All files of an archive together.
 //
-//   000001.db  000002.log  000003.log       a run: a complete copy, and all commits after it without a gap
-//   000004.db  000005.log                   the next run
+//   000001.db  000002.log  000003.log  000004.db  000005.log       a run: all commits without a gap. It starts with a complete copy
+//   000006.db  000007.log                                          the next run
 //
-// To get a commit back, one needs the .db of its run and the .log files up to it. So a damaged file only matters for the commits behind it in
-// the same run.
+// To get a commit back, one needs a .db before it in the same run, and all .log files from there up to the commit. So a damaged .log only
+// matters for the commits behind it, up to the next .db. A damaged .db in the middle of a run costs nothing: an older one does it too.
 
 struct Archive {
     folder: str,
@@ -17,6 +17,8 @@ struct Archive {
     databases: Vec<u64>,
     /// The highest number that a file has.
     highest: u64,
+    /// The number of the .db with which the archive begins, or 0 if no file was ever removed. Files before it do not count.
+    begins: u64,
 }
 
 /// `first` is the state at the start of the file.
@@ -25,11 +27,17 @@ struct ArchiveLog { header: ArchiveHeader, first: Archived }
 /// Looks which files there are, and reads the start of each .log.
 fn Archive.open(folder: str) -> Archive needs { std.sys.Fs } fails { Refused } {
     let names = try { std.sys.Fs.list(folder)? } catch { e => fail Refused { reason: "the archive $folder cannot be read: ${e.kind}" } }
-    let (numbers, archive): (Vec<u64>, Archive) = ([], Archive { folder: folder.clone(), logs: [], bad: Map.new(), databases: [], highest: 0 })
+    let (numbers, archive): (Vec<u64>, Archive) = ([], Archive { folder: folder.clone(), logs: [], bad: Map.new(), databases: [], highest: 0, begins: 0 })
     for entry in names {
         if file_number(entry.name, "log") is .Some(number) { numbers.push(number) }
         if file_number(entry.name, "db") is .Some(number) { archive.databases.push(number) }
+        if file_number(entry.name, "first") is .Some(number) { archive.begins = std.num.max(archive.begins, number) }
     }
+    // Others can be left if the archiver was stopped while it removed them.
+    let begins = archive.begins
+    numbers = numbers.filter { number => number >= begins }
+    archive.databases = archive.databases.filter { number => number >= begins }
+    archive.highest = begins
     numbers.sort()
     for number in numbers {
         try { archive.logs.push(archive.read_start(number)?) } catch { Damaged { reason } => archive.bad.insert(number, reason) }
@@ -56,25 +64,29 @@ fn Archive.read_start(archive: Archive, number: u64) -> ArchiveLog needs { std.s
     ArchiveLog { header: reader.header.clone(), first: record.state }
 }
 
-/// The places in `logs` where a run starts.
-fn Archive.runs(archive: Archive) -> Vec<u64> { [i for i in 0..archive.logs.len() if archive.logs[i].header.base.is_some()] }
+/// The places in `logs` that start from a complete copy.
+fn Archive.copies(archive: Archive) -> Vec<u64> { [i for i in 0..archive.logs.len() if archive.logs[i].header.base.is_some()] }
 
-/// Gives each record of a run to `use_record`, up to the end of the run, or until that returns false. Then this returns how many bytes are
+/// Gives each record from this complete copy on to `use_record`, up to the end of the run, or until that returns false. Then this returns how many bytes are
 /// behind the last complete record. That is not 0 if the archiver was killed there, or if it writes now.
 fn Archive.read_run(archive: Archive, start: u64, use_record: (ArchiveReader, ArchiveRecord) -> bool fails E) -> u64 needs { std.sys.Fs } fails { Damaged, E } {
+    let commit = archive.logs[start].first.commit
     for i in start..archive.logs.len() {
         let next: Option<FileEnd> = if i + 1 < archive.logs.len() { .Some(archive.logs[i + 1].header.previous) } else { .None }
         let number = archive.logs[i].header.number
         let reader = ArchiveReader.open(archive.folder, number, if next is .Some(end) && end.number == number { next } else { .None })?
         defer reader.close()
-        while reader.next()? is .Some(record) { if !use_record(reader, record)? { return 0 } }
-        if !archive.goes_on_behind(i)? { return reader.end - reader.at }
+        while reader.next()? is .Some(record) {
+            if !use_record(reader, record)? { return 0 }
+            commit = record.state.commit
+        }
+        if !archive.goes_on_behind(i, commit)? { return reader.end - reader.at }
     }
     0
 }
 
-/// Whether the next .log goes on where this one ends. Fails if there was another file between them.
-fn Archive.goes_on_behind(archive: Archive, i: u64) -> bool fails { Damaged } {
+/// Whether the next .log goes on where this one ends, which is behind this commit. Fails if there was another file between them.
+fn Archive.goes_on_behind(archive: Archive, i: u64, commit: u64) -> bool fails { Damaged } {
     let number = archive.logs[i].header.number
     let is_last = i + 1 == archive.logs.len()
     let next = if is_last { std.u64.MAX } else { archive.logs[i + 1].header.number }
@@ -82,10 +94,10 @@ fn Archive.goes_on_behind(archive: Archive, i: u64) -> bool fails { Damaged } {
     if is_last { return false }
     let header = archive.logs[i + 1].header
     if header.previous.number != number { fail Damaged { reason: "${archive_name(header.previous.number, "log")} is missing" } }
-    header.base.is_none()
+    archive.logs[i + 1].first.commit == commit
 }
 
-/// Reads the .db of a run from its start to its end, and gives the bytes to `use_bytes`. Fails if it is not the one that the .log describes.
+/// Reads the .db of this place from its start to its end, and gives the bytes to `use_bytes`. Fails if it is not the one that the .log describes.
 fn Archive.read_base(archive: Archive, start: u64, use_bytes: [u8] -> () fails E) needs { std.sys.Fs } fails { Damaged, E } {
     let name = archive_name(archive.logs[start].header.number - 1, "db")
     if archive.logs[start].header.base != .Some(read_and_hash(archive.folder, name, use_bytes)?) { fail Damaged { reason: "$name is damaged, or it is another file with this name" } }
@@ -120,6 +132,8 @@ struct RunSummary {
     last: Option<Archived>,
     /// Why the run ends too early.
     problem: Option<str>,
+    /// What is wrong with later .db files of the run. All commits are there without them.
+    bad_copies: Vec<str>,
     /// What `Archive.read_run` returned.
     rest: u64,
 }
@@ -127,19 +141,31 @@ struct RunSummary {
 /// Without `all_bytes`, this trusts the frames and the .db files. The records are checked in any case.
 fn Archive.summaries(archive: Archive, all_bytes: bool) -> Vec<RunSummary> needs { std.sys.Fs } {
     let found: Vec<RunSummary> = []
-    for start in archive.runs() {
-        let run = RunSummary { first: archive.logs[start].first, last: .None, problem: .None, rest: 0 }
-        try {
-            if all_bytes { archive.read_base(start) { _ => () }? } else if !archive.databases.contains(archive.logs[start].header.number - 1) {
-                fail Damaged { reason: "${archive_name(archive.logs[start].header.number - 1, "db")} is missing" }
-            }
+    // The last .log that was read.
+    let reached: u64 = 0
+    for start in archive.copies() {
+        let number = archive.logs[start].header.number
+        let problem = try {
+            if all_bytes { archive.read_base(start) { _ => () }? } else if !archive.databases.contains(number - 1) { fail Damaged { reason: "${archive_name(number - 1, "db")} is missing" } }
+            Option<str>.None
+        } catch { Damaged { reason } => .Some(reason) }
+        if number <= reached {
+            // The run before this copy goes on behind it.
+            if problem is .Some(reason) { found[found.len() - 1].bad_copies.push(reason) }
+            continue
+        }
+        let run = RunSummary { first: archive.logs[start].first, last: .None, problem, bad_copies: [], rest: 0 }
+        if run.problem.is_none() {
             run.last = .Some(run.first)
-            run.rest = archive.read_run(start) { reader, record =>
-                if all_bytes { reader.read_frames(record) { _ => () }? }
-                run.last = .Some(record.state)
-                true
-            }?
-        } catch { Damaged { reason } => run.problem = .Some(reason) }
+            try {
+                run.rest = archive.read_run(start) { reader, record =>
+                    reached = reader.header.number
+                    if all_bytes { reader.read_frames(record) { _ => () }? }
+                    run.last = .Some(record.state)
+                    true
+                }?
+            } catch { Damaged { reason } => run.problem = .Some(reason) }
+        }
         found.push(run)
     }
     found

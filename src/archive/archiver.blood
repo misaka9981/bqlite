@@ -18,6 +18,9 @@ namespace bqlite
 //
 // When the archiver starts again, it must be certain that it missed nothing. That is so if the log is still the same, and has the last frame
 // that the archive knows. In any other case, it makes a new complete copy, and commits can be missing before that.
+//
+// The folder may not grow for ever. If the .log files since the last complete copy are larger than the database, the archiver makes another copy
+// of the commit that it has just archived. After that, `--keep` can remove what is in front of an older copy: see `Archiver.remove_old`.
 
 linear struct Archiver {
     db: Pager,
@@ -42,6 +45,16 @@ linear struct Archiver {
     state: Archived,
     /// How many looks to wait before the log can start again, because a reader was in the way.
     pause: u64,
+    /// How many bytes the .log files since the last complete copy have, without the last .log.
+    before_last: u64,
+    /// The .log files get at least so long before the next complete copy. Only tests change `many_bytes`. The other one grows after a failure.
+    many_bytes: u64,
+    try_again_at: u64,
+    /// For how many milliseconds each state must stay. `None` is for ever.
+    keep_for: Option<i64>,
+    /// What the user should know, since `follow` printed it the last time.
+    news: Vec<str>,
+    warnings: Vec<str>,
 }
 
 /// For how many milliseconds the archiver waits for a program that has the database for itself.
@@ -51,6 +64,8 @@ const LOOK_EVERY: i64 = 100
 const WAIT_FOR_WRITER: u64 = 50
 const WAIT_FOR_LAST_READERS: u64 = 10
 const LOOKS_AFTER_READER: u64 = 5
+/// So a small database does not make complete copies all the time.
+const MANY_ARCHIVED_BYTES: u64 = 16000000
 
 const NOTHING_ARCHIVED: Archived = Archived { commit: 0, time: 0, page_size: 0, page_count: 0, place: LogPlace { salts: Salts { one: 0, two: 0 }, frames: 0, sum: Sum { one: 0, two: 0 } }, next_log: .None }
 
@@ -69,7 +84,7 @@ fn Archiver.open(move db: Pager, path: str, folder: str) -> Archiver needs { std
     let held = WalIndex.open(db.wal.index_path)?
     errdefer held.close()
     let spare = WalIndex.open(db.wal.index_path)?
-    Archiver { db: move db, held: move held, spare: move spare, path: real, folder: folder.clone(), lock: move lock, id: 0, file: .None, number: 0, end: FileEnd { number: 0, at: 0, hash: NO_HASH }, safe: 0, state: NOTHING_ARCHIVED, pause: 0 }
+    Archiver { db: move db, held: move held, spare: move spare, path: real, folder: folder.clone(), lock: move lock, id: 0, file: .None, number: 0, end: FileEnd { number: 0, at: 0, hash: NO_HASH }, safe: 0, state: NOTHING_ARCHIVED, pause: 0, before_last: 0, many_bytes: MANY_ARCHIVED_BYTES, try_again_at: 0, keep_for: .None, news: [], warnings: [] }
 }
 
 /// Gives all locks back. The log stays, so that the next archiver can find out that it is the same.
@@ -179,6 +194,8 @@ fn Archiver.why_not_certain(mut a: Archiver, archive: Archive, now: Snapshot) ->
         a.end = FileEnd { number: reader.header.number, at: record.end(), hash: record.hash }
         true
     }?
+    let copies = archive.copies()
+    if !copies.is_empty() { for i in copies[copies.len() - 1] + 1..last { a.before_last += archive.logs[i].header.previous.at } }
     // The last archiver can have been killed before its last sync.
     let file = std.sys.Fs.open(std.path.join(a.folder, archive_name(header.number, "log")), .ReadWrite)?
     defer std.sys.Fs.close_quiet(move file)
@@ -224,18 +241,26 @@ fn Archiver.copy_all(mut a: Archiver) needs { std.sys.Clock, std.sys.Fs } fails 
     let now = a.db.wal.now
     let state = Archived { commit: a.state.commit + 1, time: a.time_now(), page_size: a.db.header.page_size, page_count: a.db.header.page_count, place: LogPlace { salts: now.salts, frames: now.frames, sum: now.sum }, next_log: .None }
     a.db.wal.make_safe(now)?
-    a.number += 1
-    let name = archive_name(a.number, "db")
-    let target = NewFile { path: std.path.join(a.folder, name), what: "complete copy", is_database: true }
-    let _ = target.make(a.db.permissions()?) { file, unfinished => a.db.copy_pages(file, target, unfinished)? }?
-    let hash = try { read_and_hash(a.folder, name) { _ => () }? } catch { Damaged { reason } => fail Refused { reason } }
+    let hash = a.make_database()?
     a.make_log(state, .Some(hash))?
     a.move_mark(now.frames)?
 }
 
+/// Makes the next .db from what the transaction sees, and returns its hash. If this fails, the archive goes on without that number.
+fn Archiver.make_database(mut a: Archiver) -> [u8; 32] needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    a.number += 1
+    let name = archive_name(a.number, "db")
+    let target = NewFile { path: std.path.join(a.folder, name), what: "complete copy", is_database: true }
+    let _ = target.make(a.db.permissions()?) { file, unfinished => a.db.copy_pages(file, target, unfinished)? }?
+    try { read_and_hash(a.folder, name) { _ => () }? } catch { Damaged { reason } => fail Refused { reason } }
+}
+
 /// Makes the next .log. Its first record has this state and no commits.
 fn Archiver.make_log(mut a: Archiver, state: Archived, base: Option<[u8; 32]>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // The new header says where the last .log ended. So that must be true after a power loss too, and its last record had no sync yet.
+    if a.file is .Some(file) { std.sys.Fs.sync(file, .Stable)? }
     a.number += 1
+    a.before_last = if base.is_some() { 0 } else { a.before_last + a.end.at }
     let (header, hash) = ArchiveHeader { number: a.number, id: a.id, path: a.path.clone(), inode: std.sys.Fs.stat_fd(a.db.file)?.inode, previous: a.end, base }.encode()
     a.end = FileEnd { number: a.number, at: header.len(), hash }
     a.safe = header.len()
@@ -323,21 +348,109 @@ fn is_still_there(path: str, file: std.os.Fd) -> bool needs { std.sys.Fs } fails
     there.inode == open.inode && there.dev == open.dev
 }
 
+// --- An archive that does not grow for ever ---
+
+/// Whether a restore of the newest commit would read more from the .log files than from a new complete copy.
+fn Archiver.needs_copy(a: Archiver) -> bool {
+    let size = a.state.page_count.to_u64() * a.state.page_size.to_u64()
+    a.before_last + a.end.at >= std.num.max(std.num.max(size, a.many_bytes), a.try_again_at)
+}
+
+/// Makes a complete copy of the commit where the archive ends, and goes on from there. Others can commit meanwhile. If there can be no copy,
+/// for example because the database is damaged, the archive goes on without it: its older files are not worse than before.
+fn Archiver.copy_again(mut a: Archiver) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+    try { a.db.begin_patiently()? } catch {
+        std.sys.IoError { kind, path, .. } => return a.put_copy_off("$path: $kind")
+        Refused { reason } => return a.put_copy_off(reason)
+    }
+    defer a.db.rollback()
+    // The copy has the commits up to now, so the archive must have them first.
+    let now = a.db.wal.now
+    a.add_commits(now)?
+    let hash = try { a.make_database()? } catch {
+        std.sys.IoError { kind, path, .. } => return a.put_copy_off("$path: $kind")
+        Refused { reason } => return a.put_copy_off(reason)
+    }
+    let state = a.state
+    a.news.push("${archive_name(a.number, "db")} is a new complete copy of commit ${a.state.commit}")
+    a.make_log(state, .Some(hash))?
+    a.try_again_at = 0
+    a.remove_old()
+}
+
+/// Without a new copy, the .log files get twice as long before the next try.
+fn Archiver.put_copy_off(mut a: Archiver, reason: str) {
+    a.try_again_at = 2 * (a.before_last + a.end.at)
+    a.warnings.push("there is no new complete copy, but the archive goes on: $reason")
+}
+
+/// With `--keep`, removes the files that no state of this time needs. The state at the start of this time needs the last complete copy before it.
+///
+///   000001.db  000002.log  000003.db  000004.log  000005.db  000006.log  000007.db  000008.log
+///                                              | <- the last 7 days                       now |
+///   not needed             begins here
+///
+/// The newest two complete copies always stay, and all commits after them, whatever the clock says. So a clock that is a year ahead cannot
+/// remove everything. But it removes what is before these two, also if that is only an hour old.
+fn Archiver.remove_old(mut a: Archiver) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(keep_for) = a.keep_for else { return }
+    try { a.remove_before(milliseconds_of(std.sys.Clock.wall()) - keep_for)? } catch {
+        std.sys.IoError { kind, path, .. } => a.warnings.push("old files stay in ${a.folder}: $path: $kind")
+        Refused { reason } | Damaged { reason } => a.warnings.push("old files stay in ${a.folder}: $reason")
+    }
+}
+
+fn Archiver.remove_before(mut a: Archiver, time: i64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, Refused } {
+    let archive = Archive.open(a.folder)?
+    let copies = archive.copies()
+    let first: Option<u64> = .None
+    for i in 1..copies.len() { if archive.logs[copies[i - 1]].first.time <= time { first = .Some(copies[i - 1]) } }
+    // Without a new beginning, files can still be left from the last time.
+    let begins = if first is .Some(copy) { std.num.max(archive.logs[copy].header.number - 1, archive.begins) } else { archive.begins }
+    let old: Vec<str> = []
+    for entry in std.sys.Fs.list(a.folder)? {
+        for kind in ["db", "log", "first"] { if file_number(entry.name, kind) is .Some(number) && number < begins { old.push(entry.name.clone()) } }
+    }
+    if old.is_empty() { return }
+    if first is .Some(copy) && begins > archive.begins {
+        // From now on, everything depends on this copy.
+        archive.read_base(copy) { _ => () }?
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(a.folder, archive_name(begins, "first"))), .ReadWriteCreate, a.db.permissions()?)?)
+        a.news.push("the archive begins with commit ${archive.logs[copy].first.commit} from ${time_text(archive.logs[copy].first.time)} now, and older files go")
+    }
+    // The .first file is safe before any other one goes. So an archive with only some of the old files is right too.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(a.folder))?
+    old.sort()
+    for name in old { std.sys.Fs.remove(std.path.join(a.folder, name))? }
+}
+
 // --- One look ---
 
 /// Looks again and again, or only until the first look that finds a complete state.
-fn Archiver.follow(mut a: Archiver, once: bool) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
+fn Archiver.follow(mut a: Archiver, once: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let patience = a.db.patience()
     loop {
         let has_looked = try { a.look()? } catch { std.sys.IoError { kind: .WouldBlock, .. } => false, _ => ? }
+        // The archive is worth more than these lines, so it goes on if nobody reads them any more.
+        for line in std.mem.replace(mut a.news, []) { std.sys.Stdio.write_out("$line\n") ?? () }
+        for line in std.mem.replace(mut a.warnings, []) { std.sys.Stdio.eprintln("archive: $line") }
         if !once { std.sys.Clock.sleep(std.time.millis(LOOK_EVERY)) } else if has_looked { return } else if !patience.pause() { fail Refused { reason: FILE_IN_USE } }
     }
 }
 
-/// Archives what is new. If the log is long, it starts again. Returns false if somebody writes the state of the log just now.
+/// Archives what is new. If the log is long, it starts again. If the archive is long, it gets a new complete copy.
+/// Returns false if somebody writes the state of the log just now.
 fn Archiver.look(mut a: Archiver) -> bool needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     if !is_still_there(a.path, a.db.file)? || !is_still_there(a.db.wal.path, a.db.wal.log()?)? { fail Refused { reason: "somebody replaced or removed ${a.path} or its log" } }
     let .Some(now) = a.db.wal.newest_snapshot()? else { return false }
+    a.add_commits(now)?
+    if a.pause > 0 { a.pause -= 1 } else if now.frames >= a.db.wal.many { a.start_log_again()? }
+    if a.needs_copy() { a.copy_again()? }
+    true
+}
+
+/// Archives the commits up to this state, if there are new ones.
+fn Archiver.add_commits(mut a: Archiver, now: Snapshot) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, Refused } {
     let place = a.place()
     // Because of the mark, this can only happen if somebody ignores the locks. An empty log can get other salts with its first commit.
     if now.frames < place.frames || place.frames > 0 && now.salts != place.salts { fail Refused { reason: "somebody replaced the log of ${a.path}" } }
@@ -345,8 +458,6 @@ fn Archiver.look(mut a: Archiver) -> bool needs { std.sys.Clock, std.sys.Fs } fa
         a.keep(now, .None)?
         a.move_mark(now.frames)?
     }
-    if a.pause > 0 { a.pause -= 1 } else if now.frames >= a.db.wal.many { a.start_log_again()? }
-    true
 }
 
 /// Takes a mark for a newer state, and only then gives the old one back.
